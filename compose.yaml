@@ -1,0 +1,102 @@
+# JARVIS: gateway + Redis + Celery workers. The AI engines with GPU needs (Ollama, ComfyUI) run
+# natively on the host and are reached at host.docker.internal (see README).
+#
+# Joins the shared network of standalone-postgresql-container (vps_microservices), whose
+# Postgres ("postgres" container) holds the jobs and API keys. Object storage on R2-storage
+# (Garage): add compose.garage.yaml (COMPOSE_FILE in .env).
+
+x-app: &app
+  image: jarvis-api:latest
+  build: { context: ., target: api }
+  restart: unless-stopped
+  env_file: .env
+  environment:
+    JARVIS_REDIS_URL: redis://redis:6379/0
+    JARVIS_STORAGE_LOCAL_ROOT: /data/outputs
+    JARVIS_WORKFLOWS_DIR: /workflows
+    JARVIS_PIPER_VOICES_DIR: /models/piper
+    JARVIS_WHISPER_DOWNLOAD_ROOT: /models/whisper
+  volumes:
+    - ${JARVIS_OUTPUTS_DIR:-./data/outputs}:/data/outputs
+    - ./workflows:/workflows:ro
+    - ./models/piper:/models/piper:ro
+  extra_hosts:
+    - "host.docker.internal:host-gateway"   # Linux hosts; built in with Docker Desktop
+  depends_on:
+    redis:
+      condition: service_healthy
+  networks: [jarvis, shared]
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: jarvis-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks: [jarvis]
+
+  api:
+    <<: *app
+    container_name: jarvis-api
+    ports:
+      # Localhost only by default. LAN access: JARVIS_BIND=0.0.0.0 in .env (README: security)
+      - "${JARVIS_BIND:-127.0.0.1}:${JARVIS_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # LLM jobs ("async": true chats): HTTP calls to Ollama, a few at once
+  worker-llm:
+    <<: *app
+    container_name: jarvis-worker-llm
+    command: celery -A jarvis.worker worker -Q llm -c 2 -n llm@%h --loglevel=INFO
+
+  # ComfyUI jobs (images, edits, videos): one at a time, ComfyUI has one GPU queue
+  worker-comfy:
+    <<: *app
+    container_name: jarvis-worker-comfy
+    command: celery -A jarvis.worker worker -Q comfy -c 1 -n comfy@%h --loglevel=INFO
+
+  # Whisper + Piper inside the worker (CPU, int8). Models: ./models
+  worker-audio:
+    <<: *app
+    image: jarvis-audio:latest
+    container_name: jarvis-worker-audio
+    build: { context: ., target: audio }
+    volumes:
+      - ${JARVIS_OUTPUTS_DIR:-./data/outputs}:/data/outputs
+      - ./models/piper:/models/piper:ro
+      - ./models/whisper:/models/whisper
+    deploy:
+      resources:
+        limits:
+          memory: ${JARVIS_AUDIO_MEMORY:-4g}
+
+  # Optional: Ollama in Docker instead of the native Windows app (CPU only here).
+  # COMPOSE_PROFILES=ollama and JARVIS_OLLAMA_URL=http://ollama:11434 in .env
+  ollama:
+    image: ollama/ollama:latest
+    container_name: jarvis-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    volumes:
+      - ./models/ollama:/root/.ollama
+    networks: [jarvis]
+
+volumes:
+  redis_data:
+
+networks:
+  jarvis:
+  shared:
+    name: ${SHARED_NETWORK:-vps_microservices}
+    external: true

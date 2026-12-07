@@ -1,0 +1,252 @@
+"""ComfyUI adapter (images, image edits, video) and its workflow templates.
+
+A template is a JSON file in jarvis/workflows (or JARVIS_WORKFLOWS_DIR, which can add or
+override templates):
+
+    {
+      "meta": {"description": "...", "kind": "image_generate",
+               "defaults": {"steps": 20, ...}, "required": ["prompt"]},
+      "workflow": { ...ComfyUI workflow in API format, with "{{name}}" placeholders... }
+    }
+
+A string that is exactly "{{name}}" becomes the parameter's value with its type (number,
+string...); "{{name}}" inside a longer string is replaced as text. Export a workflow from the
+ComfyUI interface with "Export (API)" and put placeholders where the gateway fills values in.
+"""
+
+import json
+import random
+import re
+import time
+import uuid
+from functools import lru_cache
+from pathlib import Path
+
+import httpx
+
+from jarvis.config import get_settings
+from jarvis.engines import EngineError
+
+BUILTIN_DIR = Path(__file__).resolve().parent.parent / "workflows"
+_PLACEHOLDER = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
+_MEDIA_KEYS = ("images", "gifs", "videos", "audio")
+
+
+class TemplateError(EngineError):
+    pass
+
+
+# ---------------------------------------------------------------- templates
+
+
+def _template_dirs() -> list[Path]:
+    dirs = [BUILTIN_DIR]
+    extra = get_settings().workflows_dir
+    if extra:
+        dirs.append(Path(extra))  # later wins: user templates override the built-in ones
+    return dirs
+
+
+@lru_cache
+def _load_templates_cached(dirs: tuple[Path, ...]) -> dict[str, dict]:
+    templates: dict[str, dict] = {}
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.json")):
+            data = json.loads(f.read_text(encoding="utf-8"))
+            if "workflow" not in data:
+                raise TemplateError(f"{f}: a template needs a 'workflow' key")
+            data.setdefault("meta", {})
+            templates[f.stem] = data
+    return templates
+
+
+def list_templates() -> dict[str, dict]:
+    return _load_templates_cached(tuple(_template_dirs()))
+
+
+def get_template(name: str) -> dict:
+    templates = list_templates()
+    if name not in templates:
+        raise TemplateError(f"Unknown workflow template {name!r}. Available: {', '.join(sorted(templates))}")
+    return templates[name]
+
+
+def template_placeholders(workflow) -> set[str]:
+    found: set[str] = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+        elif isinstance(node, str):
+            found.update(_PLACEHOLDER.findall(node))
+
+    walk(workflow)
+    return found
+
+
+def render_workflow(workflow: dict, values: dict) -> dict:
+    missing = template_placeholders(workflow) - set(values)
+    if missing:
+        raise TemplateError(f"Missing workflow parameters: {', '.join(sorted(missing))}")
+
+    def sub(node):
+        if isinstance(node, dict):
+            return {k: sub(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [sub(v) for v in node]
+        if isinstance(node, str):
+            whole = _PLACEHOLDER.fullmatch(node.strip())
+            if whole:
+                return values[whole.group(1)]
+            return _PLACEHOLDER.sub(lambda m: str(values[m.group(1)]), node)
+        return node
+
+    return sub(workflow)
+
+
+def build_from_template(name: str, params: dict) -> dict:
+    """Template + defaults + the request's parameters -> a ComfyUI workflow."""
+    tpl = get_template(name)
+    meta = tpl["meta"]
+    values = {"checkpoint": get_settings().comfyui_default_checkpoint, **meta.get("defaults", {})}
+    values.update({k: v for k, v in params.items() if v is not None})
+    for req in meta.get("required", []):
+        if values.get(req) in (None, ""):
+            raise TemplateError(f"Parameter {req!r} is required by template {name!r}")
+    if values.get("seed") in (None, -1):
+        values["seed"] = random.randint(0, 2**32 - 1)
+    return render_workflow(tpl["workflow"], values)
+
+
+# ---------------------------------------------------------------- client
+
+
+class ComfyUIClient:
+    def __init__(self, base_url: str | None = None):
+        s = get_settings()
+        self.base_url = (base_url or s.comfyui_url).rstrip("/")
+        self.timeout = s.comfyui_timeout
+        self.poll_interval = s.comfyui_poll_interval
+        self.client_id = str(uuid.uuid4())
+        self.http = httpx.Client(base_url=self.base_url, timeout=60)
+
+    def _request(self, method: str, path: str, **kw) -> httpx.Response:
+        try:
+            r = self.http.request(method, path, **kw)
+        except httpx.HTTPError as e:
+            raise EngineError(f"ComfyUI unreachable at {self.base_url}: {e}") from e
+        return r
+
+    def health(self) -> bool:
+        try:
+            return self.http.get("/system_stats", timeout=3).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def system_stats(self) -> dict:
+        r = self._request("GET", "/system_stats")
+        r.raise_for_status()
+        return r.json()
+
+    def upload_image(self, data: bytes, filename: str) -> str:
+        """Upload an input image; returns the name a LoadImage node takes."""
+        r = self._request(
+            "POST", "/upload/image",
+            files={"image": (filename, data)}, data={"overwrite": "true", "type": "input"},
+        )
+        if r.status_code >= 400:
+            raise EngineError(f"ComfyUI upload failed {r.status_code}: {r.text[:300]}")
+        info = r.json()
+        return f"{info['subfolder']}/{info['name']}" if info.get("subfolder") else info["name"]
+
+    def queue_prompt(self, workflow: dict) -> str:
+        r = self._request("POST", "/prompt", json={"prompt": workflow, "client_id": self.client_id})
+        if r.status_code >= 400:
+            raise EngineError(f"ComfyUI refused the workflow ({r.status_code}): {r.text[:1000]}")
+        data = r.json()
+        if data.get("node_errors"):
+            raise EngineError(f"ComfyUI node errors: {json.dumps(data['node_errors'])[:1000]}")
+        return data["prompt_id"]
+
+    def wait(self, prompt_id: str, on_progress=None, is_cancelled=None) -> dict:
+        """Poll /history until the prompt finishes; returns its history entry."""
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            if is_cancelled and is_cancelled():
+                self.cancel(prompt_id)
+                raise EngineError("Cancelled")
+            r = self._request("GET", f"/history/{prompt_id}")
+            if r.status_code == 200:
+                entry = r.json().get(prompt_id)
+                if entry:
+                    st = entry.get("status", {})
+                    if st.get("status_str") == "error":
+                        raise EngineError(f"ComfyUI execution error: {_error_message(st)}")
+                    if st.get("completed", True) and entry.get("outputs") is not None:
+                        return entry
+            if on_progress:
+                on_progress(self.queue_position(prompt_id))
+            time.sleep(self.poll_interval)
+        self.cancel(prompt_id)
+        raise EngineError(f"ComfyUI timed out after {self.timeout:.0f}s")
+
+    def queue_position(self, prompt_id: str) -> int | None:
+        r = self._request("GET", "/queue")
+        if r.status_code != 200:
+            return None
+        q = r.json()
+        if any(item[1] == prompt_id for item in q.get("queue_running", [])):
+            return 0
+        pending = sorted(q.get("queue_pending", []), key=lambda item: item[0])
+        for i, item in enumerate(pending, start=1):
+            if item[1] == prompt_id:
+                return i
+        return None
+
+    def cancel(self, prompt_id: str) -> None:
+        try:
+            self.http.post("/queue", json={"delete": [prompt_id]})
+            if self.queue_position(prompt_id) == 0:
+                self.http.post("/interrupt")
+        except httpx.HTTPError:
+            pass
+
+    def output_files(self, history_entry: dict) -> list[dict]:
+        files = []
+        for node_id, out in (history_entry.get("outputs") or {}).items():
+            for key in _MEDIA_KEYS:
+                for item in out.get(key, []) or []:
+                    if isinstance(item, dict) and item.get("filename") and item.get("type", "output") == "output":
+                        files.append({"node": node_id, **item})
+        return files
+
+    def download(self, item: dict) -> bytes:
+        r = self._request(
+            "GET", "/view",
+            params={"filename": item["filename"], "subfolder": item.get("subfolder", ""), "type": item.get("type", "output")},
+        )
+        if r.status_code >= 400:
+            raise EngineError(f"ComfyUI download failed {r.status_code} for {item['filename']}")
+        return r.content
+
+    def run(self, workflow: dict, on_progress=None, is_cancelled=None) -> list[tuple[str, bytes]]:
+        """Queue, wait, download: [(filename, bytes)]."""
+        prompt_id = self.queue_prompt(workflow)
+        entry = self.wait(prompt_id, on_progress=on_progress, is_cancelled=is_cancelled)
+        files = self.output_files(entry)
+        if not files:
+            raise EngineError("ComfyUI finished without output files (does the workflow have a Save node?)")
+        return [(f["filename"], self.download(f)) for f in files]
+
+
+def _error_message(status: dict) -> str:
+    for kind, data in status.get("messages", []):
+        if kind == "execution_error":
+            return f"{data.get('node_type')}: {data.get('exception_message', '').strip()}"
+    return "unknown error"

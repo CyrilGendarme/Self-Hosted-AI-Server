@@ -1,0 +1,59 @@
+"""Settings, read from the environment (and a local .env file)."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="JARVIS_", extra="ignore")
+
+    # Database: the shared Postgres (standalone-postgresql-container) by default
+    database_url: str = "postgresql+psycopg://jarvis:jarvis@postgres:5432/jarvis"
+
+    # Redis: Celery broker + result backend
+    redis_url: str = "redis://redis:6379/0"
+
+    # When true, tasks run inline in the API process (tests, debugging without workers)
+    celery_eager: bool = False
+
+    # Engines. host.docker.internal = the Windows/Linux host from inside the containers
+    ollama_url: str = "http://host.docker.internal:11434"
+    ollama_default_model: str = "qwen3:4b"
+    ollama_timeout: float = 300.0
+
+    comfyui_url: str = "http://host.docker.internal:8188"
+    comfyui_timeout: float = 1800.0
+    comfyui_poll_interval: float = 1.0
+    comfyui_default_checkpoint: str = "v1-5-pruned-emaonly.safetensors"
+    # Extra / overriding workflow templates (JSON in ComfyUI API format)
+    workflows_dir: Path | None = None
+
+    whisper_model: str = "small"
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
+    whisper_download_root: Path = Path("/models/whisper")
+
+    piper_voices_dir: Path = Path("/models/piper")
+    piper_default_voice: str = "en_US-lessac-medium"
+
+    # Storage of generated files: "local" (a folder) or "s3" (R2-storage / Garage, any S3)
+    storage_backend: str = "local"
+    storage_local_root: Path = Path("/data/outputs")
+    s3_endpoint_url: str = "http://r2s-garage:3900"
+    s3_region: str = "garage"
+    s3_bucket: str = "jarvis-outputs"
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+
+    # Limits
+    max_upload_bytes: int = 200 * 1024 * 1024
+
+    # Public base URL used to build file URLs returned to clients
+    public_base_url: str = "http://localhost:8000"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
