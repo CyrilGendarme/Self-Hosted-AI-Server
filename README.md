@@ -34,44 +34,89 @@ replaced or moved to another machine without changing them.
   laptop yet (no `.env` there). Switch later with `compose.garage.yaml` (see "Storage").
 - Redis is new (nothing existing provided one); it stays on JARVIS's private network.
 
-## This machine
+## Linux and Windows
 
-The original plan assumed an Ubuntu laptop with an Intel GPU. This one is **Windows 11**,
-AMD Ryzen 7 7730U with integrated **Radeon (Vega)** graphics, 15 GB RAM, ~108 GB free on C:.
-So:
+Everything installs and runs on both. Each script exists twice with the same name and options:
+`scripts/<name>.sh` (bash, Linux) and `scripts\<name>.ps1` (PowerShell, Windows). The
+containers, `.env` and the API are the same on both.
 
-- Docker Desktop (WSL2) runs the infrastructure; Ollama and ComfyUI run **natively on Windows**
-  and the containers reach them at `host.docker.internal`.
-- No CUDA, no Intel XPU. Ollama runs on CPU (try `OLLAMA_VULKAN=1` for its experimental
-  Vulkan backend on the iGPU). ComfyUI runs on CPU, or on the iGPU through DirectML.
-  Expect an SD 1.5 512×512 image in ~1-3 min on CPU; video is a "start it and come back" job.
-- Models that fit: `qwen3:4b` (~2.5 GB) as default, `qwen3:8b` (~5 GB) if RAM allows.
-- Note: the request said `~/Desktop/ProjectITS`; that folder doesn't exist, the project is in
-  `~/Desktop/ProjetsIT/SelfHostedIAServer` next to the other services.
+| | Linux | Windows |
+|---|---|---|
+| Docker | Docker Engine + compose plugin | Docker Desktop (WSL2 backend) |
+| Ollama, ComfyUI | native, listening on the `docker0` address (e.g. `172.17.0.1`): reachable by the containers, not by the LAN | native, on `127.0.0.1`: Docker Desktop forwards `host.docker.internal` to it |
+| Containers reach them at | `host.docker.internal` (mapped to the host by `extra_hosts: host-gateway`) | `host.docker.internal` |
+| ComfyUI web UI | `http://172.17.0.1:8188` | `http://127.0.0.1:8188` |
+
+Running the setup from WSL on a Windows machine whose Docker is Docker Desktop: use the
+Windows (PowerShell) steps, or the Linux ones with `OLLAMA_LISTEN=127.0.0.1` / `COMFYUI_LISTEN=127.0.0.1`.
+
+### GPUs
+
+`scripts/check-system.(sh|ps1)` prints the CPU, RAM, disk and GPUs and suggests the `--gpu` /
+`-Gpu` option for ComfyUI:
+
+| GPU | ComfyUI (`install-comfyui`) | Ollama |
+|---|---|---|
+| NVIDIA (RTX 20 series and newer) | `nvidia` (CUDA 13), Linux and Windows | uses it automatically |
+| AMD Radeon RX / PRO (recent) | `amd`: ROCm 7.2 on Linux; on Windows 11 AMD's ROCm wheels (the script links the steps) | ROCm-supported cards automatically |
+| Intel Arc / recent Iris Xe | `intel` (XPU) | CPU (or Intel's IPEX-LLM build) |
+| Integrated Radeon (e.g. Ryzen 7730U, Vega) | Windows: `directml`; Linux: `cpu` | CPU; try `OLLAMA_VULKAN=1` |
+| none | `cpu` | CPU |
+
+This laptop (LAPTOP-QMGE2VSP): Windows 11, Ryzen 7 7730U with integrated Radeon, 15 GB RAM,
+~108 GB free. ComfyUI: `directml` or `cpu` (benchmark both), Ollama on CPU with `qwen3:4b`
+(~2.5 GB; `qwen3:8b` ~5 GB if RAM allows). Expect an SD 1.5 512×512 image in about 1-3 min on
+CPU; video is a "start it and come back" job. The original plan said `~/Desktop/ProjectITS`;
+that folder doesn't exist, the project is in `~/Desktop/ProjetsIT/SelfHostedIAServer`.
 
 ## Setup order
 
-Do it in this order; each step works and can be checked before the next.
+Do it in this order; each step can be checked before the next. Commands: **Linux** first,
+**Windows** second. Scripts that download big things ask first or need the model named.
 
-### 1. Docker infrastructure prerequisites
+### 0. What the machine has
 
-Docker Desktop running, then the shared network and Postgres (once):
-
+```bash
+scripts/check-system.sh
+```
 ```powershell
-docker network create vps_microservices      # if it doesn't exist yet
+.\scripts\check-system.ps1
+```
+
+Linux packages the scripts use: `sudo apt install -y git curl jq python3 python3-venv openssl`
+(Fedora: `dnf install`). Windows: `winget install Git.Git Python.Python.3.12`.
+
+### 1. Docker, shared network, Postgres
+
+Linux: Docker Engine (<https://docs.docker.com/engine/install/>), then
+`sudo usermod -aG docker $USER` and log in again. Windows: Docker Desktop, started.
+
+```bash
+docker network create vps_microservices      # once, if it doesn't exist
+(cd ../standalone-postgresql-container && docker compose up -d)
+```
+```powershell
+docker network create vps_microservices
 cd ..\standalone-postgresql-container; docker compose up -d; cd ..\SelfHostedIAServer
 ```
 
 ### 2. Settings
 
+```bash
+cp .env.example .env && chmod 600 .env
+```
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Defaults: API on `127.0.0.1:8000` only, outputs in `./data/outputs`, engines on the host.
+Defaults: API on `127.0.0.1:8000` only, outputs in `./data/outputs`, engines on the host. The
+same `.env` works on both systems.
 
 ### 3. Database in the shared Postgres
 
+```bash
+scripts/register-postgres-db.sh
+```
 ```powershell
 .\scripts\register-postgres-db.ps1
 ```
@@ -83,53 +128,69 @@ JARVIS creates its tables (`jarvis_jobs`, `jarvis_api_keys`) at startup.
 
 ### 4. Ollama (LLM)
 
-Install the Windows app from <https://ollama.com/download>, then:
-
+```bash
+scripts/install-ollama.sh            # official installer + systemd override to listen on docker0
+```
 ```powershell
-ollama pull qwen3:4b
-ollama run qwen3:4b "Hello JARVIS, introduce yourself."
+.\scripts\install-ollama.ps1         # winget
 ```
 
-It listens on `127.0.0.1:11434`; Docker Desktop forwards `host.docker.internal` to it. Keep it
-off the LAN: the gateway is the only way in.
+Both offer to pull `qwen3:4b`. On Linux, use the CLI with `export OLLAMA_HOST=172.17.0.1:11434`
+(the script prints the address). Test: `ollama run qwen3:4b "Hello JARVIS"`.
 
 ### 5. Start JARVIS
 
+```bash
+docker compose up -d --build
+scripts/create-key.sh my-first-app           # prints the key once
+scripts/create-key.sh admin --admin          # admin: raw workflows, sees every job
+```
 ```powershell
 docker compose up -d --build
-.\scripts\create-key.ps1 my-first-app            # prints the key once
-.\scripts\create-key.ps1 admin -Admin            # admin: raw workflows, sees every job
+.\scripts\create-key.ps1 my-first-app
+.\scripts\create-key.ps1 admin -Admin
 ```
 
-Open <http://localhost:8000/docs>. Check: `GET /health`, then `GET /api/v1/engines` with the key.
+Open <http://localhost:8000/docs>. Check `GET /health`, then `GET /api/v1/engines` with the key.
 
 ### 6. ComfyUI (images, edits, video)
 
-The Windows portable build is the simplest (<https://github.com/comfyanonymous/ComfyUI/releases>,
-`ComfyUI_windows_portable`); run `run_cpu.bat`, or set it up for the AMD iGPU with DirectML
-(`pip install torch-directml`, then `python main.py --directml`). Benchmark both and keep the faster.
+```bash
+scripts/install-comfyui.sh --gpu cpu          # or nvidia | amd | intel; add --video for AnimateDiff
+scripts/download-comfy-models.sh sd15         # SD 1.5 fp16, ~2 GB
+scripts/start-comfyui.sh                      # keep it running (or a systemd unit / tmux)
+```
+```powershell
+.\scripts\install-comfyui.ps1 -Gpu directml   # or cpu | nvidia | amd | intel; add -Video
+.\scripts\download-comfy-models.ps1 sd15
+.\scripts\start-comfyui.ps1
+```
 
-It must listen on `127.0.0.1:8188` (default). One model to start, SD 1.5 (~4 GB), into
-`ComfyUI/models/checkpoints/`: `v1-5-pruned-emaonly.safetensors`
-(<https://huggingface.co/Comfy-Org/stable-diffusion-v1-5-archive>). Another checkpoint: set
-`JARVIS_COMFYUI_DEFAULT_CHECKPOINT` or send `"checkpoint"` per request.
+ComfyUI goes in `./engines/ComfyUI` with its own venv (`JARVIS_ENGINES_DIR` to put it
+elsewhere). Windows alternative without Python: the `ComfyUI_windows_portable` release
+(<https://github.com/Comfy-Org/ComfyUI/releases>), started on `127.0.0.1:8188`.
 
-Video (AnimateDiff) needs the custom nodes **ComfyUI-AnimateDiff-Evolved** and
-**ComfyUI-VideoHelperSuite** (ComfyUI Manager) and a motion module (`mm_sd_v15_v2.ckpt`,
-~1.8 GB) in `models/animatediff_models`. Optional, last.
+Video (optional, last): install with `--video` / `-Video` (AnimateDiff-Evolved and
+VideoHelperSuite custom nodes), then `download-comfy-models animatediff` (~1.8 GB).
 
 ### 7. Speech: Whisper and Piper
 
-Nothing to install: they run inside `worker-audio`. Whisper downloads its model on the first
-transcription (`small`, ~460 MB, into `./models/whisper`). Piper needs a voice:
+Nothing to install: they run inside `worker-audio` on both systems. Whisper downloads its model
+on the first transcription (`small`, ~460 MB, into `./models/whisper`). Piper needs a voice:
 
+```bash
+scripts/download-piper-voice.sh en_US-lessac-medium      # ~60 MB
+scripts/download-piper-voice.sh fr_FR-siwis-medium       # French
+```
 ```powershell
-.\scripts\download-piper-voice.ps1 en_US-lessac-medium     # ~60 MB
-.\scripts\download-piper-voice.ps1 fr_FR-siwis-medium      # French
+.\scripts\download-piper-voice.ps1 en_US-lessac-medium
 ```
 
 ### 8. Check everything
 
+```bash
+scripts/smoke-test.sh jv_...
+```
 ```powershell
 .\scripts\smoke-test.ps1 -Key jv_...
 ```
@@ -138,9 +199,10 @@ Chat, image, TTS, then STT on the TTS output; offline engines are skipped.
 
 ### Later (from the plan, not needed now)
 
-Kdenlive and Blender are desktop apps (install them normally on Windows; `/api/v1/3d` is not
-built). InvokeAI: optional creative UI, check its AMD/Windows support first. Prometheus/Grafana,
-Caddy, Keycloak, LangGraph: when the platform is in use.
+Kdenlive and Blender are desktop apps: `sudo apt install kdenlive blender` /
+`winget install KDE.Kdenlive BlenderFoundation.Blender` (`/api/v1/3d` is not built). InvokeAI:
+optional creative UI, check its support for your GPU first. Prometheus/Grafana, Caddy,
+Keycloak, LangGraph: when the platform is in use.
 
 ## API
 
@@ -196,7 +258,8 @@ Applications then call it with `"template": "<file name>"` and `"params": {...}`
 ## Storage
 
 - **local** (default): `./data/outputs/jobs/<job id>/…`. Another disk: `JARVIS_OUTPUTS_DIR`.
-- **R2-storage** (Garage): once it runs (its README; locally `CADDY_TLS=internal`), from its folder:
+- **R2-storage** (Garage): once it runs (its README; locally `CADDY_TLS=internal`; its `r2s`
+  script is bash: on Windows run it from WSL or Git Bash), from its folder:
 
   ```bash
   scripts/r2s key create jarvis
@@ -212,8 +275,9 @@ Applications then call it with `"template": "<file name>"` and `"params": {...}`
 ## Security and network
 
 - The API is published on `127.0.0.1` only. For your LAN: `JARVIS_BIND=0.0.0.0` (and
-  `JARVIS_PUBLIC_BASE_URL=http://<laptop-ip>:8000`), and allow port 8000 on the Windows
-  firewall for the private profile only. Redis, Postgres, Ollama and ComfyUI stay unexposed.
+  `JARVIS_PUBLIC_BASE_URL=http://<machine-ip>:8000`), then allow port 8000 from the LAN only:
+  Linux `sudo ufw allow from 192.168.0.0/16 to any port 8000 proto tcp`; Windows firewall rule
+  for the Private profile. Redis, Postgres, Ollama and ComfyUI stay unexposed.
 - Not on the internet as is: put it behind a VPN (Tailscale/WireGuard) or an HTTPS reverse proxy.
 - Keys: `docker compose exec api python -m jarvis.cli list-keys | revoke-key <name>`.
   Non-admin keys see only their own jobs and files, and can only use templates.
@@ -226,9 +290,11 @@ queue against this Redis. Applications don't change.
 
 ## Development
 
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]" && .venv/bin/pytest
+```
 ```powershell
-python -m venv .venv; .\.venv\Scripts\pip install -e ".[dev]"
-.\.venv\Scripts\python -m pytest
+python -m venv .venv; .\.venv\Scripts\pip install -e ".[dev]"; .\.venv\Scripts\python -m pytest
 ```
 
 Tests use SQLite, in-process (eager) Celery and mocked engines.
@@ -240,4 +306,4 @@ Tests use SQLite, in-process (eager) Celery and mocked engines.
 | `jarvis/engines/` | Ollama, ComfyUI (+ templates), Whisper, Piper adapters |
 | `jarvis/db.py`, `jarvis/auth.py`, `jarvis/storage.py` | jobs/keys tables, API keys, local/S3 storage |
 | `compose.yaml`, `compose.garage.yaml`, `Dockerfile` | containers |
-| `scripts/` | Postgres registration, keys, Piper voices, smoke test |
+| `scripts/` | each as `.sh` and `.ps1`: system check, Ollama / ComfyUI install, models, Postgres registration, keys, Piper voices, smoke test |

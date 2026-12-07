@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     comfyui_url: str = "http://host.docker.internal:8188"
     comfyui_timeout: float = 1800.0
     comfyui_poll_interval: float = 1.0
-    comfyui_default_checkpoint: str = "v1-5-pruned-emaonly.safetensors"
+    comfyui_default_checkpoint: str = "v1-5-pruned-emaonly-fp16.safetensors"
     # Extra / overriding workflow templates (JSON in ComfyUI API format)
     workflows_dir: Path | None = None
 

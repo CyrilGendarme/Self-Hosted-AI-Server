@@ -1,0 +1,15 @@
+<#
+Starts ComfyUI from engines\ComfyUI on 127.0.0.1:8188 (Docker Desktop forwards
+host.docker.internal to it). Web UI: http://127.0.0.1:8188
+  .\scripts\start-comfyui.ps1 [extra ComfyUI flags]     e.g. --lowvram
+#>
+$root = Resolve-Path (Join-Path $PSScriptRoot "..")
+$engines = if ($env:JARVIS_ENGINES_DIR) { $env:JARVIS_ENGINES_DIR } else { Join-Path $root "engines" }
+$dir = Join-Path $engines "ComfyUI"
+if (-not (Test-Path "$dir\venv\Scripts\python.exe")) { throw "ComfyUI not installed: .\scripts\install-comfyui.ps1" }
+$gpu = (Get-Content "$dir\.jarvis-gpu" -ErrorAction SilentlyContinue)
+$flags = @("--listen", "127.0.0.1", "--port", "8188")
+if ($gpu -eq "cpu") { $flags += "--cpu" }
+if ($gpu -eq "directml") { $flags += "--directml" }
+Push-Location $dir
+try { & "$dir\venv\Scripts\python.exe" main.py @flags @args } finally { Pop-Location }

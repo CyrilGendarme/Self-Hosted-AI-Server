@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Starts ComfyUI from engines/ComfyUI, listening where the JARVIS containers reach it:
+# the docker0 address (not the LAN). Its web UI: http://<that address>:8188
+#   scripts/start-comfyui.sh [extra ComfyUI flags]      e.g. --lowvram
+source "$(dirname "$0")/lib.sh"
+DIR="$ENGINES_DIR/ComfyUI"
+[ -x "$DIR/venv/bin/python" ] || die "ComfyUI not installed: scripts/install-comfyui.sh"
+LISTEN="${COMFYUI_LISTEN:-$(docker_host_ip)}"; LISTEN="${LISTEN:-127.0.0.1}"
+FLAGS=()
+[ "$(cat "$DIR/.jarvis-gpu" 2>/dev/null)" = cpu ] && FLAGS+=(--cpu)
+info "ComfyUI on http://$LISTEN:8188"
+cd "$DIR" && exec venv/bin/python main.py --listen "$LISTEN" --port 8188 "${FLAGS[@]}" "$@"
