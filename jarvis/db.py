@@ -1,12 +1,12 @@
-"""Database: SQLAlchemy models (jobs, API keys) and sessions."""
+"""Database: SQLAlchemy models (jobs, API keys, profiles, feedback) and sessions."""
 
 import enum
 import uuid
 from datetime import datetime, timezone
 from functools import lru_cache
 
-from sqlalchemy import JSON, DateTime, Enum, ForeignKey, String, Text, create_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy import JSON, DateTime, Enum, ForeignKey, String, Text, UniqueConstraint, create_engine, inspect, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from jarvis.config import get_settings
 
@@ -47,6 +47,24 @@ QUEUE_OF_KIND = {
 }
 
 
+class ProfileEngine(str, enum.Enum):
+    llm = "llm"        # chat (Ollama)
+    image = "image"    # image_generate, image_edit (ComfyUI)
+    video = "video"    # video_generate (ComfyUI)
+    tts = "tts"        # audio_synthesize (Piper)
+    stt = "stt"        # audio_transcribe (faster-whisper)
+
+
+ENGINE_OF_KIND = {
+    JobKind.chat: ProfileEngine.llm,
+    JobKind.image_generate: ProfileEngine.image,
+    JobKind.image_edit: ProfileEngine.image,
+    JobKind.video_generate: ProfileEngine.video,
+    JobKind.audio_synthesize: ProfileEngine.tts,
+    JobKind.audio_transcribe: ProfileEngine.stt,
+}
+
+
 class ApiKey(Base):
     __tablename__ = "jarvis_api_keys"
 
@@ -79,6 +97,46 @@ class Job(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Profile used, if any. No foreign key: the job and its feedback outlive a deleted profile
+    profile_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+
+    feedback: Mapped["Feedback | None"] = relationship(back_populates="job", uselist=False, lazy="selectin")
+
+
+class Profile(Base):
+    """A named preset for one engine and model: model + settings (system prompt, options, template...)."""
+
+    __tablename__ = "jarvis_profiles"
+    __table_args__ = (UniqueConstraint("engine", "name", name="uq_jarvis_profiles_engine_name"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(100))
+    engine: Mapped[ProfileEngine] = mapped_column(Enum(ProfileEngine, native_enum=False, length=16), index=True)
+    # Ollama model, ComfyUI checkpoint, Piper voice or Whisper size; empty = server default
+    model: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    settings: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Training: the jobs run with this profile accept ok/nok feedback
+    training: Mapped[bool] = mapped_column(default=False)
+    # Shared: every key can use it; otherwise only its owner (and admins)
+    shared: Mapped[bool] = mapped_column(default=False)
+    owner_key_id: Mapped[str | None] = mapped_column(ForeignKey("jarvis_api_keys.id"), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class Feedback(Base):
+    """ok/nok on one job, sent with the answer or any time later. One per job: the last one wins."""
+
+    __tablename__ = "jarvis_feedback"
+
+    job_id: Mapped[str] = mapped_column(ForeignKey("jarvis_jobs.id", ondelete="CASCADE"), primary_key=True)
+    ok: Mapped[bool] = mapped_column()
+    api_key_id: Mapped[str | None] = mapped_column(ForeignKey("jarvis_api_keys.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    job: Mapped[Job] = relationship(back_populates="feedback")
 
 
 @lru_cache
@@ -95,9 +153,24 @@ def get_sessionmaker() -> sessionmaker:
     return sessionmaker(bind=get_engine(), expire_on_commit=False)
 
 
+# Columns added after a table first shipped: create_all does not add columns to existing tables
+_ADDED_COLUMNS = {
+    "jarvis_jobs": {"profile_id": "VARCHAR(36)"},
+}
+
+
 def init_db() -> None:
-    """Create the tables (idempotent)."""
-    Base.metadata.create_all(get_engine())
+    """Create the tables and add missing columns (idempotent)."""
+    engine = get_engine()
+    Base.metadata.create_all(engine)
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table, columns in _ADDED_COLUMNS.items():
+            have = {c["name"] for c in insp.get_columns(table)}
+            for name, ddl in columns.items():
+                if name not in have:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+                    conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_{name} ON {table} ({name})"))
 
 
 def get_db():

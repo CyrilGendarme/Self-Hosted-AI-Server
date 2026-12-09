@@ -273,10 +273,11 @@ Keycloak, LangGraph: when the platform is in use.
 
 Every `/api/v1` call needs `X-API-Key: <key>` (or `Authorization: Bearer <key>`).
 Long work returns a **job** (`202`); poll `GET /api/v1/jobs/{id}` (add `?wait=30` to long-poll).
+Every generation request takes an optional `profile` (see [Profiles and feedback](#profiles-and-feedback)).
 
 | Endpoint | |
 |---|---|
-| `POST /api/v1/chat` | LLM conversation, synchronous. `{"prompt": "..."}` or `{"messages": [...]}`, `model`, `system`, `options`, `think`; `"async": true` returns a job |
+| `POST /api/v1/chat` | LLM conversation, synchronous. `{"prompt": "..."}` or `{"messages": [...]}`, `model`, `system`, `options`, `think`; `"async": true` returns a job. The answer carries a task uid, `id` |
 | `GET /api/v1/llm/models` | Ollama models installed |
 | `POST /api/v1/images/generate` | text to image → job. `prompt`, `negative_prompt`, `width`, `height`, `steps`, `cfg`, `seed`, `checkpoint`, `template`, `params` |
 | `POST /api/v1/images/edit` | multipart: `image` + `prompt`, `denoise` (0-1)… → job |
@@ -288,6 +289,9 @@ Long work returns a **job** (`202`); poll `GET /api/v1/jobs/{id}` (add `?wait=30
 | `GET /api/v1/jobs/{id}` · `GET /api/v1/jobs` · `DELETE /api/v1/jobs/{id}` | status / list / cancel |
 | `GET /api/v1/files/{key}` | download an output (only the job's own key, or an admin) |
 | `GET /api/v1/engines` | engines online, worker queues |
+| `POST/GET /api/v1/profiles` · `GET/PATCH/DELETE /api/v1/profiles/{id or name}` | profiles: create, list (`?engine=`, `?model=`), read, change, delete |
+| `POST/GET/DELETE /api/v1/feedback/{uid}` | ok/nok on a task of a training profile |
+| `GET /api/v1/feedback` | training samples with their ok/nok (`?profile=`, `?ok=`, `?format=jsonl`) |
 | `GET /health` | liveness, no key |
 
 ```powershell
@@ -311,6 +315,50 @@ A finished job:
  "result": {"files": [{"key": "jobs/…/00_img_00001_.png", "url": "http://localhost:8000/api/v1/files/jobs/…/00_img_00001_.png",
             "content_type": "image/png", "size": 412345}], "seed": 1234, "template": "txt2img_sd15"}}
 ```
+
+### Profiles and feedback
+
+A **profile** is a named preset for one engine and one model: the model plus settings. Several
+profiles can use the same model ("qwen3:4b-brief", "qwen3:4b-french"...). A request names one
+with `"profile": "<name or id>"` (a form field for the multipart endpoints). The profile fills in
+what the request leaves empty; anything the request sets wins (for `options` and template `params`,
+key by key).
+
+| `engine` | used by | `model` is | `settings` |
+|---|---|---|---|
+| `llm` | `/chat` | Ollama model | `system`, `options`, `think` |
+| `image` | `/images/generate`, `/images/edit` | ComfyUI checkpoint | `template`, `edit_template`, `params` |
+| `video` | `/videos/generate` | ComfyUI checkpoint | `template`, `params` |
+| `tts` | `/audio/synthesize` | Piper voice | `length_scale`, `speaker_id` |
+| `stt` | `/audio/transcribe` | Whisper size | `language`, `task`, `word_timestamps` |
+
+Names are unique per engine. A profile belongs to the key that created it; admin keys see and
+change all of them and can make one `"shared": true` (usable by every key).
+
+```bash
+H='X-API-Key: jv_...'
+curl -H "$H" -H 'Content-Type: application/json' http://localhost:8000/api/v1/profiles -d '{
+  "name": "brief", "engine": "llm", "model": "qwen3:4b", "training": true,
+  "settings": {"system": "Answer in two sentences.", "options": {"temperature": 0.3}, "think": false}}'
+curl -H "$H" -H 'Content-Type: application/json' http://localhost:8000/api/v1/chat \
+  -d '{"prompt": "What is a PLC?", "profile": "brief"}'
+# -> {"id": "<uid>", "profile": "brief", "feedback_url": "/api/v1/feedback/<uid>", "content": "...", ...}
+```
+
+**Feedback.** Every task has a uid: the `id` of the job, and of a synchronous chat answer too
+(sync chats are now recorded as finished jobs, so `GET /api/v1/jobs/{uid}` shows them). When the
+profile has `"training": true`, the task takes an ok/nok, right away or any time later, from the
+key that ran it (or an admin):
+
+```bash
+curl -H "$H" -H 'Content-Type: application/json' http://localhost:8000/api/v1/feedback/<uid> -d '{"ok": false}'
+```
+
+Sending again replaces it; `DELETE` removes it. Only finished, successful tasks take feedback.
+A task keeps the training state its profile had when it ran: switching training off later does
+not close the feedback on earlier tasks. `GET /api/v1/profiles/{name}` shows the ok/nok counts.
+`GET /api/v1/feedback?profile=brief&format=jsonl` exports the samples (input, output, ok) for
+training, one JSON object per line; it still works with the id of a deleted profile.
 
 ### Workflow templates
 

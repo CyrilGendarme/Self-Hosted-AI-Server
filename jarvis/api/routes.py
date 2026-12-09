@@ -6,16 +6,22 @@ import uuid
 from pathlib import PurePosixPath
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from jarvis.api.schemas import (
-    ChatRequest, ChatResponse, ImageGenerateRequest, JobList, JobOut, SynthesizeRequest, VideoGenerateRequest,
+    SETTINGS_OF_ENGINE, ChatRequest, ChatResponse, FeedbackIn, FeedbackList, FeedbackOut, FeedbackSample,
+    ImageGenerateRequest, JobList, JobOut, ProfileCreate, ProfileList, ProfileOut, ProfileUpdate, SynthesizeRequest,
+    VideoGenerateRequest,
 )
 from jarvis.auth import require_api_key
 from jarvis.config import get_settings
-from jarvis.db import ApiKey, Job, JobKind, JobStatus, get_db, utcnow
+from jarvis.db import (
+    ENGINE_OF_KIND, ApiKey, Feedback, Job, JobKind, JobStatus, Profile, ProfileEngine, get_db, utcnow,
+)
 from jarvis.engines import EngineError
 from jarvis.engines.comfyui import ComfyUIClient, TemplateError, get_template, list_templates
 from jarvis.engines.ollama import OllamaClient
@@ -29,19 +35,40 @@ IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/bmp"}
 # ---------------------------------------------------------------- jobs plumbing
 
 
+def feedback_url(job: Job) -> str | None:
+    return f"/api/v1/feedback/{job.id}" if accepts_feedback(job) else None
+
+
+def accepts_feedback(job: Job) -> bool:
+    """Feedback is on for jobs run with a profile that was in training at the time."""
+    return bool(((job.params or {}).get("profile") or {}).get("training"))
+
+
 def job_out(job: Job) -> JobOut:
+    fixed = {"status_url", "profile", "feedback", "feedback_url"}
     return JobOut.model_validate(
-        {**{c: getattr(job, c) for c in JobOut.model_fields if c != "status_url"},
-         "status_url": f"/api/v1/jobs/{job.id}"}
+        {**{c: getattr(job, c) for c in JobOut.model_fields if c not in fixed},
+         "status_url": f"/api/v1/jobs/{job.id}",
+         "profile": ((job.params or {}).get("profile") or {}).get("name"),
+         "feedback": job.feedback.ok if job.feedback else None,
+         "feedback_url": feedback_url(job)}
     )
 
 
-def create_job(db: Session, key: ApiKey, kind: JobKind, params: dict, job_id: str | None = None) -> Job:
-    from jarvis.worker import enqueue
-
-    job = Job(kind=kind, params=params, api_key_id=key.id)
+def new_job(key: ApiKey, kind: JobKind, params: dict, profile: Profile | None, job_id: str | None = None) -> Job:
+    if profile is not None:  # snapshot: the job keeps it even if the profile changes or goes
+        params = {**params, "profile": {"id": profile.id, "name": profile.name, "training": profile.training}}
+    job = Job(kind=kind, params=params, api_key_id=key.id, profile_id=profile.id if profile else None)
     if job_id:
         job.id = job_id
+    return job
+
+
+def create_job(db: Session, key: ApiKey, kind: JobKind, params: dict, job_id: str | None = None,
+               profile: Profile | None = None) -> Job:
+    from jarvis.worker import enqueue
+
+    job = new_job(key, kind, params, profile, job_id)
     db.add(job)
     db.commit()
     try:
@@ -75,6 +102,45 @@ async def save_upload(upload: UploadFile, job_id: str, allowed_prefix: tuple[str
     return get_storage().put_bytes(f"jobs/{job_id}/input/{name}", data, ctype)
 
 
+# ---------------------------------------------------------------- profiles plumbing
+
+
+def can_use(key: ApiKey, p: Profile) -> bool:
+    return p.shared or key.is_admin or p.owner_key_id == key.id
+
+
+def find_profile(db: Session, key: ApiKey, ref: str, engine: ProfileEngine | None = None) -> Profile:
+    """A profile by id, or by name (within `engine` when given). 404 when the key cannot use it."""
+    p = db.get(Profile, ref)
+    if p is None:
+        q = select(Profile).where(Profile.name == ref)
+        if engine is not None:
+            q = q.where(Profile.engine == engine)
+        found = [x for x in db.scalars(q).all() if can_use(key, x)]
+        if len(found) > 1:
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                f"Profile name {ref!r} exists for several engines: give 'engine' or the id")
+        p = found[0] if found else None
+    if p is None or not can_use(key, p):
+        raise HTTPException(status.HTTP_404_NOT_FOUND,
+                            f"Profile {ref!r} not found" + (f" for engine {engine.value}" if engine else ""))
+    if engine is not None and p.engine != engine:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Profile {ref!r} is for {p.engine.value}, not {engine.value}")
+    return p
+
+
+def use_profile(db: Session, key: ApiKey, ref: str | None, kind: JobKind) -> tuple[Profile | None, dict]:
+    """The profile a request names (or None) and its settings."""
+    if not ref:
+        return None, {}
+    p = find_profile(db, key, ref, ENGINE_OF_KIND[kind])
+    return p, dict(p.settings or {})
+
+
+def _first(*values):
+    return next((v for v in values if v is not None), None)
+
+
 def _check_template(name: str, kind: JobKind) -> None:
     try:
         tpl = get_template(name)
@@ -90,15 +156,33 @@ def _check_template(name: str, kind: JobKind) -> None:
 
 @router.post("/chat", response_model=ChatResponse | JobOut, tags=["llm"])
 def chat(req: ChatRequest, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
-    """Conversation with the local LLM (Ollama). Synchronous; `"async": true` returns a job."""
-    params = {"messages": req.to_messages(), "model": req.model, "options": req.options,
-              "system": req.system, "think": req.think}
+    """Conversation with the local LLM (Ollama). Synchronous; `"async": true` returns a job.
+
+    Either way the answer has a task uid (`id`), for GET /api/v1/jobs/{id} and, with a training
+    profile, POST /api/v1/feedback/{id}.
+    """
+    prof, ps = use_profile(db, key, req.profile, JobKind.chat)
+    options = {**(ps.get("options") or {}), **(req.options or {})}
+    params = {"messages": req.to_messages(), "model": req.model or (prof.model if prof else None),
+              "options": options or None, "system": _first(req.system, ps.get("system")),
+              "think": _first(req.think, ps.get("think"))}
     if req.run_async:
-        return job_out(create_job(db, key, JobKind.chat, params))
+        return job_out(create_job(db, key, JobKind.chat, params, profile=prof))
+
+    # Synchronous: answered here, recorded as a finished job so it has a uid and can get feedback
+    job = new_job(key, JobKind.chat, params, prof)
+    job.status, job.started_at = JobStatus.running, utcnow()
+    db.add(job)
+    db.commit()
     try:
-        return OllamaClient().chat(**params)
+        out = OllamaClient().chat(**params)
     except EngineError as e:
+        job.status, job.error, job.finished_at = JobStatus.failed, str(e), utcnow()
+        db.commit()
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(e)) from e
+    job.status, job.result, job.progress, job.finished_at = JobStatus.succeeded, out, 1.0, utcnow()
+    db.commit()
+    return ChatResponse(**out, id=job.id, profile=prof.name if prof else None, feedback_url=feedback_url(job))
 
 
 @router.get("/llm/models", tags=["llm"])
@@ -112,16 +196,30 @@ def llm_models(key: ApiKey = Depends(require_api_key)):
 # ---------------------------------------------------------------- images / video (ComfyUI)
 
 
+DEFAULT_TEMPLATE = {
+    JobKind.image_generate: "txt2img_sd15",
+    JobKind.image_edit: "img2img_sd15",
+    JobKind.video_generate: "animatediff_txt2vid",
+}
+
+
+def _profile_params(prof: Profile | None, ps: dict) -> dict:
+    """Template parameters from a profile: its params, and its model as the checkpoint."""
+    return {**(ps.get("params") or {}), **({"checkpoint": prof.model} if prof and prof.model else {})}
+
+
 def _comfy_job(req: ImageGenerateRequest, kind: JobKind, key: ApiKey, db: Session) -> JobOut:
+    prof, ps = use_profile(db, key, req.profile, kind)
     if req.workflow is not None:
         if not key.is_admin:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Raw workflows need an admin key; use a template")
-        return job_out(create_job(db, key, kind, {"workflow": req.workflow}))
-    _check_template(req.template, kind)
-    params = req.template_params()
-    if "prompt" in get_template(req.template)["meta"].get("required", []) and not params.get("prompt"):
+        return job_out(create_job(db, key, kind, {"workflow": req.workflow}, profile=prof))
+    template = req.template or ps.get("template") or DEFAULT_TEMPLATE[kind]
+    _check_template(template, kind)
+    params = {**_profile_params(prof, ps), **req.template_params()}
+    if "prompt" in get_template(template)["meta"].get("required", []) and not params.get("prompt"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "'prompt' is required")
-    return job_out(create_job(db, key, kind, {"template": req.template, "params": params}))
+    return job_out(create_job(db, key, kind, {"template": template, "params": params}, profile=prof))
 
 
 @router.post("/images/generate", response_model=JobOut, status_code=202, tags=["images"])
@@ -140,12 +238,15 @@ async def images_edit(
     cfg: float | None = Form(None),
     seed: int | None = Form(None),
     checkpoint: str | None = Form(None),
-    template: str = Form("img2img_sd15"),
+    template: str | None = Form(None, description="Default img2img_sd15, or the profile's edit_template"),
     params: str | None = Form(None, description="Extra template parameters, JSON object"),
+    profile: str | None = Form(None, description="Image profile name or id"),
     key: ApiKey = Depends(require_api_key),
     db: Session = Depends(get_db),
 ):
     """Edit an image from a prompt (ComfyUI img2img or any image_edit template). Returns a job."""
+    prof, ps = use_profile(db, key, profile, JobKind.image_edit)
+    template = template or ps.get("edit_template") or DEFAULT_TEMPLATE[JobKind.image_edit]
     _check_template(template, JobKind.image_edit)
     if image.content_type not in IMAGE_TYPES:
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"Image type {image.content_type} not supported")
@@ -158,8 +259,9 @@ async def images_edit(
                                      cfg=cfg, seed=seed, checkpoint=checkpoint).items() if v is not None}
     job_id = str(uuid.uuid4())
     input_key = await save_upload(image, job_id, ("image/",))
+    merged = {**_profile_params(prof, ps), **extra, **values}
     return job_out(create_job(db, key, JobKind.image_edit,
-                              {"template": template, "params": {**extra, **values}, "input_key": input_key}, job_id))
+                              {"template": template, "params": merged, "input_key": input_key}, job_id, prof))
 
 
 @router.post("/videos/generate", response_model=JobOut, status_code=202, tags=["videos"])
@@ -186,24 +288,31 @@ def workflows(key: ApiKey = Depends(require_api_key)):
 async def audio_transcribe(
     file: UploadFile = File(..., description="Audio or video file (wav, mp3, m4a, ogg, mp4...)"),
     language: str | None = Form(None, description="ISO code (en, fr...); empty = detect"),
-    task: str = Form("transcribe", pattern="^(transcribe|translate)$"),
+    task: str | None = Form(None, pattern="^(transcribe|translate)$", description="Default transcribe"),
     model: str | None = Form(None, description="Whisper size: tiny, base, small, medium..."),
-    word_timestamps: bool = Form(False),
+    word_timestamps: bool | None = Form(None, description="Default false"),
+    profile: str | None = Form(None, description="Speech-to-text (stt) profile name or id"),
     key: ApiKey = Depends(require_api_key),
     db: Session = Depends(get_db),
 ):
     """Speech to text (faster-whisper). Returns a job; its result has text, segments, .txt and .srt files."""
+    prof, ps = use_profile(db, key, profile, JobKind.audio_transcribe)
     job_id = str(uuid.uuid4())
     input_key = await save_upload(file, job_id, ("audio/", "video/", "application/octet-stream"))
-    params = {"input_key": input_key, "language": language, "task": task, "model": model,
-              "word_timestamps": word_timestamps}
-    return job_out(create_job(db, key, JobKind.audio_transcribe, params, job_id))
+    params = {"input_key": input_key, "language": language or ps.get("language"),
+              "task": task or ps.get("task") or "transcribe", "model": model or (prof.model if prof else None),
+              "word_timestamps": bool(_first(word_timestamps, ps.get("word_timestamps"), False))}
+    return job_out(create_job(db, key, JobKind.audio_transcribe, params, job_id, prof))
 
 
 @router.post("/audio/synthesize", response_model=JobOut, status_code=202, tags=["audio"])
 def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
     """Text to speech (Piper). Returns a job; its result has a WAV file."""
-    return job_out(create_job(db, key, JobKind.audio_synthesize, req.model_dump()))
+    prof, ps = use_profile(db, key, req.profile, JobKind.audio_synthesize)
+    params = {"text": req.text, "voice": req.voice or (prof.model if prof else None),
+              "length_scale": _first(req.length_scale, ps.get("length_scale")),
+              "speaker_id": _first(req.speaker_id, ps.get("speaker_id"))}
+    return job_out(create_job(db, key, JobKind.audio_synthesize, params, profile=prof))
 
 
 @router.get("/audio/voices", tags=["audio"])
@@ -236,6 +345,7 @@ def get_job(
 def list_jobs(
     status_: JobStatus | None = Query(None, alias="status"),
     kind: JobKind | None = None,
+    profile_id: str | None = None,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     key: ApiKey = Depends(require_api_key),
@@ -244,6 +354,8 @@ def list_jobs(
     q = select(Job)
     if not key.is_admin:
         q = q.where(Job.api_key_id == key.id)
+    if profile_id:
+        q = q.where(Job.profile_id == profile_id)
     if status_:
         q = q.where(Job.status == status_)
     if kind:
@@ -268,6 +380,212 @@ def cancel_job(job_id: str, key: ApiKey = Depends(require_api_key), db: Session 
             except Exception:
                 pass
     return job_out(job)
+
+
+# ---------------------------------------------------------------- profiles
+
+
+def _settings(engine: ProfileEngine, settings: dict) -> dict:
+    try:
+        return SETTINGS_OF_ENGINE[engine].model_validate(settings).model_dump(exclude_none=True)
+    except ValidationError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            f"Invalid settings for a {engine.value} profile: {e.errors(include_url=False)}") from e
+
+
+def _check_profile_templates(engine: ProfileEngine, settings: dict) -> None:
+    kinds = {"template": {ProfileEngine.image: JobKind.image_generate, ProfileEngine.video: JobKind.video_generate},
+             "edit_template": {ProfileEngine.image: JobKind.image_edit}}
+    for field, by_engine in kinds.items():
+        if settings.get(field) and engine in by_engine:
+            _check_template(settings[field], by_engine[engine])
+
+
+def _editable(db: Session, key: ApiKey, ref: str, engine: ProfileEngine | None) -> Profile:
+    p = find_profile(db, key, ref, engine)
+    if not (key.is_admin or p.owner_key_id == key.id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the profile's owner or an admin key can change it")
+    return p
+
+
+def _save_profile(db: Session, p: Profile) -> None:
+    try:
+        db.commit()
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"A {p.engine.value} profile named {p.name!r} already exists") from e
+    db.refresh(p)
+
+
+def _feedback_counts(db: Session, profile_id: str) -> dict[str, int]:
+    rows = db.execute(select(Feedback.ok, func.count()).join(Job).where(Job.profile_id == profile_id)
+                      .group_by(Feedback.ok)).all()
+    counts = {bool(ok): n for ok, n in rows}
+    return {"ok": counts.get(True, 0), "nok": counts.get(False, 0)}
+
+
+@router.post("/profiles", response_model=ProfileOut, status_code=201, tags=["profiles"])
+def create_profile(req: ProfileCreate, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
+    """A named preset for one engine and model. Use it with `"profile": "<name>"` in a request."""
+    if req.shared and not key.is_admin:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only admin keys create shared profiles")
+    settings = _settings(req.engine, req.settings)
+    _check_profile_templates(req.engine, settings)
+    p = Profile(name=req.name, engine=req.engine, model=req.model or None, description=req.description,
+                settings=settings, training=req.training, shared=req.shared, owner_key_id=key.id)
+    db.add(p)
+    _save_profile(db, p)
+    return ProfileOut.model_validate(p)
+
+
+@router.get("/profiles", response_model=ProfileList, tags=["profiles"])
+def list_profiles(
+    engine: ProfileEngine | None = None,
+    model: str | None = Query(None, description="Only the profiles of this model"),
+    training: bool | None = None,
+    key: ApiKey = Depends(require_api_key),
+    db: Session = Depends(get_db),
+):
+    """Profiles this key can use: its own, the shared ones (all of them for an admin key)."""
+    q = select(Profile)
+    if engine:
+        q = q.where(Profile.engine == engine)
+    if model is not None:
+        q = q.where(Profile.model == model)
+    if training is not None:
+        q = q.where(Profile.training == training)
+    rows = [p for p in db.scalars(q.order_by(Profile.engine, Profile.name)).all() if can_use(key, p)]
+    return ProfileList(items=[ProfileOut.model_validate(p) for p in rows], total=len(rows))
+
+
+@router.get("/profiles/{ref}", response_model=ProfileOut, tags=["profiles"])
+def get_profile(ref: str, engine: ProfileEngine | None = None, key: ApiKey = Depends(require_api_key),
+                db: Session = Depends(get_db)):
+    """One profile, by id or name, with its ok / nok feedback counts."""
+    p = find_profile(db, key, ref, engine)
+    return ProfileOut.model_validate(p).model_copy(update={"feedback": _feedback_counts(db, p.id)})
+
+
+@router.patch("/profiles/{ref}", response_model=ProfileOut, tags=["profiles"])
+def update_profile(ref: str, req: ProfileUpdate, engine: ProfileEngine | None = None,
+                   key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
+    """Change a profile (owner or admin). Jobs already run keep the training state they had."""
+    p = _editable(db, key, ref, engine)
+    changes = req.model_dump(exclude_unset=True)
+    if changes.get("shared") and not key.is_admin:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only admin keys share profiles")
+    if "settings" in changes:
+        changes["settings"] = _settings(p.engine, changes["settings"] or {})
+        _check_profile_templates(p.engine, changes["settings"])
+    for field in ("name", "training", "shared"):
+        if field in changes and changes[field] is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"'{field}' cannot be null")
+    if "model" in changes:
+        changes["model"] = changes["model"] or None
+    for field, value in changes.items():
+        setattr(p, field, value)
+    _save_profile(db, p)
+    return ProfileOut.model_validate(p)
+
+
+@router.delete("/profiles/{ref}", status_code=204, tags=["profiles"])
+def delete_profile(ref: str, engine: ProfileEngine | None = None, key: ApiKey = Depends(require_api_key),
+                   db: Session = Depends(get_db)):
+    """Delete a profile (owner or admin). Its jobs and their feedback stay, with the profile id."""
+    db.delete(_editable(db, key, ref, engine))
+    db.commit()
+    return Response(status_code=204)
+
+
+# ---------------------------------------------------------------- feedback
+
+
+def _feedback_out(fb: Feedback) -> FeedbackOut:
+    return FeedbackOut(job_id=fb.job_id, ok=fb.ok, profile_id=fb.job.profile_id,
+                       created_at=fb.created_at, updated_at=fb.updated_at)
+
+
+@router.post("/feedback/{job_id}", response_model=FeedbackOut, tags=["feedback"])
+def send_feedback(job_id: str, req: FeedbackIn, key: ApiKey = Depends(require_api_key),
+                  db: Session = Depends(get_db)):
+    """ok / nok on a task, by its uid: right after the answer or any time later. Sending again replaces it.
+
+    Only for tasks run with a profile that was in training (`"training": true`) at the time.
+    """
+    job = owned_job(db, key, job_id)
+    if not accepts_feedback(job):
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "This task was not run with a training profile: it does not take feedback")
+    if job.status != JobStatus.succeeded:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"The task is {job.status.value}: feedback needs a result")
+    fb = job.feedback
+    if fb is None:
+        fb = Feedback(job_id=job.id, ok=req.ok, api_key_id=key.id)
+        db.add(fb)
+    else:
+        fb.ok, fb.api_key_id = req.ok, key.id
+    db.commit()
+    db.refresh(fb)
+    return _feedback_out(fb)
+
+
+@router.get("/feedback/{job_id}", response_model=FeedbackOut, tags=["feedback"])
+def get_feedback(job_id: str, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
+    job = owned_job(db, key, job_id)
+    if job.feedback is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No feedback for this task")
+    return _feedback_out(job.feedback)
+
+
+@router.delete("/feedback/{job_id}", status_code=204, tags=["feedback"])
+def delete_feedback(job_id: str, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
+    job = owned_job(db, key, job_id)
+    if job.feedback is not None:
+        db.delete(job.feedback)
+        db.commit()
+    return Response(status_code=204)
+
+
+def _sample(job: Job) -> FeedbackSample:
+    params = dict(job.params or {})
+    snap = params.pop("profile", None) or {}
+    return FeedbackSample(job_id=job.id, kind=job.kind, profile_id=job.profile_id, profile=snap.get("name"),
+                          ok=job.feedback.ok, input=params, output=job.result, created_at=job.created_at,
+                          feedback_at=job.feedback.updated_at)
+
+
+@router.get("/feedback", response_model=FeedbackList, tags=["feedback"])
+def export_feedback(
+    profile: str | None = Query(None, description="Profile id or name; a deleted profile's id works too"),
+    engine: ProfileEngine | None = Query(None, description="To tell apart profiles with the same name"),
+    ok: bool | None = Query(None, description="Only ok (true) or nok (false)"),
+    format: str = Query("json", pattern="^(json|jsonl)$", description="jsonl: one sample per line, no paging"),
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    key: ApiKey = Depends(require_api_key),
+    db: Session = Depends(get_db),
+):
+    """Training samples: input, output and ok/nok of the tasks that got feedback."""
+    q = select(Job).join(Feedback)
+    if not key.is_admin:
+        q = q.where(Job.api_key_id == key.id)
+    if profile:
+        p = db.get(Profile, profile)
+        if p is None and (engine or db.scalar(select(Profile.id).where(Profile.name == profile).limit(1))):
+            p = find_profile(db, key, profile, engine)
+        q = q.where(Job.profile_id == (p.id if p else profile))
+    if ok is not None:
+        q = q.where(Feedback.ok == ok)
+    q = q.order_by(Job.created_at)
+    if format == "jsonl":
+        rows = db.scalars(q).all()
+        body = "".join(_sample(j).model_dump_json() + "\n" for j in rows)
+        return Response(body, media_type="application/x-ndjson",
+                        headers={"Content-Disposition": 'attachment; filename="feedback.jsonl"'})
+    total = db.scalar(select(func.count()).select_from(q.subquery()))
+    rows = db.scalars(q.limit(limit).offset(offset)).all()
+    return FeedbackList(items=[_sample(j) for j in rows], total=total or 0)
 
 
 # ---------------------------------------------------------------- files

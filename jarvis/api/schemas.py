@@ -3,9 +3,12 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from jarvis.db import JobKind, JobStatus
+from jarvis.db import JobKind, JobStatus, ProfileEngine
+
+PROFILE_FIELD = Field(None, description="Profile name or id (GET /api/v1/profiles): its model and settings "
+                                        "fill in what the request leaves empty")
 
 
 class ChatMessage(BaseModel):
@@ -21,6 +24,7 @@ class ChatRequest(BaseModel):
     model: str | None = Field(None, description="Ollama model; default JARVIS_OLLAMA_DEFAULT_MODEL")
     options: dict[str, Any] | None = Field(None, description="Ollama options: temperature, num_ctx, ...")
     think: bool | None = Field(None, description="Thinking models (qwen3...): enable/disable reasoning")
+    profile: str | None = PROFILE_FIELD
     run_async: bool = Field(False, alias="async", description="Queue as a job instead of answering now")
 
     model_config = {"populate_by_name": True}
@@ -39,6 +43,9 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
+    id: str = Field(..., description="Task uid: GET /api/v1/jobs/{id}, POST /api/v1/feedback/{id}")
+    profile: str | None = None
+    feedback_url: str | None = Field(None, description="Set when the profile is in training: POST {\"ok\": true|false}")
     model: str
     content: str
     thinking: str | None = None
@@ -58,17 +65,19 @@ class ImageGenerateRequest(BaseModel):
     scheduler: str | None = None
     batch_size: int | None = Field(None, ge=1, le=8)
     checkpoint: str | None = Field(None, description="File in ComfyUI models/checkpoints")
-    template: str = Field("txt2img_sd15", description="Workflow template (GET /api/v1/workflows)")
+    template: str | None = Field(None, description="Workflow template (GET /api/v1/workflows); "
+                                                "default txt2img_sd15, or the profile's")
     params: dict[str, Any] = Field(default_factory=dict, description="Extra template parameters")
     workflow: dict[str, Any] | None = Field(None, description="Raw ComfyUI API workflow (admin keys only)")
+    profile: str | None = PROFILE_FIELD
 
     def template_params(self) -> dict:
-        fixed = self.model_dump(exclude={"template", "params", "workflow"}, exclude_none=True)
+        fixed = self.model_dump(exclude={"template", "params", "workflow", "profile"}, exclude_none=True)
         return {**self.params, **fixed}
 
 
 class VideoGenerateRequest(ImageGenerateRequest):
-    template: str = "animatediff_txt2vid"
+    template: str | None = Field(None, description="Default animatediff_txt2vid, or the profile's")
     frames: int | None = Field(None, ge=2, le=128)
     fps: int | None = Field(None, ge=1, le=60)
     width: int | None = Field(None, ge=64, le=1024)
@@ -80,6 +89,7 @@ class SynthesizeRequest(BaseModel):
     voice: str | None = Field(None, description="Piper voice (GET /api/v1/audio/voices)")
     length_scale: float | None = Field(None, gt=0.1, lt=5, description=">1 slower, <1 faster")
     speaker_id: int | None = None
+    profile: str | None = PROFILE_FIELD
 
 
 class JobOut(BaseModel):
@@ -93,10 +103,137 @@ class JobOut(BaseModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     status_url: str
+    profile: str | None = Field(None, description="Name of the profile used, if any")
+    profile_id: str | None = None
+    feedback: bool | None = Field(None, description="ok (true) / nok (false) / none yet")
+    feedback_url: str | None = Field(None, description="Set when the job accepts feedback (training profile)")
 
     model_config = {"from_attributes": True}
 
 
 class JobList(BaseModel):
     items: list[JobOut]
+    total: int
+
+
+# ---------------------------------------------------------------- profiles
+
+
+class _Settings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class LlmSettings(_Settings):
+    system: str | None = Field(None, description="System prompt")
+    options: dict[str, Any] | None = Field(None, description="Ollama options: temperature, num_ctx, top_p...")
+    think: bool | None = None
+
+
+class ImageSettings(_Settings):
+    template: str | None = Field(None, description="Workflow template for generation")
+    edit_template: str | None = Field(None, description="Workflow template for /images/edit")
+    params: dict[str, Any] = Field(default_factory=dict,
+                                   description="Template parameters: negative_prompt, steps, cfg, width...")
+
+
+class VideoSettings(_Settings):
+    template: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict, description="frames, fps, steps, negative_prompt...")
+
+
+class TtsSettings(_Settings):
+    length_scale: float | None = Field(None, gt=0.1, lt=5)
+    speaker_id: int | None = None
+
+
+class SttSettings(_Settings):
+    language: str | None = None
+    task: Literal["transcribe", "translate"] | None = None
+    word_timestamps: bool | None = None
+
+
+SETTINGS_OF_ENGINE: dict[ProfileEngine, type[_Settings]] = {
+    ProfileEngine.llm: LlmSettings,
+    ProfileEngine.image: ImageSettings,
+    ProfileEngine.video: VideoSettings,
+    ProfileEngine.tts: TtsSettings,
+    ProfileEngine.stt: SttSettings,
+}
+
+NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,99}$"
+
+
+class ProfileCreate(BaseModel):
+    name: str = Field(..., pattern=NAME_PATTERN, description="Unique per engine; letters, digits, _ . : -")
+    engine: ProfileEngine
+    model: str | None = Field(None, description="Ollama model, ComfyUI checkpoint, Piper voice or Whisper size; "
+                                                "empty = server default")
+    description: str | None = None
+    settings: dict[str, Any] = Field(default_factory=dict, description="Per engine, see the profiles section of the README")
+    training: bool = Field(False, description="Jobs run with this profile accept ok/nok feedback")
+    shared: bool = Field(False, description="Usable by every key (admin keys only)")
+
+
+class ProfileUpdate(BaseModel):
+    name: str | None = Field(None, pattern=NAME_PATTERN)
+    model: str | None = None
+    description: str | None = None
+    settings: dict[str, Any] | None = Field(None, description="Replaces the settings")
+    training: bool | None = None
+    shared: bool | None = None
+
+
+class ProfileOut(BaseModel):
+    id: str
+    name: str
+    engine: ProfileEngine
+    model: str | None
+    description: str | None
+    settings: dict[str, Any]
+    training: bool
+    shared: bool
+    owner_key_id: str | None
+    created_at: datetime
+    updated_at: datetime
+    feedback: dict[str, int] | None = Field(None, description="Counts of ok / nok (GET one profile)")
+
+    model_config = {"from_attributes": True}
+
+
+class ProfileList(BaseModel):
+    items: list[ProfileOut]
+    total: int
+
+
+# ---------------------------------------------------------------- feedback
+
+
+class FeedbackIn(BaseModel):
+    ok: bool = Field(..., description="true = ok (positive), false = nok (negative)")
+
+
+class FeedbackOut(BaseModel):
+    job_id: str
+    ok: bool
+    profile_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class FeedbackSample(BaseModel):
+    """One training sample: what was asked, what came out, ok/nok."""
+
+    job_id: str
+    kind: JobKind
+    profile_id: str | None
+    profile: str | None
+    ok: bool
+    input: dict[str, Any]
+    output: dict[str, Any] | None
+    created_at: datetime
+    feedback_at: datetime
+
+
+class FeedbackList(BaseModel):
+    items: list[FeedbackSample]
     total: int
