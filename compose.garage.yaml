@@ -1,7 +1,7 @@
 # Overlay: store files in R2-storage (Garage, container r2s-garage) instead of ./data/outputs.
 # Joins R2-storage's network; JARVIS_STORAGE_BACKEND=s3 and the S3 key in .env (README).
 x-storage: &storage
-  networks: [jarvis, shared, r2s]
+  networks: [jarvis, r2s]
 
 services:
   api: *storage

@@ -1,0 +1,17 @@
+# Overlay: use an existing shared Postgres (e.g. the "postgres" container of
+# standalone-postgresql-container) instead of the bundled "db" service. Joins its network;
+# remove "db" from COMPOSE_PROFILES. Set up by: install.sh --shared-postgres DIR
+# (or scripts/register-postgres-db.sh, which writes JARVIS_DATABASE_URL).
+x-shared: &shared
+  networks: [jarvis, shared]
+
+services:
+  api: *shared
+  worker-llm: *shared
+  worker-comfy: *shared
+  worker-audio: *shared
+
+networks:
+  shared:
+    name: ${SHARED_NETWORK:-vps_microservices}
+    external: true

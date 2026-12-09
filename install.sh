@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# One-command install of JARVIS on Linux. Safe to run again: it keeps what is already done
+# (.env values, database password, API keys, engines, models) and only adds what is missing.
+# Every version it installs is pinned (versions.env, requirements/, compose.yaml, Dockerfile).
+#
+#   ./install.sh                 asks at each optional step
+#   ./install.sh --yes           defaults everywhere, no questions
+#   ./install.sh --offline       from an offline bundle (scripts/bundle.sh), no internet needed
+#
+# Options:
+#   --yes                      accept the defaults below without asking
+#   --ollama native|docker|skip  Ollama on the host (default; uses the GPU, needs sudo), in a
+#                              container (CPU only, no sudo), or not installed here
+#   --model NAME               Ollama model to pull (default qwen3:4b, ~2.5 GB); --no-pull to skip
+#   --comfyui | --no-comfyui   install ComfyUI for images and video (default: yes)
+#   --gpu cpu|nvidia|amd|intel PyTorch build for ComfyUI (default: detected, see check-system)
+#   --video                    also the AnimateDiff nodes and motion model (~1.8 GB)
+#   --no-models                don't download the SD 1.5 checkpoint (~2 GB)
+#   --no-service               don't run ComfyUI as a boot service (systemd, needs sudo)
+#   --voice NAME               Piper voice, repeatable (default en_US-lessac-medium); --no-voice
+#   --bundled-postgres         use the bundled Postgres (default on a new install)
+#   --shared-postgres DIR      use the shared Postgres of standalone-postgresql-container in DIR
+#   --offline [DIR]            install from an offline bundle (default DIR: ./offline)
+#   --upgrade                  move engines to the versions of versions.env (scripts/upgrade.sh)
+#   --no-start                 configure and install only, don't start the containers
+#   --no-test                  skip the smoke test at the end
+source "$(dirname "$0")/scripts/lib.sh"
+S="$ROOT/scripts"
+
+OLLAMA=""; MODEL=""; PULL=""; COMFY=""; GPU=""; VIDEO=0; MODELS=1; SERVICE=""
+VOICES=(); NO_VOICE=0; DB_MODE=auto; PG_DIR=""; START=1; TEST=1; ASSUME_YES=0; UPGRADE=0; OFFLINE=""
+while [ $# -gt 0 ]; do case "$1" in
+  --yes|-y) ASSUME_YES=1; shift ;;
+  --ollama) OLLAMA="$2"; shift 2 ;;
+  --model) MODEL="$2"; shift 2 ;;
+  --no-pull) PULL=0; shift ;;
+  --comfyui) COMFY=1; shift ;;
+  --no-comfyui) COMFY=0; shift ;;
+  --gpu) GPU="$2"; shift 2 ;;
+  --video) VIDEO=1; shift ;;
+  --no-models) MODELS=0; shift ;;
+  --no-service) SERVICE=0; shift ;;
+  --voice) VOICES+=("$2"); shift 2 ;;
+  --no-voice) NO_VOICE=1; shift ;;
+  --bundled-postgres) DB_MODE=bundled; shift ;;
+  --shared-postgres) DB_MODE=shared; PG_DIR="$2"; shift 2 ;;
+  --offline) if [ -n "${2:-}" ] && [ "${2#-}" = "$2" ]; then OFFLINE="$2"; shift 2; else OFFLINE="$ROOT/offline"; shift; fi ;;
+  --upgrade) UPGRADE=1; shift ;;
+  --no-start) START=0; shift ;;
+  --no-test) TEST=0; shift ;;
+  -h|--help) sed -n '2,/^source/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+  *) die "Unknown option $1 (--help)" ;;
+esac; done
+export ASSUME_YES
+[ -z "$OLLAMA" ] || case "$OLLAMA" in native|docker|skip) ;; *) die "--ollama native|docker|skip" ;; esac
+[ -z "$GPU" ] || case "$GPU" in cpu|nvidia|amd|intel) ;; *) die "--gpu cpu|nvidia|amd|intel" ;; esac
+step() { printf '\n\033[1m[%s] %s\033[0m\n' "$1" "$2"; }
+COMFY_DIR="$ENGINES_DIR/ComfyUI"
+
+if [ -n "$OFFLINE" ]; then
+  OFFLINE="$(cd "$OFFLINE" 2>/dev/null && pwd)" || die "Offline bundle folder not found (--offline DIR)"
+  [ -f "$OFFLINE/manifest.env" ] || die "$OFFLINE is not an offline bundle (no manifest.env): scripts/bundle.sh makes one"
+  # shellcheck source=/dev/null
+  source "$OFFLINE/manifest.env"
+  [ "${BUNDLE_TARGET:-}" = linux ] || die "This bundle is for ${BUNDLE_TARGET:-?}, not Linux"
+  export JARVIS_OFFLINE_DIR="$OFFLINE"; OFFLINE_DIR="$OFFLINE"
+  GPU="${GPU:-${BUNDLE_GPU:-}}"; [ "${BUNDLE_VIDEO:-0}" = 1 ] && VIDEO=1; [ "${BUNDLE_SD15:-1}" = 1 ] || MODELS=0
+  [ -n "${BUNDLE_GPU:-}" ] || COMFY="${COMFY:-0}"
+  PULL=0
+fi
+
+# --- 1. Prerequisites ----------------------------------------------------------------------
+step 1 "Prerequisites"
+"$S/check-system.sh" | sed 's/^/  /'
+command -v curl >/dev/null || die "curl required (sudo apt install curl)"
+command -v docker >/dev/null || die "Docker required: https://docs.docker.com/engine/install/ (then: sudo usermod -aG docker \$USER, log in again)"
+docker info >/dev/null 2>&1 || die "Docker is installed but not reachable: start it (sudo systemctl start docker), or add yourself to the docker group"
+cv="$(docker compose version --short 2>/dev/null | sed 's/^v//')" || true
+[ -n "$cv" ] || die "Docker Compose plugin required (sudo apt install docker-compose-plugin)"
+[ "$(printf '%s\n2.20\n' "$cv" | sort -V | head -1)" = 2.20 ] || die "Docker Compose 2.20 or newer required (found $cv)"
+# Docker Desktop for Linux has no docker0 bridge: engines then listen on 127.0.0.1
+if grep -qi 'docker desktop' <<<"$(docker info --format '{{.OperatingSystem}}' 2>/dev/null)"; then
+  export OLLAMA_LISTEN="${OLLAMA_LISTEN:-127.0.0.1}" COMFYUI_LISTEN="${COMFYUI_LISTEN:-127.0.0.1}"
+  info "Docker Desktop: Ollama and ComfyUI will listen on 127.0.0.1"
+fi
+info "Docker $(docker version --format '{{.Server.Version}}'), Compose $cv"
+if [ -n "$OFFLINE" ]; then
+  info "Loading the container images of the offline bundle"
+  docker load -i "$OFFLINE/images.tar"
+fi
+
+# --- 2. Settings (.env) --------------------------------------------------------------------
+step 2 "Settings (.env)"
+if [ -f "$ENV_FILE" ]; then info "Keeping the existing .env"
+else cp "$ROOT/.env.example" "$ENV_FILE"; chmod 600 "$ENV_FILE"; info "Created .env from .env.example"; fi
+mkdir -p "$ROOT/data/outputs" "$ROOT/models/piper" "$ROOT/models/whisper"
+if [ "$(env_get JARVIS_WHISPER_MODEL)" = small ] || [ -z "$(env_get JARVIS_WHISPER_MODEL)" ]; then
+  env_set JARVIS_WHISPER_REVISION "$WHISPER_SMALL_REVISION"
+fi
+if [ -n "$OFFLINE" ]; then
+  env_list_add COMPOSE_FILE "${OFFLINE#"$ROOT"/}/compose.offline.yaml" ';'
+  env_set HF_HUB_OFFLINE 1
+  info "Offline: images from the bundle only, no Hugging Face access from the containers"
+fi
+
+# --- 3. Database ---------------------------------------------------------------------------
+step 3 "Database"
+url="$(env_get JARVIS_DATABASE_URL)"
+if [ "$DB_MODE" = auto ]; then
+  if [ -z "$url" ] || [[ "$url" == *CHANGE_ME* ]] || [[ "$url" == *@db:* ]]; then DB_MODE=bundled; else DB_MODE=external; fi
+fi
+case "$DB_MODE" in
+  bundled)
+    pw="$(env_get JARVIS_DB_PASSWORD)"
+    if [ -z "$pw" ]; then
+      project="$(cd "$ROOT" && docker compose config 2>/dev/null | sed -n 's/^name: //p' | head -1)"
+      [ -z "$(docker volume ls -q --filter "name=^${project}_postgres_data$")" ] \
+        || warn "A bundled Postgres volume exists but .env has no JARVIS_DB_PASSWORD: if it fails to connect, remove the volume (docker compose down -v) or restore the old password"
+      pw="$(random_hex 24)"; env_set JARVIS_DB_PASSWORD "$pw"; info "Generated the database password"
+    fi
+    env_set JARVIS_DATABASE_URL "postgresql+psycopg://jarvis:${pw}@db:5432/jarvis"
+    env_list_add COMPOSE_PROFILES db ,
+    env_list_remove COMPOSE_FILE compose.shared-postgres.yaml ';'
+    info "Bundled Postgres (container jarvis-db, volume postgres_data)" ;;
+  shared)
+    [ -d "$PG_DIR" ] || die "Not a folder: $PG_DIR"
+    net="$(env_get SHARED_NETWORK)"; net="${net:-vps_microservices}"
+    docker network inspect "$net" >/dev/null 2>&1 || die "Docker network $net not found: start the shared Postgres first (or set SHARED_NETWORK in .env)"
+    "$S/register-postgres-db.sh" --postgres-dir "$PG_DIR"
+    env_list_add COMPOSE_FILE compose.shared-postgres.yaml ';'
+    env_list_remove COMPOSE_PROFILES db ,
+    info "Shared Postgres on network $net" ;;
+  external)
+    env_list_remove COMPOSE_PROFILES db ,
+    info "Keeping the external database of .env (${url%%:*}://…@${url#*@}); --bundled-postgres to switch" ;;
+esac
+
+# --- 4. Ollama (LLM) -----------------------------------------------------------------------
+step 4 "Ollama (LLM)"
+MODEL="${MODEL:-$(env_get JARVIS_OLLAMA_DEFAULT_MODEL)}"; MODEL="${MODEL:-$OLLAMA_DEFAULT_MODEL}"
+if [ -z "$OLLAMA" ]; then
+  # Keep the current choice on a re-run / upgrade
+  if command -v ollama >/dev/null; then OLLAMA=native
+  elif [[ ",$(env_get COMPOSE_PROFILES)," == *,ollama,* ]]; then OLLAMA=docker
+  elif [ -n "$OFFLINE" ]; then OLLAMA=docker
+  elif ask "Install Ollama on this machine (needs sudo; 'n' = run it in Docker, CPU only)?" y; then OLLAMA=native
+  else OLLAMA=docker; fi
+fi
+if [ -z "$PULL" ] && [ "$OLLAMA" != skip ]; then ask "Pull the model $MODEL (~2.5 GB for qwen3:4b)?" y && PULL=1 || PULL=0; fi
+env_set JARVIS_OLLAMA_DEFAULT_MODEL "$MODEL"
+case "$OLLAMA" in
+  native)
+    env_list_remove COMPOSE_PROFILES ollama ,
+    [ "$(env_get JARVIS_OLLAMA_URL)" != http://ollama:11434 ] || env_set JARVIS_OLLAMA_URL http://host.docker.internal:11434
+    args=("$MODEL"); if [ "$PULL" = 1 ]; then args+=(--pull); else args+=(--no-pull); fi
+    [ "$UPGRADE" = 1 ] && args+=(--upgrade)
+    "$S/install-ollama.sh" "${args[@]}" ;;
+  docker)
+    env_list_add COMPOSE_PROFILES ollama ,
+    env_set JARVIS_OLLAMA_URL http://ollama:11434
+    info "Ollama in Docker (container jarvis-ollama, models in ./models/ollama)$([ "$PULL" = 1 ] && echo "; $MODEL is pulled after the start")" ;;
+  skip) info "Skipped: JARVIS_OLLAMA_URL in .env says where Ollama runs" ;;
+esac
+
+# --- 5. ComfyUI (images, video) ------------------------------------------------------------
+step 5 "ComfyUI (images, video)"
+if [ -z "$COMFY" ]; then
+  if [ -x "$COMFY_DIR/venv/bin/python" ]; then COMFY=1
+  else ask "Install ComfyUI for images and video (PyTorch, several GB)?" y && COMFY=1 || COMFY=0; fi
+fi
+if [ "$COMFY" = 1 ]; then
+  GPU="${GPU:-$(cat "$COMFY_DIR/.jarvis-gpu" 2>/dev/null || suggest_gpu)}"
+  [ -d "$COMFY_DIR/custom_nodes/ComfyUI-AnimateDiff-Evolved" ] && VIDEO=1
+  if [ -x "$COMFY_DIR/venv/bin/python" ] && [ "$(cat "$COMFY_DIR/.jarvis-gpu" 2>/dev/null)" = "$GPU" ] \
+     && [ "$(cat "$COMFY_DIR/.jarvis-commit" 2>/dev/null)" = "$COMFYUI_COMMIT" ] \
+     && { [ "$VIDEO" = 0 ] || [ -d "$COMFY_DIR/custom_nodes/ComfyUI-AnimateDiff-Evolved" ]; }; then
+    info "ComfyUI $COMFYUI_VERSION already installed in $COMFY_DIR ($GPU)"
+  else
+    args=(--gpu "$GPU"); [ "$VIDEO" = 1 ] && args+=(--video)
+    "$S/install-comfyui.sh" "${args[@]}"
+  fi
+  if [ "$MODELS" = 1 ]; then
+    models=(sd15); [ "$VIDEO" = 1 ] && models+=(animatediff)
+    "$S/download-comfy-models.sh" "${models[@]}"
+  fi
+else info "Skipped"; fi
+
+# --- 6. Piper voices (text to speech) ------------------------------------------------------
+step 6 "Piper voices"
+[ "${#VOICES[@]}" -gt 0 ] || VOICES=("$(env_get JARVIS_PIPER_DEFAULT_VOICE)")
+[ -n "${VOICES[0]}" ] || VOICES=(en_US-lessac-medium)
+if [ "$NO_VOICE" = 1 ]; then info "Skipped"
+else
+  for v in "${VOICES[@]}"; do "$S/download-piper-voice.sh" "$v"; done
+  [ -f "$ROOT/models/piper/$(env_get JARVIS_PIPER_DEFAULT_VOICE).onnx" ] || env_set JARVIS_PIPER_DEFAULT_VOICE "${VOICES[0]}"
+fi
+
+if [ "$START" = 0 ]; then
+  info "Installed. Start with: docker compose up -d --build   (then scripts/create-key.sh admin --admin)"
+  exit 0
+fi
+
+# --- 7. Start ------------------------------------------------------------------------------
+step 7 "Start JARVIS"
+cd "$ROOT"
+if [ -n "$OFFLINE" ]; then docker compose up -d --no-build; else docker compose up -d --build; fi
+port="$(env_get JARVIS_PORT)"; BASE="http://127.0.0.1:${port:-8000}"
+info "Waiting for the API on $BASE"
+for i in $(seq 90); do curl -fsS "$BASE/health" >/dev/null 2>&1 && break; sleep 2
+  [ "$i" = 90 ] && { docker compose ps; docker compose logs --tail 30 api; die "The API did not start (logs above)"; }; done
+info "API online: $BASE/docs"
+if [ "$OLLAMA" = docker ] && [ "$PULL" = 1 ]; then
+  info "Pulling $MODEL into the Ollama container"; docker compose exec -T ollama ollama pull "$MODEL"
+fi
+if [ -z "$OFFLINE" ] && [ "$(env_get JARVIS_WHISPER_MODEL)" = small ]; then
+  "$S/download-whisper-model.sh"
+fi
+if [ "$COMFY" = 1 ]; then
+  listen="${COMFYUI_LISTEN:-$(docker_host_ip)}"; listen="${listen:-127.0.0.1}"
+  if systemctl cat jarvis-comfyui >/dev/null 2>&1; then
+    [ "$UPGRADE" = 1 ] && { info "Restarting the ComfyUI service"; sudo systemctl restart jarvis-comfyui; }
+    info "ComfyUI runs as the jarvis-comfyui service"
+  elif curl -fsS "http://$listen:8188/system_stats" >/dev/null 2>&1; then info "ComfyUI already running on $listen:8188"
+  elif [ "$SERVICE" != 0 ] && command -v systemctl >/dev/null && ask "Run ComfyUI as a service, started at boot (needs sudo)?" y; then
+    "$S/comfyui-service.sh" install
+  else
+    nohup "$S/start-comfyui.sh" > "$ENGINES_DIR/comfyui.log" 2>&1 &
+    info "ComfyUI started in the background until the next reboot (log: $ENGINES_DIR/comfyui.log)"
+  fi
+  info "Waiting for ComfyUI on http://$listen:8188"
+  for _ in $(seq 90); do curl -fsS "http://$listen:8188/system_stats" >/dev/null 2>&1 && break; sleep 2; done
+fi
+
+# --- 8. Admin key and check ----------------------------------------------------------------
+step 8 "Admin key and check"
+KEY=""
+if grep -qE '^admin ' <<<"$(docker compose exec -T api python -m jarvis.cli list-keys)"; then
+  info "An 'admin' key exists already. Keys for apps: scripts/create-key.sh <name>"
+else
+  out="$(docker compose exec -T api python -m jarvis.cli create-key admin --admin)"
+  KEY="$(printf '%s\n' "$out" | grep -oE 'jv_[A-Za-z0-9_-]+' | head -1)"
+  printf '\n  Admin API key (shown once, keep it somewhere safe):\n\n    \033[1m%s\033[0m\n\n' "$KEY"
+fi
+if [ "$TEST" = 1 ] && [ -n "$KEY" ]; then
+  if command -v jq >/dev/null; then "$S/smoke-test.sh" "$KEY" "$BASE" || warn "Smoke test failed (output above)"
+  else warn "jq not installed: smoke test skipped (sudo apt install jq; scripts/smoke-test.sh <key>)"; fi
+fi
+
+cat <<EOF
+
+$(info "JARVIS is installed")
+  API and docs    $BASE/docs
+  New app key     scripts/create-key.sh my-app
+  Containers      docker compose ps | logs -f | down
+  Upgrade         scripts/upgrade.sh          Uninstall   scripts/uninstall.sh
+EOF

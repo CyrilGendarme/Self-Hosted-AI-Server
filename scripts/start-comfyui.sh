@@ -9,4 +9,5 @@ LISTEN="${COMFYUI_LISTEN:-$(docker_host_ip)}"; LISTEN="${LISTEN:-127.0.0.1}"
 FLAGS=()
 [ "$(cat "$DIR/.jarvis-gpu" 2>/dev/null)" = cpu ] && FLAGS+=(--cpu)
 info "ComfyUI on http://$LISTEN:8188"
-cd "$DIR" && exec venv/bin/python main.py --listen "$LISTEN" --port 8188 "${FLAGS[@]}" "$@"
+# Absolute paths: the process is then identifiable (uninstall, service)
+cd "$DIR" && exec "$DIR/venv/bin/python" "$DIR/main.py" --listen "$LISTEN" --port 8188 "${FLAGS[@]}" "$@"

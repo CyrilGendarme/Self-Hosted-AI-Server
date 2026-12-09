@@ -21,18 +21,130 @@ replaced or moved to another machine without changing them.
 | Gateway | FastAPI, API keys (hashed in the DB), OpenAPI docs at `/docs` |
 | Engines | Ollama (LLM), ComfyUI (images, edits, AnimateDiff video), faster-whisper (STT), Piper (TTS) |
 | Orchestration | Redis (broker) + Celery, one queue per engine family |
-| Storage | jobs and keys in the **shared Postgres** (`standalone-postgresql-container`), files in a local folder or **R2-storage** (Garage) |
+| Storage | jobs and keys in Postgres (bundled, or a shared one), files in a local folder or S3 (**R2-storage** / Garage) |
 | Apps | anything that speaks HTTP |
 
-## What is reused from your other projects
+Standalone: a clone of this repository plus Docker is all a machine needs. Postgres and Redis
+run in containers next to the gateway; nothing outside this folder is required.
 
-- **Postgres**: the `postgres` container of `standalone-postgresql-container`, on its
-  `vps_microservices` network. JARVIS gets its own database and user, created the same way as
-  your other ones (a `DB_NAME_N` entry, see setup step 3). No SQLite, no second Postgres.
-- **Object storage**: `R2-storage` (Garage, S3 API) replaces the MinIO of the original plan.
-  Optional: by default files go to `./data/outputs`, since R2-storage is not set up on this
-  laptop yet (no `.env` there). Switch later with `compose.garage.yaml` (see "Storage").
-- Redis is new (nothing existing provided one); it stays on JARVIS's private network.
+## Install
+
+```bash
+./install.sh                    # Linux: asks at each optional step
+./install.sh --yes              # same, with the defaults and no questions
+```
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1          # Windows
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Yes
+```
+
+Needs Docker first: Docker Engine + compose plugin on Linux
+(<https://docs.docker.com/engine/install/>, then `sudo usermod -aG docker $USER` and log in
+again), Docker Desktop with the WSL2 backend on Windows. ComfyUI also needs `git` and Python
+3.11-3.14 (`sudo apt install -y git python3 python3-venv curl jq openssl`;
+`winget install Git.Git Python.Python.3.12`).
+
+The installer, in order:
+
+1. checks the machine (CPU, RAM, disk, GPUs) and Docker / Compose 2.20+
+2. creates `.env` from `.env.example`
+3. sets up the bundled Postgres with a generated password (container `jarvis-db`)
+4. installs Ollama (native, or in Docker with `--ollama docker`) and pulls `qwen3:4b`
+5. installs ComfyUI with the PyTorch build for the detected GPU, and the SD 1.5 checkpoint
+6. downloads a Piper voice (`en_US-lessac-medium`)
+7. builds and starts the containers, waits for the API, downloads the Whisper model, and
+   starts ComfyUI as a service (systemd unit `jarvis-comfyui` on Linux, needs sudo; logon task
+   "JARVIS ComfyUI" on Windows, no admin rights)
+8. creates an `admin` API key (printed once) and runs the smoke test
+
+Running it again is safe: it keeps `.env`, the database password, existing keys, engines and
+models, and only adds what is missing. Options (`./install.sh --help`, or the top of
+`install.ps1`):
+
+| Linux | Windows | |
+|---|---|---|
+| `--yes` | `-Yes` | defaults, no questions |
+| `--ollama native\|docker\|skip` | `-Ollama ...` | where Ollama runs (native uses the GPU; docker is CPU only, no sudo) |
+| `--model NAME`, `--no-pull` | `-Model`, `-NoPull` | Ollama model |
+| `--comfyui`, `--no-comfyui` | `-ComfyUI`, `-NoComfyUI` | images and video |
+| `--gpu cpu\|nvidia\|amd\|intel` | `-Gpu ...\|directml` | PyTorch build for ComfyUI (default: detected) |
+| `--video`, `--no-models` | `-Video`, `-NoModels` | AnimateDiff; skip the model downloads |
+| `--no-service` | `-NoService` | don't start ComfyUI at boot / logon |
+| `--voice NAME` (repeatable), `--no-voice` | `-Voice a,b`, `-NoVoice` | Piper voices |
+| `--shared-postgres DIR`, `--bundled-postgres` | `-SharedPostgres DIR`, `-BundledPostgres` | database (see "Integrating") |
+| `--offline [DIR]` | `-Offline [-OfflineDir DIR]` | install from an offline bundle (see below) |
+| `--upgrade` | `-Upgrade` | move engines to the pinned versions (use `scripts/upgrade`) |
+| `--no-start`, `--no-test` | `-NoStart`, `-NoTest` | configure only; skip the smoke test |
+
+Then open <http://localhost:8000/docs>, and create one key per application:
+`scripts/create-key.sh my-app` (`.\scripts\create-key.ps1 my-app`).
+
+ComfyUI service: `scripts/comfyui-service.sh install|remove|status|logs`
+(`.\scripts\comfyui-service.ps1 install|remove|status`). Without it, start ComfyUI by hand
+after a reboot: `scripts/start-comfyui.sh` (`.\scripts\start-comfyui.ps1`).
+
+### Pinned versions
+
+Two installs of the same commit get the same software, byte for byte where it can be checked:
+
+| What | Pinned in | Checked by |
+|---|---|---|
+| Container images (Python base, Redis, Postgres, Ollama) | `compose.yaml`, `Dockerfile` (tag + digest) | Docker (digest) |
+| Python packages of the images | `requirements/api.lock`, `requirements/audio.lock` | pip `--require-hashes` |
+| Ollama | `versions.env`: `OLLAMA_VERSION` | SHA-256 of the install script (Linux) / `OllamaSetup.exe` (Windows) |
+| ComfyUI, AnimateDiff-Evolved, VideoHelperSuite | `versions.env`: git commits | git (commit id) |
+| PyTorch | `versions.env`: `TORCH_VERSION`, ... (exact `+cpu` / `+cu130` / ... build) | pip (exact version) |
+| ComfyUI's Python packages | `requirements/comfyui-constraints.txt` | pip (exact versions) |
+| SD 1.5, AnimateDiff model, Piper voices | `versions.env`: Hugging Face revisions + SHA-256 | the scripts (SHA-256) |
+| Whisper `small` | `versions.env` (revision), `.env`: `JARVIS_WHISPER_REVISION` | Hugging Face (revision) |
+
+Not pinned: the Ollama model tag (`qwen3:4b` can be republished), Piper voices other than
+`en_US-lessac-medium` and `fr_FR-siwis-medium` (downloaded at the pinned revision, without
+checksum), and the operating system packages (Docker, git, Python).
+
+Maintainers: `scripts/update-pins.sh` moves everything to the latest release, recomputes
+digests, checksums and locks, and rewrites those files (`--torch X Y Z` to change PyTorch).
+Review `git diff`, run an install, commit.
+
+### Upgrade and uninstall
+
+```bash
+scripts/upgrade.sh              # git pull, then the installer in upgrade mode (keeps your choices)
+scripts/uninstall.sh            # removes containers and the ComfyUI service, keeps data
+scripts/uninstall.sh --purge    # also deletes database, outputs, models, engines, .env
+```
+```powershell
+.\scripts\upgrade.ps1
+.\scripts\uninstall.ps1 [-Purge]
+```
+
+### Offline install
+
+For a machine without internet (or to install many machines from one download): on a machine
+with internet and Docker, build a bundle; copy the `.tar`; extract and install.
+
+```bash
+scripts/bundle.sh --target linux --gpu cpu                 # dist/jarvis-offline-linux-cpu.tar
+scripts/bundle.sh --target windows --gpu nvidia --video    # a Windows bundle, built on Linux
+# on the target machine:
+tar -xf jarvis-offline-linux-cpu.tar && cd jarvis-offline-linux-cpu && ./install.sh --offline
+```
+```powershell
+.\scripts\bundle.ps1 -Gpu directml                         # on Windows, for Windows
+# on the target machine:
+tar -xf jarvis-offline-windows-directml.tar; cd jarvis-offline-windows-directml
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Offline
+```
+
+A bundle holds this repository and `offline/`: the container images (`images.tar`), the
+ComfyUI sources and Python wheels for one GPU build and Python version (`--python`, default
+3.12), the models, voices, Whisper, the Ollama model (and `OllamaSetup.exe` for Windows). Size:
+~1.5 GB without ComfyUI and model, 8-12 GB with everything (CUDA wheels are large). A
+Windows bundle built on Linux resolves its Python packages with `uv` for the Windows platform
+(pip would evaluate platform markers for Linux). The target
+needs Docker, and Python of the bundle's version for ComfyUI. Offline, Ollama runs in Docker on
+Linux (the native installer needs internet); on Windows the bundled app is installed and
+pointed at the bundled models.
 
 ## Linux and Windows
 
@@ -47,155 +159,108 @@ containers, `.env` and the API are the same on both.
 | Containers reach them at | `host.docker.internal` (mapped to the host by `extra_hosts: host-gateway`) | `host.docker.internal` |
 | ComfyUI web UI | `http://172.17.0.1:8188` | `http://127.0.0.1:8188` |
 
-Running the setup from WSL on a Windows machine whose Docker is Docker Desktop: use the
-Windows (PowerShell) steps, or the Linux ones with `OLLAMA_LISTEN=127.0.0.1` / `COMFYUI_LISTEN=127.0.0.1`.
+Docker Desktop on Linux (no `docker0`): the installer detects it and uses `127.0.0.1`. From WSL
+on a Windows machine whose Docker is Docker Desktop: use `install.ps1`, or `install.sh` with
+`OLLAMA_LISTEN=127.0.0.1 COMFYUI_LISTEN=127.0.0.1`.
 
 ### GPUs
 
-`scripts/check-system.(sh|ps1)` prints the CPU, RAM, disk and GPUs and suggests the `--gpu` /
-`-Gpu` option for ComfyUI:
+`scripts/check-system.(sh|ps1)` prints the CPU, RAM, disk and GPUs and the suggested `--gpu` /
+`-Gpu` value, which the installer uses by default:
 
 | GPU | ComfyUI (`install-comfyui`) | Ollama |
 |---|---|---|
 | NVIDIA (RTX 20 series and newer) | `nvidia` (CUDA 13), Linux and Windows | uses it automatically |
-| AMD Radeon RX / PRO (recent) | `amd`: ROCm 7.2 on Linux; on Windows 11 AMD's ROCm wheels (the script links the steps) | ROCm-supported cards automatically |
+| AMD Radeon RX / PRO (recent) | `amd`: ROCm 7.2 on Linux (detected when ROCm is installed); on Windows 11 AMD's ROCm wheels (the script links the steps) | ROCm-supported cards automatically |
 | Intel Arc / recent Iris Xe | `intel` (XPU) | CPU (or Intel's IPEX-LLM build) |
 | Integrated Radeon (e.g. Ryzen 7730U, Vega) | Windows: `directml`; Linux: `cpu` | CPU; try `OLLAMA_VULKAN=1` |
+
+`directml` uses `torch-directml`, which locks an older PyTorch (2.4.1): it installs from its own
+resolved set (`requirements/comfyui-constraints-directml.txt`, e.g. an older `kornia`). Recent
+ComfyUI versions target newer PyTorch, so some nodes may fail on it; benchmark it against `cpu`.
 | none | `cpu` | CPU |
 
-This laptop (LAPTOP-QMGE2VSP): Windows 11, Ryzen 7 7730U with integrated Radeon, 15 GB RAM,
-~108 GB free. ComfyUI: `directml` or `cpu` (benchmark both), Ollama on CPU with `qwen3:4b`
-(~2.5 GB; `qwen3:8b` ~5 GB if RAM allows). Expect an SD 1.5 512×512 image in about 1-3 min on
-CPU; video is a "start it and come back" job. The original plan said `~/Desktop/ProjectITS`;
-that folder doesn't exist, the project is in `~/Desktop/ProjetsIT/SelfHostedIAServer`.
+On CPU, expect an SD 1.5 512x512 image in about 1-3 min; video is a "start it and come back"
+job. `qwen3:4b` needs ~2.5 GB of RAM, `qwen3:8b` ~5 GB.
 
-## Setup order
+## Manual setup
 
-Do it in this order; each step can be checked before the next. Commands: **Linux** first,
-**Windows** second. Scripts that download big things ask first or need the model named.
+What the installer does, step by step, if you prefer to run each part yourself. Commands:
+**Linux** first, **Windows** second.
 
-### 0. What the machine has
+1. Machine: `scripts/check-system.sh` / `.\scripts\check-system.ps1`
+2. Settings: `cp .env.example .env && chmod 600 .env` / `Copy-Item .env.example .env`. Set
+   `JARVIS_DB_PASSWORD` to a random value and put the same value in `JARVIS_DATABASE_URL`
+   (`openssl rand -hex 24`). Defaults: API on `127.0.0.1:8000` only, outputs in
+   `./data/outputs`, engines on the host, bundled Postgres (`COMPOSE_PROFILES=db`).
+3. Ollama: `scripts/install-ollama.sh` (official installer of the pinned release + systemd
+   override to listen on `docker0`) / `.\scripts\install-ollama.ps1` (pinned `OllamaSetup.exe`,
+   silent). On Linux, use the CLI with
+   `export OLLAMA_HOST=172.17.0.1:11434` (the script prints the address).
+4. Start: `docker compose up -d --build`, then `scripts/create-key.sh admin --admin`
+   (`.\scripts\create-key.ps1 admin -Admin`). Check `GET /health`, then `GET /api/v1/engines`.
+5. ComfyUI (in `./engines/ComfyUI` with its own venv; `JARVIS_ENGINES_DIR` to put it elsewhere):
 
-```bash
-scripts/check-system.sh
-```
-```powershell
-.\scripts\check-system.ps1
-```
+   ```bash
+   scripts/install-comfyui.sh --gpu cpu          # or nvidia | amd | intel; add --video for AnimateDiff
+   scripts/download-comfy-models.sh sd15         # SD 1.5 fp16, ~2 GB (animatediff: ~1.8 GB)
+   scripts/comfyui-service.sh install            # at boot (or scripts/start-comfyui.sh by hand)
+   ```
+   ```powershell
+   .\scripts\install-comfyui.ps1 -Gpu directml   # or cpu | nvidia | amd | intel; add -Video
+   .\scripts\download-comfy-models.ps1 sd15
+   .\scripts\comfyui-service.ps1 install         # at logon (or .\scripts\start-comfyui.ps1)
+   ```
 
-Linux packages the scripts use: `sudo apt install -y git curl jq python3 python3-venv openssl`
-(Fedora: `dnf install`). Windows: `winget install Git.Git Python.Python.3.12`.
+   Windows alternative without Python: the `ComfyUI_windows_portable` release
+   (<https://github.com/Comfy-Org/ComfyUI/releases>, not pinned), started on `127.0.0.1:8188`.
+6. Speech: Whisper and Piper run inside `worker-audio`. Whisper's model (`small`, ~460 MB, into
+   `./models/whisper`): `scripts/download-whisper-model.sh`, otherwise at the first
+   transcription. Piper needs a voice:
+   `scripts/download-piper-voice.sh en_US-lessac-medium` (~60 MB; French: `fr_FR-siwis-medium`).
+7. Check: `scripts/smoke-test.sh jv_...` / `.\scripts\smoke-test.ps1 -Key jv_...` (chat,
+   image, TTS, then STT on the TTS output; offline engines are skipped).
 
-### 1. Docker, shared network, Postgres
+## Integrating with existing services
 
-Linux: Docker Engine (<https://docs.docker.com/engine/install/>), then
-`sudo usermod -aG docker $USER` and log in again. Windows: Docker Desktop, started.
+### A shared Postgres instead of the bundled one
 
-```bash
-docker network create vps_microservices      # once, if it doesn't exist
-(cd ../standalone-postgresql-container && docker compose up -d)
-```
-```powershell
-docker network create vps_microservices
-cd ..\standalone-postgresql-container; docker compose up -d; cd ..\SelfHostedIAServer
-```
-
-### 2. Settings
-
-```bash
-cp .env.example .env && chmod 600 .env
-```
-```powershell
-Copy-Item .env.example .env
-```
-
-Defaults: API on `127.0.0.1:8000` only, outputs in `./data/outputs`, engines on the host. The
-same `.env` works on both systems.
-
-### 3. Database in the shared Postgres
+For a machine that already runs the `postgres` container of `standalone-postgresql-container`
+on the `vps_microservices` network:
 
 ```bash
-scripts/register-postgres-db.sh
+./install.sh --shared-postgres ../standalone-postgresql-container
 ```
 ```powershell
-.\scripts\register-postgres-db.ps1
+.\install.ps1 -SharedPostgres ..\standalone-postgresql-container
 ```
 
-Adds `DB_NAME_N=jarvis` / user / generated password to
-`standalone-postgresql-container/init_db_creation/.env.db_secrets`, restarts the `postgres`
-container (its init script creates the database), and writes `JARVIS_DATABASE_URL` in `.env`.
+This runs `scripts/register-postgres-db.(sh|ps1)`: it adds `DB_NAME_N=jarvis` / user /
+generated password to that project's `init_db_creation/.env.db_secrets`, restarts its
+`postgres` container (a few seconds of downtime for its other apps; its init script creates the
+database) and writes `JARVIS_DATABASE_URL` in `.env`. The installer then adds
+`compose.shared-postgres.yaml` to `COMPOSE_FILE` (joins `SHARED_NETWORK`) and removes the `db`
+profile. Any other Postgres works too: set `JARVIS_DATABASE_URL` and remove `db` from
+`COMPOSE_PROFILES`; the installer keeps such a URL. `--bundled-postgres` switches back.
 JARVIS creates its tables (`jarvis_jobs`, `jarvis_api_keys`) at startup.
 
-### 4. Ollama (LLM)
+### R2-storage (Garage) for the outputs
+
+Optional: files go to `./data/outputs` by default. Once R2-storage runs (its README; locally
+`CADDY_TLS=internal`; its `r2s` script is bash: on Windows run it from WSL or Git Bash), from
+its folder:
 
 ```bash
-scripts/install-ollama.sh            # official installer + systemd override to listen on docker0
-```
-```powershell
-.\scripts\install-ollama.ps1         # winget
-```
-
-Both offer to pull `qwen3:4b`. On Linux, use the CLI with `export OLLAMA_HOST=172.17.0.1:11434`
-(the script prints the address). Test: `ollama run qwen3:4b "Hello JARVIS"`.
-
-### 5. Start JARVIS
-
-```bash
-docker compose up -d --build
-scripts/create-key.sh my-first-app           # prints the key once
-scripts/create-key.sh admin --admin          # admin: raw workflows, sees every job
-```
-```powershell
-docker compose up -d --build
-.\scripts\create-key.ps1 my-first-app
-.\scripts\create-key.ps1 admin -Admin
+scripts/r2s key create jarvis
+scripts/r2s bucket create jarvis-outputs --max-size 50GB
+scripts/r2s grant jarvis-outputs jarvis
 ```
 
-Open <http://localhost:8000/docs>. Check `GET /health`, then `GET /api/v1/engines` with the key.
-
-### 6. ComfyUI (images, edits, video)
-
-```bash
-scripts/install-comfyui.sh --gpu cpu          # or nvidia | amd | intel; add --video for AnimateDiff
-scripts/download-comfy-models.sh sd15         # SD 1.5 fp16, ~2 GB
-scripts/start-comfyui.sh                      # keep it running (or a systemd unit / tmux)
-```
-```powershell
-.\scripts\install-comfyui.ps1 -Gpu directml   # or cpu | nvidia | amd | intel; add -Video
-.\scripts\download-comfy-models.ps1 sd15
-.\scripts\start-comfyui.ps1
-```
-
-ComfyUI goes in `./engines/ComfyUI` with its own venv (`JARVIS_ENGINES_DIR` to put it
-elsewhere). Windows alternative without Python: the `ComfyUI_windows_portable` release
-(<https://github.com/Comfy-Org/ComfyUI/releases>), started on `127.0.0.1:8188`.
-
-Video (optional, last): install with `--video` / `-Video` (AnimateDiff-Evolved and
-VideoHelperSuite custom nodes), then `download-comfy-models animatediff` (~1.8 GB).
-
-### 7. Speech: Whisper and Piper
-
-Nothing to install: they run inside `worker-audio` on both systems. Whisper downloads its model
-on the first transcription (`small`, ~460 MB, into `./models/whisper`). Piper needs a voice:
-
-```bash
-scripts/download-piper-voice.sh en_US-lessac-medium      # ~60 MB
-scripts/download-piper-voice.sh fr_FR-siwis-medium       # French
-```
-```powershell
-.\scripts\download-piper-voice.ps1 en_US-lessac-medium
-```
-
-### 8. Check everything
-
-```bash
-scripts/smoke-test.sh jv_...
-```
-```powershell
-.\scripts\smoke-test.ps1 -Key jv_...
-```
-
-Chat, image, TTS, then STT on the TTS output; offline engines are skipped.
+then in `.env`: `JARVIS_STORAGE_BACKEND=s3`, the key in `JARVIS_S3_ACCESS_KEY_ID` /
+`JARVIS_S3_SECRET_ACCESS_KEY`, add `compose.garage.yaml` to `COMPOSE_FILE` (e.g.
+`compose.yaml;compose.garage.yaml`), and `docker compose up -d`. JARVIS talks to
+`r2s-garage:3900` over R2-storage's Docker network (`R2S_NETWORK`); clients still download
+through `/api/v1/files/...`, so Garage stays private.
 
 ### Later (from the plan, not needed now)
 
@@ -258,26 +323,14 @@ Applications then call it with `"template": "<file name>"` and `"params": {...}`
 ## Storage
 
 - **local** (default): `./data/outputs/jobs/<job id>/…`. Another disk: `JARVIS_OUTPUTS_DIR`.
-- **R2-storage** (Garage): once it runs (its README; locally `CADDY_TLS=internal`; its `r2s`
-  script is bash: on Windows run it from WSL or Git Bash), from its folder:
-
-  ```bash
-  scripts/r2s key create jarvis
-  scripts/r2s bucket create jarvis-outputs --max-size 50GB
-  scripts/r2s grant jarvis-outputs jarvis
-  ```
-
-  then in `.env`: `JARVIS_STORAGE_BACKEND=s3`, the key in `JARVIS_S3_ACCESS_KEY_ID` /
-  `JARVIS_S3_SECRET_ACCESS_KEY`, `COMPOSE_FILE=compose.yaml;compose.garage.yaml`, and
-  `docker compose up -d`. JARVIS talks to `r2s-garage:3900` over R2-storage's Docker network;
-  clients still download through `/api/v1/files/...`, so Garage stays private.
+- **S3** (R2-storage / Garage, or any S3 API): see "Integrating with existing services".
 
 ## Security and network
 
 - The API is published on `127.0.0.1` only. For your LAN: `JARVIS_BIND=0.0.0.0` (and
   `JARVIS_PUBLIC_BASE_URL=http://<machine-ip>:8000`), then allow port 8000 from the LAN only:
   Linux `sudo ufw allow from 192.168.0.0/16 to any port 8000 proto tcp`; Windows firewall rule
-  for the Private profile. Redis, Postgres, Ollama and ComfyUI stay unexposed.
+  for the Private profile. Redis, Postgres (bundled: private network only), Ollama and ComfyUI stay unexposed.
 - Not on the internet as is: put it behind a VPN (Tailscale/WireGuard) or an HTTPS reverse proxy.
 - Keys: `docker compose exec api python -m jarvis.cli list-keys | revoke-key <name>`.
   Non-admin keys see only their own jobs and files, and can only use templates.
@@ -305,5 +358,8 @@ Tests use SQLite, in-process (eager) Celery and mocked engines.
 | `jarvis/worker.py` | Celery app, job runner, queues |
 | `jarvis/engines/` | Ollama, ComfyUI (+ templates), Whisper, Piper adapters |
 | `jarvis/db.py`, `jarvis/auth.py`, `jarvis/storage.py` | jobs/keys tables, API keys, local/S3 storage |
-| `compose.yaml`, `compose.garage.yaml`, `Dockerfile` | containers |
-| `scripts/` | each as `.sh` and `.ps1`: system check, Ollama / ComfyUI install, models, Postgres registration, keys, Piper voices, smoke test |
+| `install.sh`, `install.ps1` | one-command install (Linux, Windows) |
+| `versions.env`, `requirements/` | pinned versions, checksums, Python locks (`scripts/update-pins.sh`) |
+| `.github/workflows/ci.yml` | CI: unit tests, lint, a fresh install on Ubuntu, ComfyUI CPU install |
+| `compose.yaml`, `compose.shared-postgres.yaml`, `compose.garage.yaml`, `Dockerfile` | containers; overlays for a shared Postgres and R2-storage |
+| `scripts/` | each as `.sh` and `.ps1`: system check, Ollama / ComfyUI install, ComfyUI service, models, Whisper, voices, shared-Postgres registration, keys, smoke test, upgrade, uninstall, offline bundle |

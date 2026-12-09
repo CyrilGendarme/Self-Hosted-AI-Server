@@ -9,8 +9,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="JARVIS_", extra="ignore")
 
-    # Database: the shared Postgres (standalone-postgresql-container) by default
-    database_url: str = "postgresql+psycopg://jarvis:jarvis@postgres:5432/jarvis"
+    # Database: the bundled Postgres ("db" service) by default; any Postgres URL works
+    database_url: str = "postgresql+psycopg://jarvis:jarvis@db:5432/jarvis"
 
     # Redis: Celery broker + result backend
     redis_url: str = "redis://redis:6379/0"
@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     workflows_dir: Path | None = None
 
     whisper_model: str = "small"
+    # Hugging Face revision of the model (versions.env pins the one of "small"); empty = latest
+    whisper_revision: str | None = None
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
     whisper_download_root: Path = Path("/models/whisper")

@@ -15,19 +15,22 @@ _lock = threading.Lock()
 
 
 @lru_cache(maxsize=2)
-def _model(name: str, device: str, compute_type: str, root: str):
+def _model(name: str, device: str, compute_type: str, root: str, revision: str | None = None):
     try:
         from faster_whisper import WhisperModel
     except ImportError as e:  # the API image does not ship it: only the audio worker
         raise EngineError("faster-whisper is not installed in this process (audio worker only)") from e
     Path(root).mkdir(parents=True, exist_ok=True)
-    return WhisperModel(name, device=device, compute_type=compute_type, download_root=root)
+    return WhisperModel(name, device=device, compute_type=compute_type, download_root=root,
+                        revision=revision or None)
 
 
 def transcribe(audio_path: str | Path, language: str | None = None, model: str | None = None,
                task: str = "transcribe", vad_filter: bool = True, word_timestamps: bool = False) -> dict:
     s = get_settings()
-    m = _model(model or s.whisper_model, s.whisper_device, s.whisper_compute_type, str(s.whisper_download_root))
+    name = model or s.whisper_model
+    revision = s.whisper_revision if name == s.whisper_model else None
+    m = _model(name, s.whisper_device, s.whisper_compute_type, str(s.whisper_download_root), revision)
     with _lock:  # one transcription at a time per process (CPU-bound)
         segments, info = m.transcribe(
             str(audio_path), language=language, task=task,

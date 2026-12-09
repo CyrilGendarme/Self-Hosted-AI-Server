@@ -12,8 +12,7 @@ else echo "Docker:  not installed"; fi
 echo "Python:  $(python3 --version 2>/dev/null || echo 'not installed')"
 echo "docker0: $(docker_host_ip || true)"
 gpus=$(lspci 2>/dev/null | grep -Ei 'vga|3d|display' || true)
-if command -v nvidia-smi >/dev/null || grep -qi nvidia <<<"$gpus"; then rec=nvidia
-elif grep -qiE 'amd|ati|radeon' <<<"$gpus"; then rec="amd (ROCm: recent Radeon RX/PRO GPUs; integrated Radeon -> cpu)"
-elif grep -qi intel <<<"$gpus"; then rec="intel (Arc / recent Iris Xe; older iGPU -> cpu)"
-else rec=cpu; fi
+rec=$(suggest_gpu)
+[ "$rec" = cpu ] && grep -qiE 'amd|ati|radeon' <<<"$gpus" && rec="cpu (Radeon: amd needs ROCm, recent RX / PRO cards only)"
+[ "$rec" = cpu ] && grep -qi intel <<<"$gpus" && rec="cpu (Intel Arc / recent Iris Xe: intel)"
 echo; echo "Suggested: scripts/install-comfyui.sh --gpu $rec"

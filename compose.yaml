@@ -1,9 +1,10 @@
 # JARVIS: gateway + Redis + Celery workers. The AI engines with GPU needs (Ollama, ComfyUI) run
 # natively on the host and are reached at host.docker.internal (see README).
 #
-# Joins the shared network of standalone-postgresql-container (vps_microservices), whose
-# Postgres ("postgres" container) holds the jobs and API keys. Object storage on R2-storage
-# (Garage): add compose.garage.yaml (COMPOSE_FILE in .env).
+# Standalone by default: its own Postgres ("db", profile "db") holds the jobs and API keys.
+# Overlays (COMPOSE_FILE in .env, set by install.sh / install.ps1):
+#   compose.shared-postgres.yaml  use an existing shared Postgres instead (drop the "db" profile)
+#   compose.garage.yaml           store files in R2-storage (Garage) instead of ./data/outputs
 
 x-app: &app
   image: jarvis-api:latest
@@ -25,11 +26,14 @@ x-app: &app
   depends_on:
     redis:
       condition: service_healthy
-  networks: [jarvis, shared]
+    db:
+      condition: service_healthy
+      required: false          # absent when an external Postgres is used (no "db" profile)
+  networks: [jarvis]
 
 services:
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: jarvis-redis
     restart: unless-stopped
     command: redis-server --appendonly yes
@@ -40,6 +44,25 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+    networks: [jarvis]
+
+  # Bundled Postgres, on the private network only. Password: JARVIS_DB_PASSWORD (.env)
+  db:
+    image: postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
+    container_name: jarvis-db
+    profiles: ["db"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: jarvis
+      POSTGRES_USER: jarvis
+      POSTGRES_PASSWORD: ${JARVIS_DB_PASSWORD:-}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jarvis -d jarvis"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     networks: [jarvis]
 
   api:
@@ -84,7 +107,7 @@ services:
   # Optional: Ollama in Docker instead of the native Windows app (CPU only here).
   # COMPOSE_PROFILES=ollama and JARVIS_OLLAMA_URL=http://ollama:11434 in .env
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
     container_name: jarvis-ollama
     profiles: ["ollama"]
     restart: unless-stopped
@@ -94,9 +117,7 @@ services:
 
 volumes:
   redis_data:
+  postgres_data:
 
 networks:
   jarvis:
-  shared:
-    name: ${SHARED_NETWORK:-vps_microservices}
-    external: true

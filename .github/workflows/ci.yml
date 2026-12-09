@@ -1,0 +1,67 @@
+# Checks that a fresh clone installs and works, on every push and pull request.
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -e ".[dev]" && pytest -q
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -x -S warning install.sh scripts/*.sh
+      - name: PowerShell scripts parse
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($f in @("install.ps1") + (Get-ChildItem scripts/*.ps1).FullName) {
+            $e = $null; [System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$e) | Out-Null
+            if ($e) { $e | ForEach-Object { "${f}:$($_.Extent.StartLineNumber): $($_.Message)" }; $bad++ }
+          }
+          exit $bad
+      - name: compose files are valid
+        run: |
+          cp .env.example .env
+          docker compose config -q
+          COMPOSE_FILE="compose.yaml;compose.shared-postgres.yaml;compose.garage.yaml" docker compose config -q
+
+  # Fresh install on a clean Ubuntu machine: bundled Postgres, Ollama in Docker (CPU) with a
+  # small model, no ComfyUI (PyTorch is too big for a CI runner), voice, Whisper, smoke test
+  install-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y jq
+      - name: install.sh --yes
+        run: ./install.sh --yes --ollama docker --model qwen3:0.6b --no-comfyui
+      - name: second run changes nothing
+        run: |
+          sha256sum .env > /tmp/env.sum
+          ./install.sh --yes --no-comfyui --no-test
+          sha256sum -c /tmp/env.sum
+      - name: logs on failure
+        if: failure()
+        run: docker compose ps -a; docker compose logs --tail 100
+
+  # ComfyUI install with the pinned CPU build (no model, no start)
+  comfyui-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: PYTHON=python scripts/install-comfyui.sh --gpu cpu --video
+      - run: engines/ComfyUI/venv/bin/python -c "import torch, comfy; print(torch.__version__)"
+        working-directory: engines/ComfyUI

@@ -6,3 +6,7 @@ models
 tests
 **/__pycache__
 *.egg-info
+engines
+offline
+*.tar
+*.zip
