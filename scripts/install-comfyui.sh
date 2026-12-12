@@ -5,7 +5,8 @@
 #   scripts/install-comfyui.sh --gpu cpu|nvidia|amd|intel [--video]
 #     nvidia  CUDA 13 (RTX 20 series and newer)
 #     amd     ROCm 7.2 (recent Radeon RX / PRO; integrated Radeon: use cpu)
-#     intel   XPU (Arc, recent Iris Xe; needs Intel's GPU drivers)
+#     intel   XPU (Arc, Core Ultra integrated Arc, recent Iris Xe). Without Intel's driver
+#             packages, a pinned user-space driver is set up (scripts/install-intel-gpu-runtime.sh)
 #     --video also installs the AnimateDiff + VideoHelperSuite custom nodes
 # Offline (JARVIS_OFFLINE_DIR set, see scripts/bundle.sh): sources and wheels from the bundle.
 # Commands from https://github.com/Comfy-Org/ComfyUI/blob/master/docs/installation.md
@@ -75,12 +76,13 @@ if [ "$VIDEO" = 1 ]; then for n in "${NODES[@]}"; do set -- $n
   [ -f "$DIR/custom_nodes/$1/requirements.txt" ] && "${PIP[@]}" install "${SRC[@]}" -r "$DIR/custom_nodes/$1/requirements.txt" -c "$CONSTRAINTS"
 done; fi
 echo "$GPU" > "$DIR/.jarvis-gpu"
+if [ "$GPU" = intel ]; then "$(dirname "$0")/install-intel-gpu-runtime.sh"; intel_runtime_env; fi
 "$DIR/venv/bin/python" - "$GPU" <<'PY'
 import sys, torch
 gpu = sys.argv[1]
 ok = {"nvidia": torch.cuda.is_available, "amd": torch.cuda.is_available,
       "intel": lambda: hasattr(torch, "xpu") and torch.xpu.is_available(), "cpu": lambda: True}[gpu]()
-print(f"torch {torch.__version__}, {gpu} available: {ok}")
+print(f"torch {torch.__version__}, {gpu} available: {ok}" + (f" ({torch.xpu.get_device_name(0)})" if gpu == "intel" and ok else ""))
 if not ok:
     print("GPU not usable by PyTorch: check drivers, or reinstall with --gpu cpu")
 PY

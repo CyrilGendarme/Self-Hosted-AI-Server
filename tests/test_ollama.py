@@ -79,3 +79,16 @@ def test_show_failure_falls_back():
 def test_strip_thinking():
     assert strip_thinking("Okay, the user...\n</think>\n\nHello!") == "Hello!"
     assert strip_thinking("Hello!") == "Hello!"
+
+
+@respx.mock
+def test_num_thread_setting(monkeypatch):
+    from jarvis.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "ollama_num_thread", 8)
+    _show("plain:2", ["completion"])
+    route = _chat()
+    OllamaClient().chat([{"role": "user", "content": "hi"}], model="plain:2", options={"temperature": 0})
+    assert _sent(route)["options"] == {"temperature": 0, "num_thread": 8}
+    OllamaClient().chat([{"role": "user", "content": "hi"}], model="plain:2", options={"num_thread": 4})
+    assert _sent(route)["options"] == {"num_thread": 4}  # the request wins

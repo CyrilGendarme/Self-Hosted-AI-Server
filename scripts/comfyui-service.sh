@@ -19,6 +19,7 @@ After=docker.service network-online.target
 
 [Service]
 User=$(id -un)
+$(g="$(for x in render video; do getent group "$x" >/dev/null && printf '%s ' "$x"; done)"; [ -n "$g" ] && echo "# GPU device access at boot, before anyone logs in"; [ -n "$g" ] && echo "SupplementaryGroups=${g% }")
 WorkingDirectory=$ROOT
 Environment=JARVIS_ENGINES_DIR=$ENGINES_DIR
 ${COMFYUI_LISTEN:+Environment=COMFYUI_LISTEN=$COMFYUI_LISTEN}

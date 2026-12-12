@@ -65,6 +65,9 @@ class OllamaClient:
         if system:
             messages = [{"role": "system", "content": system}, *messages]
         payload: dict = {"model": model, "messages": messages, "stream": False}
+        threads = get_settings().ollama_num_thread
+        if threads and "num_thread" not in (options or {}):
+            options = {**(options or {}), "num_thread": threads}
         if options:
             payload["options"] = options
         send_think = think

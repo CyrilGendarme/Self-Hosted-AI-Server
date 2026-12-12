@@ -103,6 +103,9 @@ if [ "$GPU" != none ]; then
     REQFILES+=("$T/ComfyUI-VideoHelperSuite/requirements.txt")
   fi
   REQS=(); for f in "${REQFILES[@]}"; do REQS+=(-r "$f"); done
+  if [ "$GPU" = intel ] && [ "$TARGET" = linux ]; then  # user-space Intel GPU driver (.deb files)
+    while read -r url file sum; do fetch "$url" "$O/files/$file" "$sum"; done <<<"$(intel_runtime_files)"
+  fi
   info "Python wheels for $TARGET, Python $PYV, $GPU"
   python3 -m venv "$T/venv" && "$T/venv/bin/python" -m pip install -q -U pip
   W="$O/wheels/comfyui-$GPU"; mkdir -p "$W"

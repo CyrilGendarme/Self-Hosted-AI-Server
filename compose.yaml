@@ -111,6 +111,9 @@ services:
     container_name: jarvis-ollama
     profiles: ["ollama"]
     restart: unless-stopped
+    environment:
+      # Keep the model loaded between requests (unloading after 5 min makes the next answer wait)
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
     volumes:
       - ./models/ollama:/root/.ollama
     networks: [jarvis]

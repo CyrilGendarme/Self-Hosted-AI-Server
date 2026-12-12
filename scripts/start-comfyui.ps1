@@ -11,5 +11,7 @@ $gpu = (Get-Content "$dir\.jarvis-gpu" -ErrorAction SilentlyContinue)
 $flags = @("--listen", "127.0.0.1", "--port", "8188")
 if ($gpu -eq "cpu") { $flags += "--cpu" }
 if ($gpu -eq "directml") { $flags += "--directml" }
+# Intel XPU: buffers over 4 GB (video VAE decode); without it the decode runs out of memory
+if ($gpu -eq "intel") { $env:UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS = "1" }
 Push-Location $dir
 try { & "$dir\venv\Scripts\python.exe" main.py @flags @args } finally { Pop-Location }

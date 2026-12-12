@@ -15,6 +15,11 @@ os.environ.update({
     "JARVIS_PIPER_VOICES_DIR": str(_tmp / "voices"),
 })
 
+from jarvis.config import Settings, get_settings  # noqa: E402
+
+Settings.model_config["env_file"] = None  # keep this machine's .env out of the tests
+get_settings.cache_clear()
+
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 

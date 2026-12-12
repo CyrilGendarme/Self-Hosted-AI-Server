@@ -7,7 +7,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="JARVIS_", extra="ignore")
+    # Empty values (JARVIS_X= in .env) mean "the default"
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="JARVIS_", extra="ignore", env_ignore_empty=True)
 
     # Database: the bundled Postgres ("db" service) by default; any Postgres URL works
     database_url: str = "postgresql+psycopg://jarvis:jarvis@db:5432/jarvis"
@@ -22,6 +23,9 @@ class Settings(BaseSettings):
     ollama_url: str = "http://host.docker.internal:11434"
     ollama_default_model: str = "qwen3:4b-instruct"
     ollama_timeout: float = 600.0  # seconds; thinking models on CPU can take minutes
+    # CPU threads for generation when a request does not set options.num_thread. Empty = Ollama's
+    # choice. On hybrid CPUs (performance + efficiency cores) fewer threads can be much faster.
+    ollama_num_thread: int | None = None
 
     comfyui_url: str = "http://host.docker.internal:8188"
     comfyui_timeout: float = 1800.0

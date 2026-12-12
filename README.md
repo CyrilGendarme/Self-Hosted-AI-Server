@@ -97,6 +97,7 @@ Two installs of the same commit get the same software, byte for byte where it ca
 | ComfyUI's Python packages | `requirements/comfyui-constraints.txt` | pip (exact versions) |
 | SD 1.5, AnimateDiff model, Piper voices | `versions.env`: Hugging Face revisions + SHA-256 | the scripts (SHA-256) |
 | Whisper `small` | `versions.env` (revision), `.env`: `JARVIS_WHISPER_REVISION` | Hugging Face (revision) |
+| Intel GPU driver for `--gpu intel` on Linux (Level Zero, OpenCL, IGC, loader) | `versions.env`: `INTEL_*`, `LEVEL_ZERO_*` (release versions + SHA-256 of each `.deb`) | the scripts (SHA-256) |
 
 Not pinned: the Ollama model tag (`qwen3:4b-instruct` can be republished), Piper voices other than
 `en_US-lessac-medium` and `fr_FR-siwis-medium` (downloaded at the pinned revision, without
@@ -172,22 +173,53 @@ on a Windows machine whose Docker is Docker Desktop: use `install.ps1`, or `inst
 |---|---|---|
 | NVIDIA (RTX 20 series and newer) | `nvidia` (CUDA 13), Linux and Windows | uses it automatically |
 | AMD Radeon RX / PRO (recent) | `amd`: ROCm 7.2 on Linux (detected when ROCm is installed); on Windows 11 AMD's ROCm wheels (the script links the steps) | ROCm-supported cards automatically |
-| Intel Arc / recent Iris Xe | `intel` (XPU) | CPU (or Intel's IPEX-LLM build) |
+| Intel Arc, Core Ultra integrated Arc, recent Iris Xe | `intel` (XPU). On Linux without Intel's driver packages, the installer sets up a pinned user-space driver in `engines/intel-gpu-runtime` (no sudo) | CPU: see Performance |
 | Integrated Radeon (e.g. Ryzen 7730U, Vega) | Windows: `directml`; Linux: `cpu` | CPU; try `OLLAMA_VULKAN=1` |
+| none | `cpu` | CPU |
 
 `directml` uses `torch-directml`, which locks an older PyTorch (2.4.1): it installs from its own
 resolved set (`requirements/comfyui-constraints-directml.txt`, e.g. an older `kornia`). Recent
 ComfyUI versions target newer PyTorch, so some nodes may fail on it; benchmark it against `cpu`.
-| none | `cpu` | CPU |
 
-On CPU, expect an SD 1.5 512x512 image in about 1-3 min; video is a "start it and come back"
-job. `qwen3:4b-instruct` needs ~2.5 GB of RAM and answers in seconds on a recent CPU.
+Intel on Linux: the ComfyUI service gets the `render` group, so it reaches the GPU at boot
+before anyone logs in. Run ComfyUI by hand only from a logged-in session, or add yourself to
+the group (`sudo usermod -aG render $USER`). Switching an installed ComfyUI from `cpu` to
+`intel`: `scripts/install-comfyui.sh --gpu intel --video`, then
+`scripts/comfyui-service.sh install` (rewrites the service with the group) and restart it.
 
-Prefer instruct builds for chat on a CPU. `qwen3:4b` is now a thinking-only build: it reasons
-before every answer, even with `"think": false`, so it can take minutes (on an Intel Core Ultra 7
-255H: 3-5 s for `qwen3:4b-instruct`, 54-343 s for `qwen3:4b`, same three short prompts). For such
-models the gateway asks for the reasoning apart and returns only the answer (the reasoning is in
-`thinking` unless the request said `"think": false`).
+### Performance
+
+Measured on an Intel Core Ultra 7 255H laptop (16 cores: 6 performance, 8 efficiency, 2 low
+power; Arc 140T integrated GPU; 62 GB RAM), through the API:
+
+| Task | CPU | Intel GPU (`--gpu intel`) |
+|---|---|---|
+| Image SD 1.5, 512x512, 12 steps | 173 s | 6 s (15 s for the first after a start: warm-up) |
+| Image SD 1.5, 512x512, 20 steps (default) | 1-3 min | 8-10 s |
+| Image edit, 512x512, 12 steps | 179 s | 7 s |
+| Video AnimateDiff, 8 frames 256x256, 8 steps | 307 s | 15-19 s |
+| Video AnimateDiff, 16 frames 512x512, 20 steps (default) | not run | 141 s |
+| Chat `qwen3:4b-instruct`, short answer | 2-6 s; 1-3 s with 8 threads | - |
+| Text to speech, one sentence | 1 s | - |
+| Speech to text, Whisper small, one sentence | 2 s | - |
+
+LLM on this kind of machine:
+
+- **Threads.** On hybrid CPUs Ollama's default thread count is slow. Generation speed of
+  `qwen3:4b-instruct` (median of 4 interleaved runs): default 11.9 tok/s, 7 threads 17.0,
+  8 threads 17.2 (+43%); 12 threads 5.8, 16 threads 3.2. Set `JARVIS_OLLAMA_NUM_THREAD` in
+  `.env` (here 8; start from the number of performance cores and try a few values). A request
+  or profile can still set `options.num_thread`.
+- **Integrated GPU.** Ollama can run the model on the Arc iGPU (Vulkan), but generation is
+  limited by the memory bandwidth both share: 11.4 tok/s on the iGPU against 12 on the CPU, with
+  a slower load and more memory. Not worth it; a dedicated GPU is.
+- **Keep-alive.** Ollama keeps the model loaded 30 min after the last request
+  (`OLLAMA_KEEP_ALIVE` in `.env`; default of Ollama: 5 min). A cold start adds about 3 s.
+- **Instruct models.** `qwen3:4b-instruct` needs ~2.5 GB of RAM and answers in seconds. Avoid
+  thinking-only builds for chat on a CPU: `qwen3:4b` reasons before every answer, even with
+  `"think": false` (on this machine 3-5 s for `qwen3:4b-instruct`, 54-343 s for `qwen3:4b`, same
+  three short prompts). For such models the gateway asks for the reasoning apart and returns
+  only the answer (the reasoning is in `thinking` unless the request said `"think": false`).
 
 ## Manual setup
 

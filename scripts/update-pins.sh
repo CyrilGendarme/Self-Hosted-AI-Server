@@ -50,6 +50,36 @@ if [ -z "$ONLY" ]; then
   else info "  keeping torch $TORCH_VERSION (--torch to change)"; fi
   pin TORCH_DIRECTML_VERSION "$(curl -fsSL https://pypi.org/pypi/torch-directml/json | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["version"])')"
 
+  info "Intel GPU driver (user space, --gpu intel on Linux)"
+  # Release notes of compute-runtime name the IGC, gmmlib and level-zero versions it was tested
+  # with; GitHub gives each asset's SHA-256 ("digest")
+  eval "$(python3 - <<'PY'
+import json, re, urllib.request
+def get(u): return json.load(urllib.request.urlopen(urllib.request.Request(u, headers={"Accept": "application/vnd.github+json"})))
+def sha(rel, pat):
+    a = [x for x in rel["assets"] if re.fullmatch(pat, x["name"])]
+    assert len(a) == 1 and (a[0].get("digest") or "").startswith("sha256:"), f"asset {pat}"
+    return a[0]["digest"][7:]
+cr = get("https://api.github.com/repos/intel/compute-runtime/releases/latest"); v = cr["tag_name"]; body = cr["body"]
+igc = re.search(r"intel-graphics-compiler@v([0-9.]+)", body).group(1)
+gmm = re.search(r"intel-gmmlib-([0-9.]+)", body).group(1)
+lz = re.search(r"level-zero@v([0-9.]+)", body).group(1)
+ig = get(f"https://api.github.com/repos/intel/intel-graphics-compiler/releases/tags/v{igc}")
+core = [x["name"] for x in ig["assets"] if re.fullmatch(r"intel-igc-core-2_.*_amd64\.deb", x["name"])][0]
+build = re.search(r"\+([0-9]+)_amd64", core).group(1)
+lzr = get(f"https://api.github.com/repos/oneapi-src/level-zero/releases/tags/v{lz}")
+pins = {"INTEL_COMPUTE_RUNTIME_VERSION": v, "INTEL_GMMLIB_VERSION": gmm, "INTEL_IGC_VERSION": igc, "INTEL_IGC_BUILD": build,
+        "LEVEL_ZERO_VERSION": lz,
+        "INTEL_SHA256_libze_intel_gpu1": sha(cr, rf"libze-intel-gpu1_{re.escape(v)}-0_amd64\.deb"),
+        "INTEL_SHA256_intel_opencl_icd": sha(cr, rf"intel-opencl-icd_{re.escape(v)}-0_amd64\.deb"),
+        "INTEL_SHA256_libigdgmm12": sha(cr, rf"libigdgmm12_{re.escape(gmm)}_amd64\.deb"),
+        "INTEL_SHA256_igc_core": sha(ig, rf"intel-igc-core-2_{re.escape(igc)}\+{build}_amd64\.deb"),
+        "INTEL_SHA256_igc_opencl": sha(ig, rf"intel-igc-opencl-2_{re.escape(igc)}\+{build}_amd64\.deb"),
+        "LEVEL_ZERO_SHA256_libze1": sha(lzr, rf"libze1_{re.escape(lz)}\+u24\.04_amd64\.deb")}
+for k, val in pins.items(): print(f"pin {k} {val};")
+PY
+)"
+
   info "Models"
   r="$(hf_rev "$SD15_REPO")"; pin SD15_REVISION "$r"; pin SD15_SHA256 "$(hf_sha "$SD15_REPO" "$r" "$SD15_FILE")"
   r="$(hf_rev "$ANIMATEDIFF_REPO")"; pin ANIMATEDIFF_REVISION "$r"; pin ANIMATEDIFF_SHA256 "$(hf_sha "$ANIMATEDIFF_REPO" "$r" "$ANIMATEDIFF_FILE")"

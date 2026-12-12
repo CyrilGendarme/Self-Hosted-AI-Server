@@ -7,7 +7,13 @@ DIR="$ENGINES_DIR/ComfyUI"
 [ -x "$DIR/venv/bin/python" ] || die "ComfyUI not installed: scripts/install-comfyui.sh"
 LISTEN="${COMFYUI_LISTEN:-$(docker_host_ip)}"; LISTEN="${LISTEN:-127.0.0.1}"
 FLAGS=()
-[ "$(cat "$DIR/.jarvis-gpu" 2>/dev/null)" = cpu ] && FLAGS+=(--cpu)
+GPU="$(cat "$DIR/.jarvis-gpu" 2>/dev/null)"
+[ "$GPU" = cpu ] && FLAGS+=(--cpu)
+if [ "$GPU" = intel ]; then
+  intel_runtime_env  # the user-space Intel driver, when installed
+  # Buffers over 4 GB (video VAE decode); without it the decode runs out of memory and crashes
+  export UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1
+fi
 info "ComfyUI on http://$LISTEN:8188"
 # Absolute paths: the process is then identifiable (uninstall, service)
 cd "$DIR" && exec "$DIR/venv/bin/python" "$DIR/main.py" --listen "$LISTEN" --port 8188 "${FLAGS[@]}" "$@"

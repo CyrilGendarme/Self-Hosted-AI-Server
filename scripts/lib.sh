@@ -85,3 +85,37 @@ git_at_commit() {
   git -C "$dir" fetch -q --depth 1 "$url" "$commit"
   git -C "$dir" -c advice.detachedHead=false checkout -q --force FETCH_HEAD
 }
+
+# --- Intel GPU driver in user space (see versions.env) --------------------------------------
+INTEL_RUNTIME_DIR="$ENGINES_DIR/intel-gpu-runtime"
+
+# One line per package: URL FILE SHA256 (the variables come from versions.env)
+# shellcheck disable=SC2154
+intel_runtime_files() {
+  local cr="https://github.com/intel/compute-runtime/releases/download/$INTEL_COMPUTE_RUNTIME_VERSION"
+  local igc="https://github.com/intel/intel-graphics-compiler/releases/download/v$INTEL_IGC_VERSION"
+  local lz="https://github.com/oneapi-src/level-zero/releases/download/v$LEVEL_ZERO_VERSION"
+  local ib="${INTEL_IGC_VERSION}+${INTEL_IGC_BUILD}"
+  printf '%s %s %s\n' \
+    "$cr/libze-intel-gpu1_${INTEL_COMPUTE_RUNTIME_VERSION}-0_amd64.deb" "libze-intel-gpu1_${INTEL_COMPUTE_RUNTIME_VERSION}-0_amd64.deb" "$INTEL_SHA256_libze_intel_gpu1" \
+    "$cr/intel-opencl-icd_${INTEL_COMPUTE_RUNTIME_VERSION}-0_amd64.deb" "intel-opencl-icd_${INTEL_COMPUTE_RUNTIME_VERSION}-0_amd64.deb" "$INTEL_SHA256_intel_opencl_icd" \
+    "$cr/libigdgmm12_${INTEL_GMMLIB_VERSION}_amd64.deb" "libigdgmm12_${INTEL_GMMLIB_VERSION}_amd64.deb" "$INTEL_SHA256_libigdgmm12" \
+    "$igc/intel-igc-core-2_${ib//+/%2B}_amd64.deb" "intel-igc-core-2_${ib}_amd64.deb" "$INTEL_SHA256_igc_core" \
+    "$igc/intel-igc-opencl-2_${ib//+/%2B}_amd64.deb" "intel-igc-opencl-2_${ib}_amd64.deb" "$INTEL_SHA256_igc_opencl" \
+    "$lz/libze1_${LEVEL_ZERO_VERSION}%2Bu24.04_amd64.deb" "libze1_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" "$LEVEL_ZERO_SHA256_libze1"
+}
+
+# The system has a Level Zero loader and Intel GPU driver of its own (Intel's packages installed)
+intel_system_driver() {
+  local libs; libs="$(ldconfig -p 2>/dev/null)"
+  grep -q 'libze_loader\.so\.1 ' <<<"$libs" && grep -q 'libze_intel_gpu\.so\.1 ' <<<"$libs" \
+    && [ -e /etc/OpenCL/vendors/intel.icd ]
+}
+
+# For processes that use the GPU (ComfyUI): put the unpacked driver on the library path
+intel_runtime_env() {
+  local r="$INTEL_RUNTIME_DIR/root"
+  [ -d "$r" ] || return 0
+  export LD_LIBRARY_PATH="$r/usr/lib/x86_64-linux-gnu:$r/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export OCL_ICD_FILENAMES="$r/usr/lib/x86_64-linux-gnu/intel-opencl/libigdrcl.so"  # OpenCL GPU driver
+}
