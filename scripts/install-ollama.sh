@@ -4,7 +4,7 @@
 # containers only: it listens on the docker0 address, not on the LAN.
 #   scripts/install-ollama.sh [model] [--pull|--no-pull] [--upgrade]
 #     --upgrade  reinstall when the installed version differs from versions.env
-#     default model: qwen3:4b (~2.5 GB); asks before pulling unless --pull / --no-pull
+#     default model: qwen3:4b-instruct (~2.5 GB); asks before pulling unless --pull / --no-pull
 source "$(dirname "$0")/lib.sh"
 MODEL="$OLLAMA_DEFAULT_MODEL"; PULL=ask; UPGRADE=0
 for a in "$@"; do case "$a" in --pull) PULL=1 ;; --no-pull) PULL=0 ;; --upgrade) UPGRADE=1 ;; -*) die "Unknown option $a" ;; *) MODEL="$a" ;; esac; done

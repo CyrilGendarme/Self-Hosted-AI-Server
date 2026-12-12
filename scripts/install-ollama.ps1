@@ -2,7 +2,7 @@
 Installs Ollama for Windows at the version pinned in versions.env: the release's OllamaSetup.exe,
 checksum-verified, installed silently for your user. It listens on 127.0.0.1:11434; Docker
 Desktop forwards host.docker.internal to it, so nothing is exposed on the LAN.
-  .\scripts\install-ollama.ps1 [-Model qwen3:4b] [-Pull | -NoPull] [-Upgrade]
+  .\scripts\install-ollama.ps1 [-Model qwen3:4b-instruct] [-Pull | -NoPull] [-Upgrade]
     -Upgrade  reinstall when the installed version differs from versions.env
 Offline (JARVIS_OFFLINE_DIR): OllamaSetup.exe comes from the bundle.
 #>
@@ -28,5 +28,5 @@ if (-not (Test-Url "http://127.0.0.1:11434/api/version")) {
     for ($i = 0; $i -lt 30 -and -not (Test-Url "http://127.0.0.1:11434/api/version"); $i++) { Start-Sleep 1 }
 }
 ollama --version
-if (-not $Pull -and -not $NoPull) { $Pull = (Read-Host "Pull model $Model now? (~2.5 GB for qwen3:4b) [y/N]") -match "^[Yy]" }
+if (-not $Pull -and -not $NoPull) { $Pull = (Read-Host "Pull model $Model now? (~2.5 GB) [y/N]") -match "^[Yy]" }
 if ($Pull -and -not $NoPull) { ollama pull $Model; Check "ollama pull" } else { "Later: ollama pull $Model" }

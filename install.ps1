@@ -11,7 +11,7 @@ Options:
   -Yes                        accept the defaults below without asking
   -Ollama native|docker|skip  Ollama app on Windows (default; uses the GPU), in a container
                               (CPU only), or not installed here
-  -Model NAME                 Ollama model to pull (default qwen3:4b, ~2.5 GB); -NoPull to skip
+  -Model NAME                 Ollama model to pull (default qwen3:4b-instruct, ~2.5 GB); -NoPull to skip
   -ComfyUI | -NoComfyUI       install ComfyUI for images and video (default: yes)
   -Gpu cpu|nvidia|directml|amd|intel   PyTorch build for ComfyUI (default: detected)
   -Video                      also the AnimateDiff nodes and motion model (~1.8 GB)
@@ -152,7 +152,7 @@ if (-not $Ollama) {
     elseif (Ask "Install the Ollama app on Windows ('n' = run it in Docker, CPU only)?" $true) { $Ollama = "native" }
     else { $Ollama = "docker" }
 }
-if ($null -eq $pull) { $pull = $false; if ($Ollama -ne "skip" -and -not $NoPull) { $pull = Ask "Pull the model $Model (~2.5 GB for qwen3:4b)?" $true } }
+if ($null -eq $pull) { $pull = $false; if ($Ollama -ne "skip" -and -not $NoPull) { $pull = Ask "Pull the model $Model (~2.5 GB)?" $true } }
 Set-EnvValue "JARVIS_OLLAMA_DEFAULT_MODEL" $Model
 switch ($Ollama) {
     "native" {
@@ -255,10 +255,16 @@ try {
 
     # --- 8. Admin key and check --------------------------------------------------------------
     Step 8 "Admin key and check"
-    $key = ""
+    $key = ""; $checkKey = ""
     $keys = docker compose exec -T api python -m jarvis.cli list-keys; Check "list-keys"
-    if ($keys | Select-String "^admin ") { Info "An 'admin' key exists already. Keys for apps: .\scripts\create-key.ps1 <name>" }
-    else {
+    if ($keys | Select-String "^admin ") {
+        Info "An 'admin' key exists already. Keys for apps: .\scripts\create-key.ps1 <name>"
+        if (-not $NoTest) {  # re-run: check with a temporary key, revoked right after
+            $checkKey = "install-check-" + (New-Secret).Substring(0, 8)
+            $out = docker compose exec -T api python -m jarvis.cli create-key $checkKey; Check "create-key"
+            $key = ([regex]::Match(($out -join "`n"), "jv_[A-Za-z0-9_-]+")).Value
+        }
+    } else {
         $out = docker compose exec -T api python -m jarvis.cli create-key admin --admin; Check "create-key"
         $key = ([regex]::Match(($out -join "`n"), "jv_[A-Za-z0-9_-]+")).Value
         Write-Host ""; Write-Host "  Admin API key (shown once, keep it somewhere safe):"; Write-Host ""
@@ -267,6 +273,7 @@ try {
     if (-not $NoTest -and $key) {
         try { & "$S\smoke-test.ps1" -Key $key -Base $base } catch { Warn "Smoke test failed: $_" }
     }
+    if ($checkKey) { docker compose exec -T api python -m jarvis.cli revoke-key $checkKey | Out-Null }
 } finally { Pop-Location }
 
 Write-Host ""

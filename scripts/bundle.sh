@@ -12,7 +12,7 @@
 #     --python 3.12            Python version of the target machine (ComfyUI wheels; default 3.12)
 #     --video                  AnimateDiff nodes and motion model (~1.8 GB)
 #     --no-sd15                without the SD 1.5 checkpoint (~2 GB)
-#     --model NAME | --no-model  Ollama model to include, run in Docker (default qwen3:4b)
+#     --model NAME | --no-model  Ollama model to include, run in Docker (default qwen3:4b-instruct)
 #     --voice NAME             Piper voice, repeatable (default en_US-lessac-medium)
 #     --out DIR                where to write it (default: ./dist)
 # Size: ~1.5 GB without ComfyUI and model, ~8-12 GB with everything (CUDA wheels are large).

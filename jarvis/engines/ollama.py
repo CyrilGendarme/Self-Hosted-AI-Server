@@ -1,9 +1,28 @@
-"""Ollama adapter (LLM). https://github.com/ollama/ollama/blob/main/docs/api.md"""
+"""Ollama adapter (LLM). https://github.com/ollama/ollama/blob/main/docs/api.md
+
+Thinking models: some (qwen3:4b, the "thinking" builds) cannot turn reasoning off. Asked for
+think=false, Ollama then returns the reasoning as plain text in the answer. For those models the
+adapter asks for think=true, so the reasoning comes back apart, and leaves it out of the answer
+unless the request asked for it. They are slow on a CPU (minutes): prefer an instruct build.
+"""
+
+import re
+import time
 
 import httpx
 
 from jarvis.config import get_settings
 from jarvis.engines import EngineError
+
+
+_THINK_END = re.compile(r"^.*?</think>\s*", re.DOTALL)
+_CAPS_TTL = 300.0  # seconds: a model pulled again with other capabilities is seen within 5 min
+_caps_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+
+
+def strip_thinking(content: str) -> str:
+    """Drop reasoning that leaked into the answer ("...</think>answer")."""
+    return _THINK_END.sub("", content, count=1) if "</think>" in content else content
 
 
 class OllamaClient:
@@ -21,6 +40,25 @@ class OllamaClient:
             raise EngineError(f"Ollama error {r.status_code}: {r.text[:500]}")
         return r.json()
 
+    def thinking_modes(self, model: str) -> dict:
+        """What the model supports: {"thinking": bool, "can_disable": bool}. Cached; unknown = permissive."""
+        key = (self.base_url, model)
+        hit = _caps_cache.get(key)
+        if hit and time.monotonic() - hit[0] < _CAPS_TTL:
+            return hit[1]
+        modes = {"thinking": False, "can_disable": True}
+        try:
+            r = httpx.post(f"{self.base_url}/api/show", json={"model": model}, timeout=10)
+            if r.status_code == 200:
+                data = r.json()
+                if "thinking" in (data.get("capabilities") or []):
+                    values = (data.get("thinking") or {}).get("values")
+                    modes = {"thinking": True, "can_disable": values is None or False in values}
+                _caps_cache[key] = (time.monotonic(), modes)
+        except Exception:  # best effort: chat itself reports an unreachable Ollama
+            pass
+        return modes
+
     def chat(self, messages: list[dict], model: str | None = None, options: dict | None = None,
              system: str | None = None, think: bool | None = None) -> dict:
         model = model or get_settings().ollama_default_model
@@ -29,14 +67,19 @@ class OllamaClient:
         payload: dict = {"model": model, "messages": messages, "stream": False}
         if options:
             payload["options"] = options
-        if think is not None:
-            payload["think"] = think
+        send_think = think
+        if not think:  # None or False: a model that cannot stop thinking must be asked to think,
+            modes = self.thinking_modes(model)  # or its reasoning comes back mixed into the answer
+            if modes["thinking"] and not modes["can_disable"]:
+                send_think = True
+        if send_think is not None:
+            payload["think"] = send_think
         data = self._post("/api/chat", payload)
         msg = data.get("message") or {}
         return {
             "model": data.get("model", model),
-            "content": msg.get("content", ""),
-            "thinking": msg.get("thinking"),
+            "content": strip_thinking(msg.get("content") or ""),
+            "thinking": msg.get("thinking") if think is not False else None,
             "done_reason": data.get("done_reason"),
             "usage": {
                 "prompt_tokens": data.get("prompt_eval_count"),

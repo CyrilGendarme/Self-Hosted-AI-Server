@@ -49,7 +49,7 @@ The installer, in order:
 1. checks the machine (CPU, RAM, disk, GPUs) and Docker / Compose 2.20+
 2. creates `.env` from `.env.example`
 3. sets up the bundled Postgres with a generated password (container `jarvis-db`)
-4. installs Ollama (native, or in Docker with `--ollama docker`) and pulls `qwen3:4b`
+4. installs Ollama (native, or in Docker with `--ollama docker`) and pulls `qwen3:4b-instruct`
 5. installs ComfyUI with the PyTorch build for the detected GPU, and the SD 1.5 checkpoint
 6. downloads a Piper voice (`en_US-lessac-medium`)
 7. builds and starts the containers, waits for the API, downloads the Whisper model, and
@@ -98,7 +98,7 @@ Two installs of the same commit get the same software, byte for byte where it ca
 | SD 1.5, AnimateDiff model, Piper voices | `versions.env`: Hugging Face revisions + SHA-256 | the scripts (SHA-256) |
 | Whisper `small` | `versions.env` (revision), `.env`: `JARVIS_WHISPER_REVISION` | Hugging Face (revision) |
 
-Not pinned: the Ollama model tag (`qwen3:4b` can be republished), Piper voices other than
+Not pinned: the Ollama model tag (`qwen3:4b-instruct` can be republished), Piper voices other than
 `en_US-lessac-medium` and `fr_FR-siwis-medium` (downloaded at the pinned revision, without
 checksum), and the operating system packages (Docker, git, Python).
 
@@ -181,7 +181,13 @@ ComfyUI versions target newer PyTorch, so some nodes may fail on it; benchmark i
 | none | `cpu` | CPU |
 
 On CPU, expect an SD 1.5 512x512 image in about 1-3 min; video is a "start it and come back"
-job. `qwen3:4b` needs ~2.5 GB of RAM, `qwen3:8b` ~5 GB.
+job. `qwen3:4b-instruct` needs ~2.5 GB of RAM and answers in seconds on a recent CPU.
+
+Prefer instruct builds for chat on a CPU. `qwen3:4b` is now a thinking-only build: it reasons
+before every answer, even with `"think": false`, so it can take minutes (on an Intel Core Ultra 7
+255H: 3-5 s for `qwen3:4b-instruct`, 54-343 s for `qwen3:4b`, same three short prompts). For such
+models the gateway asks for the reasoning apart and returns only the answer (the reasoning is in
+`thinking` unless the request said `"think": false`).
 
 ## Manual setup
 
@@ -319,7 +325,7 @@ A finished job:
 ### Profiles and feedback
 
 A **profile** is a named preset for one engine and one model: the model plus settings. Several
-profiles can use the same model ("qwen3:4b-brief", "qwen3:4b-french"...). A request names one
+profiles can use the same model ("brief", "french", "plc-expert"... all on `qwen3:4b-instruct`). A request names one
 with `"profile": "<name or id>"` (a form field for the multipart endpoints). The profile fills in
 what the request leaves empty; anything the request sets wins (for `options` and template `params`,
 key by key).
@@ -338,7 +344,7 @@ change all of them and can make one `"shared": true` (usable by every key).
 ```bash
 H='X-API-Key: jv_...'
 curl -H "$H" -H 'Content-Type: application/json' http://localhost:8000/api/v1/profiles -d '{
-  "name": "brief", "engine": "llm", "model": "qwen3:4b", "training": true,
+  "name": "brief", "engine": "llm", "model": "qwen3:4b-instruct", "training": true,
   "settings": {"system": "Answer in two sentences.", "options": {"temperature": 0.3}, "think": false}}'
 curl -H "$H" -H 'Content-Type: application/json' http://localhost:8000/api/v1/chat \
   -d '{"prompt": "What is a PLC?", "profile": "brief"}'

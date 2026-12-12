@@ -11,7 +11,7 @@
 #   --yes                      accept the defaults below without asking
 #   --ollama native|docker|skip  Ollama on the host (default; uses the GPU, needs sudo), in a
 #                              container (CPU only, no sudo), or not installed here
-#   --model NAME               Ollama model to pull (default qwen3:4b, ~2.5 GB); --no-pull to skip
+#   --model NAME               Ollama model to pull (default qwen3:4b-instruct, ~2.5 GB); --no-pull to skip
 #   --comfyui | --no-comfyui   install ComfyUI for images and video (default: yes)
 #   --gpu cpu|nvidia|amd|intel PyTorch build for ComfyUI (default: detected, see check-system)
 #   --video                    also the AnimateDiff nodes and motion model (~1.8 GB)
@@ -146,7 +146,7 @@ if [ -z "$OLLAMA" ]; then
   elif ask "Install Ollama on this machine (needs sudo; 'n' = run it in Docker, CPU only)?" y; then OLLAMA=native
   else OLLAMA=docker; fi
 fi
-if [ -z "$PULL" ] && [ "$OLLAMA" != skip ]; then ask "Pull the model $MODEL (~2.5 GB for qwen3:4b)?" y && PULL=1 || PULL=0; fi
+if [ -z "$PULL" ] && [ "$OLLAMA" != skip ]; then ask "Pull the model $MODEL (~2.5 GB)?" y && PULL=1 || PULL=0; fi
 env_set JARVIS_OLLAMA_DEFAULT_MODEL "$MODEL"
 case "$OLLAMA" in
   native)
@@ -210,7 +210,9 @@ for i in $(seq 90); do curl -fsS "$BASE/health" >/dev/null 2>&1 && break; sleep 
   [ "$i" = 90 ] && { docker compose ps; docker compose logs --tail 30 api; die "The API did not start (logs above)"; }; done
 info "API online: $BASE/docs"
 if [ "$OLLAMA" = docker ] && [ "$PULL" = 1 ]; then
-  info "Pulling $MODEL into the Ollama container"; docker compose exec -T ollama ollama pull "$MODEL"
+  info "Pulling $MODEL into the Ollama container"
+  if [ -t 1 ]; then docker compose exec -T ollama ollama pull "$MODEL"
+  else docker compose exec -T ollama ollama pull "$MODEL" 2>&1 | tr '\r' '\n' | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' | grep -vE '^\s*$|pulling manifest' | tail -1; fi
 fi
 if [ -z "$OFFLINE" ] && [ "$(env_get JARVIS_WHISPER_MODEL)" = small ]; then
   "$S/download-whisper-model.sh"
@@ -233,18 +235,22 @@ fi
 
 # --- 8. Admin key and check ----------------------------------------------------------------
 step 8 "Admin key and check"
-KEY=""
+KEY=""; CHECK_KEY=""
+new_key() { grep -oE 'jv_[A-Za-z0-9_-]+' <<<"$(docker compose exec -T api python -m jarvis.cli create-key "$@")" | head -1; }
 if grep -qE '^admin ' <<<"$(docker compose exec -T api python -m jarvis.cli list-keys)"; then
   info "An 'admin' key exists already. Keys for apps: scripts/create-key.sh <name>"
+  if [ "$TEST" = 1 ]; then  # re-run: check with a temporary key, revoked right after
+    CHECK_KEY="install-check-$(random_hex 4)"; KEY="$(new_key "$CHECK_KEY")"
+  fi
 else
-  out="$(docker compose exec -T api python -m jarvis.cli create-key admin --admin)"
-  KEY="$(printf '%s\n' "$out" | grep -oE 'jv_[A-Za-z0-9_-]+' | head -1)"
+  KEY="$(new_key admin --admin)"
   printf '\n  Admin API key (shown once, keep it somewhere safe):\n\n    \033[1m%s\033[0m\n\n' "$KEY"
 fi
 if [ "$TEST" = 1 ] && [ -n "$KEY" ]; then
   if command -v jq >/dev/null; then "$S/smoke-test.sh" "$KEY" "$BASE" || warn "Smoke test failed (output above)"
   else warn "jq not installed: smoke test skipped (sudo apt install jq; scripts/smoke-test.sh <key>)"; fi
 fi
+[ -n "$CHECK_KEY" ] && docker compose exec -T api python -m jarvis.cli revoke-key "$CHECK_KEY" >/dev/null
 
 cat <<EOF
 

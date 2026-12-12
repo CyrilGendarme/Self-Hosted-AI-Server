@@ -20,8 +20,8 @@ class Settings(BaseSettings):
 
     # Engines. host.docker.internal = the Windows/Linux host from inside the containers
     ollama_url: str = "http://host.docker.internal:11434"
-    ollama_default_model: str = "qwen3:4b"
-    ollama_timeout: float = 300.0
+    ollama_default_model: str = "qwen3:4b-instruct"
+    ollama_timeout: float = 600.0  # seconds; thinking models on CPU can take minutes
 
     comfyui_url: str = "http://host.docker.internal:8188"
     comfyui_timeout: float = 1800.0
