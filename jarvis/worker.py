@@ -4,18 +4,29 @@ Queues (one worker pool each, see compose.yaml):
     llm    Ollama               (async chat)
     comfy  ComfyUI              (images, edits, video): concurrency 1, the GPU does one at a time
     audio  faster-whisper/Piper/Kokoro (runs in the worker itself, CPU)
+Fleet mode: one queue per model / workflow instead (jarvis/fleet.py), run by the servers' agents.
+
+Each dispatch carries a lease token: a worker runs a job only by claiming it with that token, keeps
+the lease alive (heartbeat) and writes only while the token is its own. A job whose server vanished
+is dispatched again by the hub (jarvis/leases.py) with a new token: the former worker, if it comes
+back, writes nothing.
 """
 
 import logging
 import mimetypes
+import socket
 import tempfile
+import threading
 from pathlib import Path, PurePosixPath
 
 from celery import Celery
 from celery.signals import worker_init
 
 from jarvis.config import get_settings
-from jarvis.db import QUEUE_OF_KIND, Job, JobKind, JobStatus, get_sessionmaker, init_db, utcnow
+from sqlalchemy import update
+from sqlalchemy.orm import lazyload
+
+from jarvis.db import Job, JobKind, JobStatus, get_sessionmaker, init_db, utcnow
 from jarvis.engines import EngineError
 from jarvis.storage import file_url, get_storage
 
@@ -35,35 +46,84 @@ celery_app.conf.update(
 
 
 def enqueue(job: Job) -> str:
-    queue = QUEUE_OF_KIND[job.kind]
-    res = run_job.apply_async(args=[job.id], queue=queue)
+    """Dispatch a committed job with its lease token (set and committed by the caller first: in
+    eager mode the task runs inside this call)."""
+    from jarvis.fleet import queue_for
+
+    res = run_job.apply_async(args=[job.id, job.lease_token], queue=queue_for(job.kind, job.params or {}))
     return res.id
+
+
+def node_name() -> str:
+    return settings.node_name or socket.gethostname()
 
 
 # ---------------------------------------------------------------- helpers
 
 
 class JobContext:
-    def __init__(self, job_id: str):
+    def __init__(self, job_id: str, token: str | None = None):
         self.job_id = job_id
+        self.token = token  # None: a message queued before leases (runs as before)
         self.Session = get_sessionmaker()
+        self.lost = False
 
     def load(self) -> Job | None:
         with self.Session() as db:
-            return db.get(Job, self.job_id)
+            # Not its feedback (never read here): fleet workers' database role reads the jobs table only
+            return db.get(Job, self.job_id, options=[lazyload(Job.feedback)])
+
+    def _mine(self):
+        """The rows this worker may write: its job, while the lease is its own."""
+        cond = [Job.id == self.job_id]
+        if self.token:
+            cond.append(Job.lease_token == self.token)
+        return cond
 
     def update(self, **fields) -> None:
+        if self.lost:
+            return
         with self.Session() as db:
-            job = db.get(Job, self.job_id)
-            if job is None:
-                return
-            for k, v in fields.items():
-                setattr(job, k, v)
+            done = db.execute(update(Job).where(*self._mine()).values(**fields))
             db.commit()
+        if self.token and done.rowcount == 0:
+            self.lost = True  # dispatched again elsewhere: write nothing more
+
+    def claim(self) -> bool:
+        """Start the job if this dispatch is still the current one and nobody started it."""
+        if not self.token:
+            self.update(status=JobStatus.running, started_at=utcnow(), error=None, node=node_name())
+            return True
+        with self.Session() as db:
+            done = db.execute(update(Job).where(*self._mine(), Job.status == JobStatus.queued).values(
+                status=JobStatus.running, started_at=utcnow(), heartbeat_at=utcnow(), error=None,
+                node=node_name()))
+            db.commit()
+        return done.rowcount == 1
+
+    def heartbeat(self) -> bool:
+        """Renew the lease; False once it is lost (cancelled, or dispatched again elsewhere)."""
+        with self.Session() as db:
+            done = db.execute(update(Job).where(*self._mine(), Job.status == JobStatus.running)
+                              .values(heartbeat_at=utcnow()))
+            db.commit()
+        if done.rowcount == 0:
+            self.lost = True
+        elif settings.node_name:
+            try:
+                from jarvis.fleet import mark_busy
+
+                mark_busy(settings.node_name, self.job_id, ttl=settings.heartbeat_s * 4)
+            except Exception:  # Redis hiccup: the next beat tries again
+                pass
+        return not self.lost
 
     def is_cancelled(self) -> bool:
+        if self.lost:
+            return True
         job = self.load()
-        return job is None or job.status == JobStatus.cancelled
+        lost = job is not None and self.token is not None and job.lease_token != self.token
+        return job is None or job.status == JobStatus.cancelled or lost
 
     def store(self, filename: str, data: bytes, content_type: str | None = None) -> dict:
         name = PurePosixPath(filename.replace("\\", "/")).name
@@ -246,17 +306,61 @@ HANDLERS = {
 }
 
 
-@celery_app.task(name="jarvis.run_job", bind=True)
-def run_job(self, job_id: str) -> str:
-    ctx = JobContext(job_id)
-    job = ctx.load()
-    if job is None:
-        log.warning("Job %s not found", job_id)
-        return "missing"
-    if job.status in (JobStatus.cancelled, JobStatus.succeeded):
-        return job.status.value
+class _Heartbeat(threading.Thread):
+    """Renews the job's lease every heartbeat_s while the handler runs."""
 
-    ctx.update(status=JobStatus.running, started_at=utcnow(), error=None)
+    def __init__(self, ctx: JobContext):
+        super().__init__(daemon=True, name=f"heartbeat-{ctx.job_id[:8]}")
+        self.ctx, self.done = ctx, threading.Event()
+
+    def run(self):
+        while not self.done.wait(settings.heartbeat_s):
+            try:
+                if not self.ctx.heartbeat():
+                    log.warning("Job %s: lease lost (cancelled or dispatched again): stopping", self.ctx.job_id)
+                    return
+            except Exception as e:  # database unreachable for a moment: next beat
+                log.warning("Job %s: heartbeat failed: %s", self.ctx.job_id, e)
+
+
+@celery_app.task(name="jarvis.run_job", bind=True)
+def run_job(self, job_id: str, token: str | None = None) -> str:
+    ctx = JobContext(job_id, token)
+    try:
+        job = ctx.load()
+        if job is None:
+            log.warning("Job %s not found", job_id)
+            return "missing"
+        if job.status in (JobStatus.cancelled, JobStatus.succeeded):
+            return job.status.value
+        claimed = ctx.claim()
+    except Exception as e:  # database unreachable before the job started: the message again, later
+        log.warning("Job %s: not started (%s): retried in 15 s", job_id, e)
+        raise self.retry(exc=e, countdown=15, max_retries=20)
+    if not claimed:
+        # A redelivered or outdated dispatch: another one owns the job
+        log.info("Job %s: not claimed (dispatch %s is not the current one, or it already runs)", job_id, token)
+        return "skipped"
+
+    beat = _Heartbeat(ctx) if token else None
+    if beat:
+        beat.start()
+    try:
+        return _run(ctx, job)
+    finally:
+        if beat:
+            beat.done.set()
+        if settings.node_name:
+            try:
+                from jarvis.fleet import unmark_busy
+
+                unmark_busy(settings.node_name, job_id)
+            except Exception:
+                pass
+
+
+def _run(ctx: JobContext, job: Job) -> str:
+    job_id = job.id
     try:
         result = HANDLERS[job.kind](ctx, job.params or {})
     except EngineError as e:
@@ -277,4 +381,6 @@ def run_job(self, job_id: str) -> str:
 
 @worker_init.connect
 def _setup(**kwargs):
-    init_db()
+    # The hub owns the schema: fleet workers (restricted database role) don't touch it
+    if not settings.node_name:
+        init_db()

@@ -1,0 +1,1372 @@
+#!/usr/bin/env python3
+"""
+fleet/jarvis_node.py <command> [-c CONFIG]
+
+JARVIS fleet agent: one per AI server (the hub machine included), joining and leaving the fleet at
+any time. Adapted from django-celery-batch-runner's workers_fleet_orchestration/agent/fleet_agent.py.
+
+It offers this server's capabilities to the hub and runs their Celery workers on demand:
+  - capabilities: llm (Ollama models), comfy (ComfyUI workflow templates), tts, stt; each one a
+    worker subscribed to one queue per model / template (llm.qwen3_4b-instruct, comfy.qwen21...)
+  - "auto": the Ollama models this server has, the templates whose nodes and model files its
+    ComfyUI has; an engine down offers nothing (the hub refuses those jobs: 503, not a wait)
+  - several servers offering a queue share its jobs (parallel); a model on one server only stays
+    there (split)
+  - a worker starts when its queues have jobs (after start_delay_s), stops once idle for
+    idle_stop_s (never while it runs a job)
+  - workers run as Docker containers (the repository's Dockerfile, targets api / audio) when
+    Docker works here, else as processes of a virtualenv (requirements/*.lock)
+  - from an immutable snapshot of the code (state_dir/code/<version>), and only when it is the
+    hub's version; behind the hub: git pull (auto_update)
+  - Redis and Postgres (and the S3 storage) reached directly (the hub machine) or through an SSH
+    tunnel it keeps up
+  - its state in Redis (jarvis:fleet:node:<name>, expiring): GET /api/v1/fleet
+No job runs twice: the database lease does it (jarvis/worker.py, jarvis/leases.py).
+Standard library only (Python >= 3.11 for TOML configurations; JSON ones: 3.10).
+
+  run         the agent, in the foreground (Ctrl-C leaves the fleet)
+  ensure      starts it in the background if it isn't running (cron)
+  stop        stops it and its workers (running jobs finish first, up to stop_timeout_s)
+  status      this server's state, as published
+  check       configuration, tunnel, Redis, hub version, engines, what would be offered
+  init        a new server: state folder, tunnel key, configuration from an example
+  worker-env  (on the hub) the hub's .env reduced to what other servers' workers need
+"""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
+
+AGENT_DIR = Path(__file__).resolve().parent
+DEFAULT_REPOSITORY = AGENT_DIR.parent
+NODE_KEY = "jarvis:fleet:node:{name}"
+HUB_KEY = "jarvis:fleet:hub"
+BUSY_KEY = "jarvis:fleet:busy:{node}"
+CAPABILITIES = ("llm", "comfy", "tts", "stt")
+TARGET = {"llm": "api", "comfy": "api", "tts": "audio", "stt": "audio"}  # Dockerfile targets
+SNAPSHOT_ITEMS = ("jarvis", "workflows", "requirements", "Dockerfile")
+SNAPSHOT_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "static")
+# ComfyUI nodes whose file choices are inputs, not installed models (checked by the job itself)
+NOT_MODEL_LOADERS = {"LoadImage", "LoadImageMask", "VHS_LoadVideo", "VHS_LoadAudio"}
+
+# What workers of other servers get of the hub's .env: an allow-list (anything added to the .env
+# later stays off the workers until listed here). Never: the database owner's password, the
+# Redis administration password, API keys.
+WORKER_ENV_ALLOWED = {
+    "JARVIS_STORAGE_BACKEND", "JARVIS_S3_ENDPOINT_URL", "JARVIS_S3_REGION", "JARVIS_S3_BUCKET",
+    "JARVIS_S3_ACCESS_KEY_ID", "JARVIS_S3_SECRET_ACCESS_KEY", "JARVIS_PUBLIC_BASE_URL",
+    "JARVIS_OLLAMA_DEFAULT_MODEL", "JARVIS_OLLAMA_TIMEOUT", "JARVIS_OLLAMA_NUM_THREAD",
+    "JARVIS_COMFYUI_TIMEOUT", "JARVIS_COMFYUI_POLL_INTERVAL", "JARVIS_COMFYUI_DEFAULT_CHECKPOINT",
+    "JARVIS_WHISPER_MODEL", "JARVIS_WHISPER_REVISION", "JARVIS_WHISPER_DEVICE", "JARVIS_WHISPER_COMPUTE_TYPE",
+    "JARVIS_PIPER_DEFAULT_VOICE", "JARVIS_HEARTBEAT_S", "JARVIS_LEASE_TIMEOUT_S", "JARVIS_MAX_ATTEMPTS",
+    "JARVIS_MAX_UPLOAD_BYTES",
+}
+
+
+def log(message: str) -> None:
+    print(f"{datetime.now().isoformat(timespec='seconds')} {message}", flush=True)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def age_s(iso: str) -> float:
+    return time.time() - datetime.fromisoformat(iso).timestamp()
+
+
+def files_hash(*paths: Path) -> str:
+    digest = hashlib.sha256()
+    for path in paths:
+        if path.is_file():
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:12]
+
+
+def slug(name: str) -> str:
+    """As jarvis/fleet.py: a model or template name as a queue name."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+
+
+def read_env_file(path: Path) -> dict:
+    """KEY=VALUE lines: comments, blank lines, quotes, `export` handled."""
+    values = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip().removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        else:
+            value = value.split(" #", 1)[0].strip()
+        values[key] = value
+    return values
+
+
+def with_netloc(url: str, host: str, port: int | str, user: str | None = None, password: str | None = None) -> str:
+    """The URL with another host:port (and credentials when given)."""
+    parts = urlsplit(url)
+    user = parts.username if user is None else user
+    password = parts.password if password is None else password
+    auth = ""
+    if user or password:
+        auth = quote(user or "", safe="") + (":" + quote(password, safe="") if password else "") + "@"
+    return urlunsplit((parts.scheme, f"{auth}{host}:{port}", parts.path, parts.query, parts.fragment))
+
+
+def worker_env_from_hub(hub_env: dict) -> tuple[dict, list, list]:
+    """
+    (env, dropped keys, warnings) of the fleet's workers from the hub's .env: allowed keys, the
+    database and Redis as the workers' restricted users when set up (JARVIS_DB_WORKER_PASSWORD:
+    scripts/create-worker-db-role.sql; JARVIS_REDIS_WORKER_PASSWORD: compose.fleet.yaml).
+    Hosts are the hub's compose services; a tunnel's agent rewrites them.
+    """
+    env = {k: v for k, v in hub_env.items() if k in WORKER_ENV_ALLOWED}
+    dropped = sorted(k for k in hub_env if k not in WORKER_ENV_ALLOWED)
+    warnings = []
+    db = hub_env.get("JARVIS_DATABASE_URL") or "postgresql+psycopg://jarvis:@db:5432/jarvis"
+    if hub_env.get("JARVIS_DB_WORKER_PASSWORD"):
+        db = with_netloc(db, urlsplit(db).hostname or "db", urlsplit(db).port or 5432,
+                         "jarvis_worker", hub_env["JARVIS_DB_WORKER_PASSWORD"])
+    else:
+        warnings.append("JARVIS_DB_WORKER_PASSWORD not set: workers get the database owner's credentials "
+                        "(scripts/create-worker-db-role.sql sets up a restricted role)")
+    env["JARVIS_DATABASE_URL"] = db
+    redis_url = hub_env.get("JARVIS_FLEET_REDIS_URL") or "redis://redis:6379/0"
+    if hub_env.get("JARVIS_REDIS_WORKER_PASSWORD"):
+        redis_url = with_netloc(redis_url, urlsplit(redis_url).hostname or "redis", urlsplit(redis_url).port or 6379,
+                                "worker", hub_env["JARVIS_REDIS_WORKER_PASSWORD"])
+    elif hub_env.get("JARVIS_REDIS_PASSWORD"):
+        redis_url = with_netloc(redis_url, urlsplit(redis_url).hostname or "redis", urlsplit(redis_url).port or 6379,
+                                "", hub_env["JARVIS_REDIS_PASSWORD"])
+        warnings.append("JARVIS_REDIS_WORKER_PASSWORD not set: workers get Redis' administration password")
+    env["JARVIS_REDIS_URL"] = redis_url
+    if env.get("JARVIS_STORAGE_BACKEND", "local") != "s3":
+        warnings.append("storage is local: only workers on the hub machine can write the jobs' files "
+                        "(other servers need JARVIS_STORAGE_BACKEND=s3, docs/reference.md 'Fleet')")
+    env["JARVIS_FLEET"] = "true"
+    return env, dropped, warnings
+
+
+# region Configuration
+
+
+class Unit:
+    """One capability's worker: its queues are found again every detection (models pulled...)."""
+
+    def __init__(self, capability: str, spec: dict, machine_delay: float):
+        self.capability = self.label = capability
+        self.target = TARGET[capability]
+        self.max = int(spec["max"])
+        self.min = int(spec["min"])
+        self.always_on = bool(spec["always_on"])
+        self.start_delay_s = float(spec.get("start_delay_s", machine_delay))
+        self.spec = spec
+        self.queues: list[str] = []
+        self.offer: list[str] = []  # the models / templates behind the queues
+        self.note = ""              # why something is not offered
+
+    def node(self, machine: str, tag: str) -> str:
+        return f"{self.label}-{tag}@{machine}"
+
+
+class Config:
+    def __init__(self, path: Path):
+        with open(path, "rb") as f:
+            if path.suffix == ".json":
+                raw = json.load(f)
+            else:
+                try:
+                    import tomllib
+                except ModuleNotFoundError:
+                    raise SystemExit(f"{path}: TOML needs Python 3.11+; use a .json configuration")
+                raw = tomllib.load(f)
+        node = raw.get("node", {})
+        self.path = path
+        self.name = node.get("name") or socket.gethostname().split(".")[0]
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", self.name):
+            raise ValueError(f"node.name {self.name!r}: letters, digits, '.', '_', '-' only")
+        self.mode = node.get("mode", "auto")
+        if self.mode not in ("auto", "docker", "process"):
+            raise ValueError("node.mode: auto, docker or process")
+        self.repository = Path(os.path.expanduser(node.get("repository") or DEFAULT_REPOSITORY))
+        self.state_dir = Path(os.path.expanduser(node.get("state_dir", "~/.jarvis-node")))
+        self.hub_env = Path(os.path.expanduser(node.get("hub_env") or self.state_dir / "worker.env"))
+        # "worker": the output of `worker-env` (other servers); "hub": the hub's own .env (hub machine)
+        self.hub_env_kind = node.get("hub_env_kind", "worker")
+        if self.hub_env_kind not in ("worker", "hub"):
+            raise ValueError("node.hub_env_kind: worker or hub")
+        self.models_dir = Path(os.path.expanduser(node.get("models_dir") or self.repository / "models"))
+        self.check_interval_s = float(node.get("check_interval_s", 10))
+        self.detect_interval_s = float(node.get("detect_interval_s", 60))
+        self.idle_stop_s = float(node.get("idle_stop_s", 600))
+        self.stop_timeout_s = float(node.get("stop_timeout_s", 1800))
+        self.start_delay_s = float(node.get("start_delay_s", 0))
+        self.auto_update = bool(node.get("auto_update", False))
+        self.prebuild = bool(node.get("prebuild", False))
+        self.keep_snapshots = int(node.get("keep_snapshots", 3))
+        self.log_max_mb = float(node.get("log_max_mb", 20))
+
+        engines = raw.get("engines", {})
+        # As the agent reaches them; *_worker_url: as the workers do, when it differs (an engine
+        # on a compose network: http://ollama:11434). Default: the same, 127.0.0.1 seen from Docker.
+        self.ollama_url = engines.get("ollama_url", "http://127.0.0.1:11434").rstrip("/")
+        self.comfyui_url = engines.get("comfyui_url", "http://127.0.0.1:8188").rstrip("/")
+        self.ollama_worker_url = engines.get("ollama_worker_url")
+        self.comfyui_worker_url = engines.get("comfyui_worker_url")
+
+        self.capabilities = {}
+        for capability, spec in (raw.get("capabilities") or {}).items():
+            if capability not in CAPABILITIES:
+                raise ValueError(f"capabilities.{capability}: one of {', '.join(CAPABILITIES)}")
+            spec = {"max": spec} if isinstance(spec, int) else dict(spec)
+            spec.setdefault("max", 1)
+            spec.setdefault("min", 1)
+            spec.setdefault("always_on", False)
+            if not 0 <= int(spec["min"]) <= int(spec["max"]) or int(spec["max"]) < 1:
+                raise ValueError(f"capabilities.{capability}: 0 <= min <= max, max >= 1")
+            if capability == "llm":
+                spec.setdefault("models", "auto")
+            if capability == "comfy":
+                spec.setdefault("templates", "auto")
+                spec.setdefault("raw", False)
+            for key in ("models", "templates"):
+                value = spec.get(key)
+                if value is not None and value != "auto" and not (
+                        isinstance(value, list) and all(isinstance(v, str) for v in value)):
+                    raise ValueError(f"capabilities.{capability}.{key}: \"auto\" or a list of names")
+            self.capabilities[capability] = spec
+        if not self.capabilities:
+            raise ValueError("No [capabilities]: what this server offers (llm, comfy, tts, stt)")
+
+        self.connection = raw.get("connection", {})
+        self.tunnel = raw.get("tunnel") or None
+        if self.tunnel:
+            for key in ("target", "key", "redis_port", "postgres_port"):
+                if not self.tunnel.get(key):
+                    raise ValueError(f"tunnel.{key} missing")
+            self.tunnel["key"] = os.path.expanduser(self.tunnel["key"])
+            self.tunnel.setdefault("known_hosts", str(self.state_dir / "known_hosts"))
+            self.tunnel["known_hosts"] = os.path.expanduser(self.tunnel["known_hosts"])
+            self.tunnel.setdefault("remote_redis", "127.0.0.1:16379")
+            self.tunnel.setdefault("remote_postgres", "127.0.0.1:15432")
+            self.tunnel.setdefault("remote_s3", "127.0.0.1:3900")
+        self.env = {k: str(v) for k, v in (raw.get("env") or {}).items()}
+        self.docker = raw.get("docker", {})
+        self.process = raw.get("process", {})
+
+    def units(self) -> dict:
+        return {c: Unit(c, spec, self.start_delay_s) for c, spec in self.capabilities.items()}
+
+
+# endregion
+
+# region Redis (minimal RESP client)
+
+
+class Redis:
+    def __init__(self, host: str, port: int, password: str = "", db: int = 0, timeout: float = 5,
+                 username: str = ""):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.file = self.sock.makefile("rb")
+        if password:
+            self.call("AUTH", *([username] if username else []), password)
+        if db:
+            self.call("SELECT", str(db))
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def call(self, *args):
+        payload = [f"*{len(args)}\r\n".encode()]
+        for arg in args:
+            data = arg if isinstance(arg, bytes) else str(arg).encode()
+            payload.append(b"$%d\r\n%s\r\n" % (len(data), data))
+        self.sock.sendall(b"".join(payload))
+        return self._read()
+
+    def _read(self):
+        line = self.file.readline()
+        if not line:
+            raise ConnectionError("Redis closed the connection")
+        kind, rest = line[:1], line[1:-2]
+        if kind == b"+":
+            return rest.decode()
+        if kind == b"-":
+            raise RuntimeError(f"Redis: {rest.decode()}")
+        if kind == b":":
+            return int(rest)
+        if kind == b"$":
+            size = int(rest)
+            if size < 0:
+                return None
+            return self.file.read(size + 2)[:-2].decode()
+        if kind == b"*":
+            size = int(rest)
+            return None if size < 0 else [self._read() for _ in range(size)]
+        raise RuntimeError(f"Redis: unexpected reply {line!r}")
+
+    def busy(self, node: str) -> int:
+        """Jobs the worker `node` runs (its heartbeats, jarvis/worker.py), expired ones dropped."""
+        key = BUSY_KEY.format(node=node)
+        self.call("ZREMRANGEBYSCORE", key, "-inf", f"{time.time():.3f}")
+        return int(self.call("ZCARD", key) or 0)
+
+
+def redis_from_url(url: str, host: str | None = None, port: int | None = None) -> Redis:
+    parts = urlsplit(url)
+    db = int((parts.path or "/0").lstrip("/") or 0)
+    return Redis(host or parts.hostname or "127.0.0.1", int(port or parts.port or 6379),
+                 password=parts.password or "", db=db, username=parts.username or "")
+
+
+# endregion
+
+# region Engines: what this server can offer
+
+
+def http_json(url: str, timeout: float = 10):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def ollama_models(url: str) -> list[str]:
+    """The models this server's Ollama has (raises when it does not answer)."""
+    return sorted(m["name"] for m in http_json(f"{url}/api/tags").get("models", []))
+
+
+def combo_options(spec) -> list | None:
+    """The choices of a ComfyUI combo input ([[...], {...}] or ["COMBO", {"options": [...]}]), else None."""
+    if isinstance(spec, list) and spec:
+        if isinstance(spec[0], list):
+            return spec[0]
+        if spec[0] == "COMBO" and len(spec) > 1 and isinstance(spec[1], dict):
+            return spec[1].get("options") or []
+    return None
+
+
+def load_templates(root: Path) -> dict:
+    """{name: workflow}: jarvis/workflows, then workflows/ (same name: the user's one wins)."""
+    found = {}
+    for folder in (root / "jarvis" / "workflows", root / "workflows"):
+        for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+            try:
+                found[path.stem] = json.loads(path.read_text())
+            except (OSError, ValueError):
+                pass
+    return found
+
+
+def template_missing(template: dict, object_info: dict) -> list[str]:
+    """What this ComfyUI lacks to run the template: node types, model files. Empty: runnable."""
+    defaults = (template.get("meta") or {}).get("defaults") or {}
+    missing = []
+    for node_id, node in template.items():
+        if node_id == "meta" or not isinstance(node, dict) or "class_type" not in node:
+            continue
+        cls = node["class_type"]
+        info = object_info.get(cls)
+        if info is None:
+            missing.append(f"node {cls}")
+            continue
+        if cls in NOT_MODEL_LOADERS:
+            continue
+        specs = {**(info.get("input", {}).get("required") or {}), **(info.get("input", {}).get("optional") or {})}
+        for name, value in (node.get("inputs") or {}).items():
+            options = combo_options(specs.get(name))
+            if options is None or not isinstance(value, str):
+                continue
+            m = re.fullmatch(r"\{\{(\w+)\}\}", value)
+            if m:
+                value = defaults.get(m.group(1))
+                if not isinstance(value, str):
+                    continue  # no default: the request names it
+            if value not in options:
+                missing.append(f"{cls}.{name} {value}")
+    return missing
+
+
+def comfy_templates(url: str, root: Path) -> tuple[list[str], dict]:
+    """(templates this ComfyUI can run, {template: what it lacks}); raises when it does not answer."""
+    object_info = http_json(f"{url}/object_info", timeout=60)
+    ok, lacking = [], {}
+    for name, template in load_templates(root).items():
+        missing = template_missing(template, object_info)
+        if missing:
+            lacking[name] = missing
+        else:
+            ok.append(name)
+    return ok, lacking
+
+
+def comfy_device(url: str) -> str | None:
+    try:
+        devices = http_json(f"{url}/system_stats", timeout=5).get("devices") or []
+        return devices[0].get("name") if devices else None
+    except Exception:
+        return None
+
+
+# endregion
+
+# region Processes
+
+
+def pid_alive(pid: int, marker: str) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return False
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    if cmdline.exists():
+        return marker in cmdline.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    out = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
+    return marker in out.stdout
+
+
+def start_detached(args: list, log_path: Path, env: dict = None, cwd: str = None) -> int:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "ab") as out:
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                   env=env, cwd=cwd, start_new_session=True)
+    return process.pid
+
+
+def run(args: list, timeout: float = None, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kwargs)
+
+
+def rotate_logs(folder: Path, max_mb: float) -> None:
+    for path in folder.glob("*.log"):
+        try:
+            if path.stat().st_size > max_mb * 1024 * 1024:
+                shutil.copyfile(path, path.with_suffix(".log.1"))
+                with open(path, "r+b") as f:
+                    f.truncate(0)
+        except OSError:
+            pass
+
+
+# endregion
+
+# region Code: versions, snapshots, updates
+
+
+def load_code_version(repository: Path):
+    """jarvis/code_version.py of the clone (standard library only)."""
+    spec = importlib.util.spec_from_file_location("jarvis_code_version", repository / "jarvis" / "code_version.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def git_update(repository: Path) -> str:
+    if not (repository / ".git").exists():
+        return "not a git clone: not updated"
+    dirty = run(["git", "-C", str(repository), "status", "--porcelain", "--untracked-files=no"], 60)
+    if dirty.returncode != 0:
+        return f"git status failed: {dirty.stderr.strip()[-300:]}"
+    if dirty.stdout.strip():
+        return "local changes in the clone: not updated (use a dedicated clone)"
+    pull = run(["git", "-C", str(repository), "pull", "--ff-only", "--quiet"], 300)
+    if pull.returncode != 0:
+        return f"git pull failed: {pull.stderr.strip()[-300:]}"
+    return "updated"
+
+
+class Snapshots:
+    """Immutable copies of the clone's code (state_dir/code/<version>): workers run from them,
+    never from the clone an update rewrites under them."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.root = config.state_dir / "code"
+        self.versions = load_code_version(config.repository)
+        self.current = None  # {"version", "path"}
+
+    def _copy(self, target: Path) -> None:
+        repo = self.config.repository
+        target.mkdir(parents=True)
+        for name in SNAPSHOT_ITEMS:
+            source = repo / name
+            if source.is_dir():
+                shutil.copytree(source, target / name, ignore=SNAPSHOT_IGNORE, symlinks=True)
+            elif source.is_file():
+                shutil.copy2(source, target / name)
+        (target / "workflows").mkdir(exist_ok=True)
+
+    def refresh(self) -> dict:
+        clone_version = self.versions.code_version(self.config.repository)
+        if self.current and self.current["version"] == clone_version:
+            return self.current
+        path = self.root / clone_version
+        if not path.exists():
+            tmp = self.root / f".tmp-{uuid.uuid4().hex[:8]}"
+            try:
+                self._copy(tmp)
+                if self.versions.code_version(tmp) != clone_version:
+                    shutil.rmtree(tmp, ignore_errors=True)  # changed during the copy: next time
+                    return self.current
+                tmp.rename(path)
+            except FileExistsError:
+                shutil.rmtree(tmp, ignore_errors=True)
+            log(f"code snapshot {clone_version}")
+        self.current = {"version": clone_version, "path": path}
+        return self.current
+
+    def prune(self, in_use: set) -> None:
+        if not self.root.exists():
+            return
+        snapshots = sorted((p for p in self.root.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+        keep = {p.name for p in snapshots[: self.config.keep_snapshots]} | set(in_use)
+        if self.current:
+            keep.add(self.current["version"])
+        for path in snapshots:
+            if path.name not in keep:
+                shutil.rmtree(path, ignore_errors=True)
+        for tmp in self.root.glob(".tmp-*"):
+            if time.time() - tmp.stat().st_mtime > 3600:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+
+# endregion
+
+# region Backends: how a worker runs here
+
+
+class Backend:
+    mode = ""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.builder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="build")
+        self.builds = {}
+        self.failed = {}
+        self.lock = threading.Lock()
+
+    def build_key(self, unit: Unit, snapshot: dict) -> str:
+        raise NotImplementedError
+
+    def is_built(self, unit: Unit, snapshot: dict) -> bool:
+        raise NotImplementedError
+
+    def build(self, unit: Unit, snapshot: dict) -> None:
+        raise NotImplementedError
+
+    def ready(self, unit: Unit, snapshot: dict) -> str:
+        """"ready", "building" (started now if needed) or "failed: <reason>"."""
+        key = self.build_key(unit, snapshot)
+        with self.lock:
+            if key in self.failed:
+                return f"failed: {self.failed[key]}"
+            future = self.builds.get(key)
+            if future is not None and not future.done():
+                return "building"
+        if self.is_built(unit, snapshot):
+            return "ready"
+        with self.lock:
+            future = self.builds.get(key)
+            if future is None or future.done():
+                self.builds[key] = self.builder.submit(self._build, key, unit, snapshot)
+        return "building"
+
+    def _build(self, key: str, unit: Unit, snapshot: dict) -> None:
+        try:
+            self.build(unit, snapshot)
+        except Exception as e:
+            log(f"{unit.label}: build failed: {e}")
+            with self.lock:
+                self.failed[key] = str(e)[-300:]
+
+    def new_version(self) -> None:
+        with self.lock:
+            self.failed.clear()
+
+    def workers(self) -> list:
+        raise NotImplementedError
+
+    def start(self, unit: Unit, snapshot: dict, version: str, env: dict, env_hash: str, tag: str) -> None:
+        raise NotImplementedError
+
+    def request_stop(self, worker: dict, force: bool = False) -> None:
+        raise NotImplementedError
+
+    def celery_args(self, unit: Unit, tag: str) -> list:
+        return ["-A", "jarvis.worker", "worker", "-Q", ",".join(unit.queues),
+                "-n", unit.node(self.config.name, tag), "--autoscale", f"{unit.max},{unit.min}",
+                "--loglevel", os.getenv("JARVIS_NODE_LOGLEVEL", "info")]
+
+    def model_paths(self) -> dict:
+        """Where the audio models are, as the worker sees them."""
+        return {}
+
+    def cleanup(self) -> None:
+        rotate_logs(self.config.state_dir / "logs", self.config.log_max_mb)
+
+
+class ProcessBackend(Backend):
+    """Workers as processes of a virtualenv (requirements/*.lock), running a code snapshot."""
+
+    mode = "process"
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.venv = config.state_dir / "venv"
+        self.run_dir = config.state_dir / "run" / "workers"
+        self.python = config.process.get("python") or sys.executable
+
+    def _locks(self, unit: Unit, snapshot: dict) -> list[Path]:
+        names = ["api.lock"] + (["audio.lock"] if unit.target == "audio" else [])
+        return [snapshot["path"] / "requirements" / n for n in names]
+
+    def build_key(self, unit, snapshot):
+        return "venv:" + ",".join(files_hash(p) for p in self._locks(unit, snapshot))
+
+    def is_built(self, unit, snapshot):
+        marker = self.venv / ".python"
+        if not marker.exists() or marker.read_text().strip() != self.python:
+            return False
+        return all((self.venv / f".{p.name}").exists() and (self.venv / f".{p.name}").read_text() == files_hash(p)
+                   for p in self._locks(unit, snapshot))
+
+    def build(self, unit, snapshot):
+        marker = self.venv / ".python"
+        if not marker.exists() or marker.read_text().strip() != self.python:
+            log(f"virtualenv ({self.python})")
+            shutil.rmtree(self.venv, ignore_errors=True)
+            created = run([self.python, "-m", "venv", str(self.venv)], 600)
+            if created.returncode != 0:
+                raise RuntimeError(f"virtualenv not created: {created.stderr.strip()[-300:]}")
+            marker.write_text(self.python)
+        for lock in self._locks(unit, snapshot):
+            stamp = self.venv / f".{lock.name}"
+            if stamp.exists() and stamp.read_text() == files_hash(lock):
+                continue
+            log(f"dependencies: {lock.name} (in the background)")
+            installed = run([str(self.venv / "bin" / "pip"), "install", "--quiet", "--require-hashes", "-r", str(lock)], 3600)
+            if installed.returncode != 0:
+                raise RuntimeError("dependencies not installable here: " + installed.stderr.strip()[-300:])
+            stamp.write_text(files_hash(lock))
+
+    def workers(self):
+        found = []
+        if not self.run_dir.exists():
+            return found
+        for path in self.run_dir.glob("*.json"):
+            info = json.loads(path.read_text())
+            if pid_alive(info["pid"], f"-n {info['node']}"):
+                found.append({**info, "id": path.stem})
+            else:
+                path.unlink(missing_ok=True)
+        return found
+
+    def model_paths(self):
+        m = self.config.models_dir
+        return {"JARVIS_PIPER_VOICES_DIR": str(m / "piper"), "JARVIS_WHISPER_DOWNLOAD_ROOT": str(m / "whisper"),
+                "HF_HOME": str(m / "kokoro" / "huggingface")}
+
+    def start(self, unit, snapshot, version, env, env_hash, tag):
+        node = unit.node(self.config.name, tag)
+        env = {**env, "PYTHONPATH": str(snapshot["path"]), "HOME": os.environ.get("HOME", str(Path.home())),
+               "PATH": f"{self.venv / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+               "JARVIS_WORKFLOWS_DIR": str(snapshot["path"] / "workflows"),
+               "JARVIS_STORAGE_LOCAL_ROOT": env.get("JARVIS_STORAGE_LOCAL_ROOT") or str(self.config.repository / "data" / "outputs")}
+        worker_id = f"{unit.label}-{tag}"
+        pid = start_detached([str(self.venv / "bin" / "celery"), *self.celery_args(unit, tag)],
+                             self.config.state_dir / "logs" / f"{unit.label}.log", env=env, cwd=str(snapshot["path"]))
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / f"{worker_id}.json").write_text(json.dumps({
+            "pid": pid, "unit": unit.label, "version": version, "env": env_hash, "node": node,
+            "snapshot": snapshot["version"], "since": now_iso(), "stopping_since": None}))
+
+    def request_stop(self, worker, force=False):
+        path = self.run_dir / f"{worker['id']}.json"
+        if not path.exists() or not pid_alive(worker["pid"], f"-n {worker['node']}"):
+            return
+        os.kill(worker["pid"], signal.SIGKILL if force else signal.SIGTERM)  # TERM: warm shutdown
+        info = json.loads(path.read_text())
+        info["stopping_since"] = info.get("stopping_since") or now_iso()
+        path.write_text(json.dumps(info))
+
+
+class DockerBackend(Backend):
+    """Workers as containers of the repository's images (Dockerfile targets api / audio, built
+    here), the code snapshot mounted read-only."""
+
+    mode = "docker"
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.prefix = config.docker.get("image_prefix", "jarvis-node")
+        self.linux = platform.system() == "Linux"
+        self.stopping_file = config.state_dir / "run" / "stopping.json"
+        self.images = set()
+
+    def host_network(self) -> bool:
+        """Linux with a tunnel: the container shares the host's network (tunnel and engines on
+        127.0.0.1). The hub machine: its compose network instead (docker.networks)."""
+        return self.linux and (bool(self.config.tunnel) or bool(self.config.docker.get("host_network")))
+
+    def _image(self, unit, snapshot) -> str:
+        versions = load_code_version(snapshot["path"])
+        return f"{self.prefix}-{unit.target}:{versions.image_version(snapshot['path'], unit.target)}"
+
+    def build_key(self, unit, snapshot):
+        return "image:" + self._image(unit, snapshot)
+
+    def is_built(self, unit, snapshot):
+        image = self._image(unit, snapshot)
+        if image in self.images:
+            return True
+        if run(["docker", "image", "inspect", image], 60).returncode == 0:
+            self.images.add(image)
+            return True
+        return False
+
+    def build(self, unit, snapshot):
+        image = self._image(unit, snapshot)
+        log(f"building {image} (in the background)")
+        built = run(["docker", "build", "-q", "--target", unit.target, "-t", image, str(snapshot["path"])], 3600)
+        if built.returncode != 0:
+            raise RuntimeError("image build failed: " + built.stderr.strip()[-300:])
+        self.images.add(image)
+        log(f"built {image}")
+        out = run(["docker", "image", "ls", f"{self.prefix}-{unit.target}", "--format", "{{.Repository}}:{{.Tag}}"], 60)
+        for old in out.stdout.split():
+            if old != image and run(["docker", "image", "rm", old], 120).returncode == 0:
+                self.images.discard(old)
+
+    def _stopping(self) -> dict:
+        try:
+            return json.loads(self.stopping_file.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _save_stopping(self, stopping: dict) -> None:
+        self.stopping_file.parent.mkdir(parents=True, exist_ok=True)
+        self.stopping_file.write_text(json.dumps(stopping))
+
+    def workers(self):
+        out = run(["docker", "ps", "--filter", f"label=jarvis.node={self.config.name}",
+                   "--format", "{{.Names}}\t{{json .Labels}}"], 60)
+        stopping = self._stopping()
+        found = []
+        for line in out.stdout.splitlines():
+            name, labels_json = line.split("\t", 1)
+            labels = dict(item.split("=", 1) for item in json.loads(labels_json).split(",") if "=" in item)
+            found.append({"id": name, "unit": labels.get("jarvis.unit"), "version": labels.get("jarvis.version"),
+                          "env": labels.get("jarvis.env"), "node": labels.get("jarvis.worker"),
+                          "snapshot": labels.get("jarvis.snapshot"), "since": labels.get("jarvis.since"),
+                          "stopping_since": stopping.get(name)})
+        names = {w["id"] for w in found}
+        if set(stopping) - names:
+            self._save_stopping({k: v for k, v in stopping.items() if k in names})
+        return found
+
+    def model_paths(self):
+        return {"JARVIS_PIPER_VOICES_DIR": "/models/piper", "JARVIS_WHISPER_DOWNLOAD_ROOT": "/models/whisper",
+                "HF_HOME": "/models/kokoro/huggingface"}
+
+    def start(self, unit, snapshot, version, env, env_hash, tag):
+        image = self._image(unit, snapshot)
+        name = f"jarvis-node-{self.config.name}-{unit.label}-{tag}"
+        run(["docker", "rm", "-f", name], 60)
+        env_file = self.config.state_dir / "env" / f"{unit.label}.env"
+        env_file.parent.mkdir(parents=True, exist_ok=True)
+        env_file.write_text("".join(f"{k}={v}\n" for k, v in {**env, "JARVIS_WORKFLOWS_DIR": "/workflows",
+                                                              "JARVIS_STORAGE_LOCAL_ROOT": "/data/outputs"}.items()))
+        env_file.chmod(0o600)
+        code = snapshot["path"]
+        args = ["docker", "create", "--name", name, "--rm", "--init",
+                "--label", f"jarvis.node={self.config.name}", "--label", f"jarvis.unit={unit.label}",
+                "--label", f"jarvis.version={version}", "--label", f"jarvis.env={env_hash}",
+                "--label", f"jarvis.worker={unit.node(self.config.name, tag)}",
+                "--label", f"jarvis.snapshot={snapshot['version']}", "--label", f"jarvis.since={now_iso()}",
+                "--env-file", str(env_file), "--stop-timeout", str(int(self.config.stop_timeout_s)),
+                "--add-host", "host.docker.internal:host-gateway",
+                "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
+                "-v", f"{code / 'jarvis'}:/app/jarvis:ro", "-v", f"{code / 'workflows'}:/workflows:ro"]
+        if unit.target == "audio":
+            models = self.config.models_dir
+            for sub in ("piper", "whisper", "kokoro"):
+                (models / sub).mkdir(parents=True, exist_ok=True)
+            args += ["-v", f"{models / 'piper'}:/models/piper:ro", "-v", f"{models / 'whisper'}:/models/whisper",
+                     "-v", f"{models / 'kokoro'}:/models/kokoro"]
+        for volume in self.config.docker.get("volumes") or []:
+            args += ["-v", os.path.expanduser(volume)]
+        if unit.spec.get("cpus"):
+            args += ["--cpus", str(unit.spec["cpus"])]
+        if unit.spec.get("memory"):
+            args += ["--memory", str(unit.spec["memory"])]
+        networks = list(self.config.docker.get("networks") or [])
+        if self.host_network():
+            args += ["--network", "host"]
+            networks = []
+        elif networks:
+            args += ["--network", networks[0]]
+        args += [image, "celery", *self.celery_args(unit, tag)]
+        created = run(args, 120)
+        if created.returncode != 0:
+            raise RuntimeError(f"docker create failed: {created.stderr.strip()[-500:]}")
+        for network in networks[1:]:
+            run(["docker", "network", "connect", network, name], 60)
+        started = run(["docker", "start", name], 120)
+        if started.returncode != 0:
+            raise RuntimeError(f"docker start failed: {started.stderr.strip()[-500:]}")
+
+    def request_stop(self, worker, force=False):
+        run(["docker", "kill", "--signal", "KILL" if force else "TERM", worker["id"]], 60)
+        stopping = self._stopping()
+        stopping.setdefault(worker["id"], now_iso())
+        self._save_stopping(stopping)
+
+
+def docker_usable() -> bool:
+    if not shutil.which("docker"):
+        return False
+    try:
+        return run(["docker", "info", "--format", "{{.ServerVersion}}"], 20).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def make_backend(config: Config) -> Backend:
+    mode = config.mode
+    if mode == "auto":
+        mode = "docker" if docker_usable() else "process"
+    return DockerBackend(config) if mode == "docker" else ProcessBackend(config)
+
+
+# endregion
+
+# region Agent
+
+
+class Agent:
+    def __init__(self, config: Config):
+        self.config = config
+        self.backend = make_backend(config)
+        self.units = config.units()
+        self.snapshots = Snapshots(config)
+        self.snapshot = None
+        self.snapshot_checked = 0.0
+        self.detected_at = 0.0
+        self.engines = {}
+        self.last_activity = {}
+        self.pending_since = {}
+        self.update_note = ""
+        self.last_update = 0.0
+        self.redis = None
+        self.stopping = False
+        self.started_at = now_iso()
+        raw = read_env_file(config.hub_env) if config.hub_env.exists() else {}
+        if config.hub_env_kind == "hub":
+            self.hub_env, _, warnings = worker_env_from_hub(raw)
+            for warning in warnings:
+                log(f"note: {warning}")
+        else:
+            self.hub_env = raw
+        self.env_hash = hashlib.sha256(json.dumps(
+            [self.worker_env_base(), config.tunnel, self.backend.mode], sort_keys=True, default=str
+        ).encode()).hexdigest()[:12]
+
+    # -- Connection
+
+    def local_host(self) -> str:
+        """The host loopback as the workers see it."""
+        if self.backend.mode == "docker" and not (isinstance(self.backend, DockerBackend) and self.backend.host_network()):
+            return "host.docker.internal"
+        return "127.0.0.1"
+
+    def redis_address(self) -> tuple:
+        if self.config.tunnel:
+            return "127.0.0.1", int(self.config.tunnel["redis_port"])
+        conn = self.config.connection
+        url = self.hub_env.get("JARVIS_REDIS_URL", "redis://127.0.0.1:6379/0")
+        return conn.get("redis_host") or urlsplit(url).hostname, int(conn.get("redis_port") or urlsplit(url).port or 6379)
+
+    def ensure_tunnel(self) -> None:
+        tunnel = self.config.tunnel
+        if not tunnel:
+            return
+        pidfile = self.config.state_dir / "run" / "tunnel.pid"
+        if pidfile.exists() and pid_alive(int(pidfile.read_text()), tunnel["key"]):
+            return
+        log(f"starting the tunnel to {tunnel['target']}")
+        pid = start_detached(tunnel_command(tunnel), self.config.state_dir / "logs" / "tunnel.log")
+        pidfile.parent.mkdir(parents=True, exist_ok=True)
+        pidfile.write_text(str(pid))
+        for _ in range(15):
+            try:
+                socket.create_connection(("127.0.0.1", int(tunnel["redis_port"])), timeout=1).close()
+                return
+            except OSError:
+                time.sleep(1)
+        log("tunnel not up yet (logs/tunnel.log)")
+
+    def connect(self) -> Redis:
+        if self.redis is None:
+            host, port = self.redis_address()
+            self.redis = redis_from_url(self.hub_env.get("JARVIS_REDIS_URL", "redis://127.0.0.1:6379/0"), host, port)
+        return self.redis
+
+    def worker_env_base(self) -> dict:
+        """The hub's env as this server's workers get it (no unit-specific value)."""
+        env = dict(self.hub_env)
+        tunnel = self.config.tunnel
+        if tunnel:
+            host = self.local_host()
+            if env.get("JARVIS_DATABASE_URL"):
+                env["JARVIS_DATABASE_URL"] = with_netloc(env["JARVIS_DATABASE_URL"], host, tunnel["postgres_port"])
+            if env.get("JARVIS_REDIS_URL"):
+                env["JARVIS_REDIS_URL"] = with_netloc(env["JARVIS_REDIS_URL"], host, tunnel["redis_port"])
+            if tunnel.get("s3_port") and env.get("JARVIS_S3_ENDPOINT_URL"):
+                env["JARVIS_S3_ENDPOINT_URL"] = with_netloc(env["JARVIS_S3_ENDPOINT_URL"], host, tunnel["s3_port"])
+        loopback = self.local_host()
+        for key, url, worker_url in (
+                ("JARVIS_OLLAMA_URL", self.config.ollama_url, self.config.ollama_worker_url),
+                ("JARVIS_COMFYUI_URL", self.config.comfyui_url, self.config.comfyui_worker_url)):
+            parts = urlsplit(url)
+            if worker_url:
+                url = worker_url
+            elif parts.hostname in ("127.0.0.1", "localhost"):
+                url = with_netloc(url, loopback, parts.port or (11434 if "OLLAMA" in key else 8188))
+            env[key] = url
+        env.update(self.backend.model_paths())
+        env.update(JARVIS_FLEET="true", PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
+        env.update(self.config.env)  # this server's own settings last
+        return env
+
+    # -- Engines
+
+    def detect(self, force: bool = False) -> None:
+        """What each capability offers here: models, templates; engines down offer nothing."""
+        if not force and time.time() - self.detected_at < self.config.detect_interval_s:
+            return
+        self.detected_at = time.time()
+        root = self.snapshot["path"] if self.snapshot else self.config.repository
+        for unit in self.units.values():
+            spec, before = unit.spec, list(unit.queues)
+            unit.note = ""
+            try:
+                if unit.capability == "llm":
+                    have = ollama_models(self.config.ollama_url)
+                    self.engines["ollama"] = {"online": True}
+                    wanted = have if spec["models"] == "auto" else [m for m in spec["models"] if m in have]
+                    absent = [] if spec["models"] == "auto" else [m for m in spec["models"] if m not in have]
+                    if absent:
+                        unit.note = f"not pulled here: {', '.join(absent)}"
+                    unit.offer = wanted
+                    unit.queues = [f"llm.{slug(m)}" for m in wanted]
+                elif unit.capability == "comfy":
+                    runnable, lacking = comfy_templates(self.config.comfyui_url, root)
+                    self.engines["comfyui"] = {"online": True, "device": comfy_device(self.config.comfyui_url)}
+                    if spec["templates"] == "auto":
+                        wanted = runnable
+                    else:
+                        wanted = [t for t in spec["templates"] if t in runnable]
+                        lacking = {t: lacking.get(t, ["no such template"]) for t in spec["templates"] if t not in runnable}
+                    if lacking:
+                        unit.note = "; ".join(f"{t}: {', '.join(m[:2])}" for t, m in sorted(lacking.items()))
+                    unit.offer = wanted
+                    unit.queues = [f"comfy.{slug(t)}" for t in wanted] + (["comfy.raw"] if spec.get("raw") else [])
+                else:
+                    unit.offer = [unit.capability]
+                    unit.queues = [unit.capability]
+            except (OSError, urllib.error.URLError, ValueError) as e:
+                engine = "ollama" if unit.capability == "llm" else "comfyui"
+                self.engines[engine] = {"online": False, "error": str(e)[:200]}
+                unit.offer, unit.queues, unit.note = [], [], f"{engine} not answering: {e}"
+            if unit.queues != before:
+                log(f"{unit.label}: offers {', '.join(unit.offer) or 'nothing'}"
+                    + (f" ({unit.note})" if unit.note else ""))
+
+    # -- Versions
+
+    def unit_version(self, unit: Unit) -> str:
+        """Code + queues: a model pulled or a template added restarts the worker with them."""
+        return hashlib.sha256(f"{self.snapshot['version']}|{','.join(unit.queues)}".encode()).hexdigest()[:16]
+
+    def refresh_code(self, hub: dict) -> None:
+        behind = bool(self.snapshot and hub and hub.get("version") != self.snapshot["version"])
+        interval = 5 if behind else 60
+        if self.snapshot is None or time.time() - self.snapshot_checked > interval:
+            previous = self.snapshot and self.snapshot["version"]
+            self.snapshot = self.snapshots.refresh() or self.snapshot
+            self.snapshot_checked = time.time()
+            if self.snapshot and self.snapshot["version"] != previous:
+                self.backend.new_version()
+                self.detect(force=True)  # templates may have changed
+                if self.config.prebuild:
+                    for unit in self.units.values():
+                        self.backend.ready(unit, self.snapshot)
+        if not self.snapshot or not hub:
+            return
+        if hub.get("version") == self.snapshot["version"]:
+            self.update_note = ""
+        elif self.config.auto_update and time.time() - self.last_update > 60:
+            self.last_update = time.time()
+            self.update_note = f"{git_update(self.config.repository)} (hub runs {hub.get('version')})"
+            log(f"version: {self.update_note}")
+            self.snapshot_checked = 0
+        elif not self.config.auto_update:
+            self.update_note = f"hub runs {hub.get('version')}, this clone {self.snapshot['version']} (auto_update off)"
+
+    # -- Loop
+
+    def tick(self) -> dict:
+        self.ensure_tunnel()
+        try:
+            redis = self.connect()
+            hub = json.loads(redis.call("GET", HUB_KEY) or "null")
+        except (OSError, ConnectionError, RuntimeError) as e:
+            if self.redis:
+                self.redis.close()
+            self.redis = None
+            log(f"Redis unreachable ({e}): workers left as they are")
+            return {}
+        self.refresh_code(hub)
+        self.detect()
+        snapshot = self.snapshot
+        version_ok = bool(snapshot) and (not hub or hub.get("version") == snapshot["version"])
+        now = time.time()
+
+        workers = self.backend.workers()
+        units_state = {}
+        for label, unit in self.units.items():
+            pending = sum(int(redis.call("LLEN", q) or 0) for q in unit.queues)
+            mine = [w for w in workers if w["unit"] == label]
+            busy = {w["node"]: redis.busy(w["node"]) for w in mine if w.get("node")}
+            if pending:
+                self.pending_since.setdefault(label, now)
+            else:
+                self.pending_since.pop(label, None)
+            if pending or any(busy.values()):
+                self.last_activity[label] = now
+
+            version = self.unit_version(unit) if snapshot else None
+            ok = version_ok and bool(unit.queues)
+            current = [w for w in mine if not w["stopping_since"] and w["version"] == version
+                       and w["env"] == self.env_hash and ok]
+            former = [w for w in mine if not w["stopping_since"] and w not in current]
+            draining = [w for w in mine if w["stopping_since"]]
+            if mine:
+                self.last_activity.setdefault(label, now)
+
+            for worker in draining:
+                if age_s(worker["stopping_since"]) > self.config.stop_timeout_s:
+                    log(f"{label}: {worker['id']} still running {self.config.stop_timeout_s:.0f}s after its stop: "
+                        "killed (its job's lease expires, the hub runs it again)")
+                    self.backend.request_stop(worker, force=True)
+
+            wanted = ok and (unit.always_on or (pending > 0 and now - self.pending_since.get(label, now) >= unit.start_delay_s))
+            status, started = "idle", False
+            if not current and wanted and not self.stopping:
+                readiness = self.backend.ready(unit, snapshot)
+                if readiness == "ready":
+                    tag = version[:6] + self.env_hash[:4]
+                    why = "replacing an outdated one" if former else f"{pending} job(s) waiting"
+                    log(f"{label}: starting its worker {tag} ({why})")
+                    try:
+                        env = {**self.worker_env_base(), "JARVIS_NODE_NAME": unit.node(self.config.name, tag)}
+                        self.backend.start(unit, snapshot, version, env, self.env_hash, tag)
+                        self.last_activity[label] = now
+                        started = True
+                    except Exception as e:
+                        log(f"{label}: not started: {e}")
+                else:
+                    status = readiness
+
+            for worker in former:
+                changed = worker["version"] != version or not ok
+                if self.stopping or changed or started or current or not wanted:
+                    why = ("agent stopping" if self.stopping else "not the hub's version" if not version_ok
+                           else "offers changed or code updated" if changed else "env changed")
+                    log(f"{label}: stopping {worker['id']} ({why}; running jobs finish first)")
+                    self.backend.request_stop(worker)
+
+            for worker in current:
+                idle = now - self.last_activity.get(label, now) > self.config.idle_stop_s
+                if self.stopping or (idle and not unit.always_on and not busy.get(worker["node"])):
+                    log(f"{label}: stopping {worker['id']} ({'agent stopping' if self.stopping else 'idle'}; "
+                        "running jobs finish first)")
+                    self.backend.request_stop(worker)
+                else:
+                    status = "running"
+            if started:
+                status = "running"
+            elif draining and status == "idle":
+                status = "draining"
+            units_state[label] = {
+                "queues": unit.queues, "offers": unit.offer, "note": unit.note or None, "max": unit.max,
+                "always_on": unit.always_on, "start_delay_s": unit.start_delay_s, "pending": pending,
+                "status": status, "busy": sum(busy.values()),
+            }
+
+        workers = self.backend.workers()
+        self.snapshots.prune({w["snapshot"] for w in workers if w.get("snapshot")})
+        self.backend.cleanup()
+        offered = [u for u in self.units.values() if not str(units_state[u.label]["status"]).startswith("failed")]
+        state = {
+            "name": self.config.name,
+            "mode": self.backend.mode,
+            "version": snapshot and snapshot["version"],
+            "hub_version": (hub or {}).get("version"),
+            "version_ok": version_ok,
+            "update": self.update_note or None,
+            "queues": sorted({q for u in offered for q in u.queues}) if version_ok and not self.stopping else [],
+            "capabilities": {u.capability: u.offer for u in offered},
+            "engines": self.engines,
+            "units": units_state,
+            "workers": [{k: w.get(k) for k in ("id", "unit", "node", "since", "stopping_since")} for w in workers],
+            "tunnel": bool(self.config.tunnel),
+            "started_at": self.started_at,
+            "updated_at": now_iso(),
+        }
+        try:
+            redis.call("SET", NODE_KEY.format(name=self.config.name), json.dumps(state),
+                       "EX", str(int(self.config.check_interval_s * 3 + 10)))
+        except (OSError, ConnectionError, RuntimeError):
+            self.redis = None
+        return state
+
+    def watched(self) -> str:
+        return files_hash(Path(__file__).resolve(), self.config.path, self.config.hub_env)
+
+    def reload_if_changed(self, watched: str) -> None:
+        if self.stopping or self.watched() == watched:
+            return
+        log("agent code, configuration or hub env changed: restarting it (workers kept; a changed env restarts them)")
+        if self.redis:
+            self.redis.close()
+        self.backend.builder.shutdown(wait=False, cancel_futures=True)
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+
+    def run(self) -> None:
+        watched = self.watched()
+
+        def stop(signum, frame):
+            self.stopping = True
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        log(f"agent of {self.config.name} ({self.backend.mode}): {', '.join(self.units)}")
+        while True:
+            try:
+                self.tick()
+                if not any(b.running() for b in self.backend.builds.values()):
+                    self.reload_if_changed(watched)
+            except Exception as e:
+                log(f"error: {e}")
+            if self.stopping and not self.backend.workers():
+                break
+            time.sleep(1 if self.stopping else self.config.check_interval_s)
+        self.backend.builder.shutdown(wait=False, cancel_futures=True)
+        if self.redis:
+            try:
+                self.redis.call("DEL", NODE_KEY.format(name=self.config.name))
+            except Exception:
+                pass
+        log("agent stopped, its workers too")
+
+
+def tunnel_command(tunnel: dict) -> list:
+    """ssh -N with the forwards: Redis, Postgres, and the S3 storage when s3_port is set."""
+    forwards = ["-L", f"127.0.0.1:{tunnel['redis_port']}:{tunnel['remote_redis']}",
+                "-L", f"127.0.0.1:{tunnel['postgres_port']}:{tunnel['remote_postgres']}"]
+    if tunnel.get("s3_port"):
+        forwards += ["-L", f"127.0.0.1:{tunnel['s3_port']}:{tunnel['remote_s3']}"]
+    return ["ssh", "-N", "-i", tunnel["key"], "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={tunnel['known_hosts']}",
+            "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            *forwards, tunnel["target"]]
+
+
+# endregion
+
+# region Commands
+
+
+def agent_pidfile(config: Config) -> Path:
+    return config.state_dir / "run" / "agent.pid"
+
+
+def command_ensure(config: Config, config_path: Path) -> int:
+    pidfile = agent_pidfile(config)
+    if pidfile.exists() and pid_alive(int(pidfile.read_text()), "jarvis_node.py"):
+        return 0
+    rotate_logs(config.state_dir / "logs", config.log_max_mb)
+    pid = start_detached([sys.executable, str(Path(__file__).resolve()), "run", "-c", str(config_path)],
+                         config.state_dir / "logs" / "agent.log")
+    pidfile.write_text(str(pid))
+    print(f"agent started (pid {pid}, logs {config.state_dir / 'logs' / 'agent.log'})")
+    return 0
+
+
+def command_stop(config: Config) -> int:
+    pidfile = agent_pidfile(config)
+    if not (pidfile.exists() and pid_alive(int(pidfile.read_text()), "jarvis_node.py")):
+        print("agent not running")
+        return 0
+    pid = int(pidfile.read_text())
+    os.kill(pid, signal.SIGTERM)
+    print(f"stopping (running jobs finish first, up to {int(config.stop_timeout_s)}s)...")
+    deadline = time.time() + config.stop_timeout_s + 60
+    while time.time() < deadline and pid_alive(pid, "jarvis_node.py"):
+        time.sleep(2)
+    print("stopped" if not pid_alive(pid, "jarvis_node.py") else "still stopping")
+    return 0
+
+
+def command_status(config: Config) -> int:
+    agent = Agent(config)
+    pidfile = agent_pidfile(config)
+    alive = pidfile.exists() and pid_alive(int(pidfile.read_text()), "jarvis_node.py")
+    print(f"server {config.name}, mode {agent.backend.mode}, agent {'running' if alive else 'not running'}")
+    try:
+        state = json.loads(agent.connect().call("GET", NODE_KEY.format(name=config.name)) or "null")
+    except Exception as e:
+        state = None
+        print(f"Redis unreachable: {e}")
+    print(json.dumps(state, indent=2) if state else "workers: " + json.dumps(agent.backend.workers(), indent=2))
+    return 0
+
+
+def command_check(config: Config) -> int:
+    agent = Agent(config)
+    versions = load_code_version(config.repository)
+    print(f"server: {config.name}  mode: {agent.backend.mode}  capabilities: {', '.join(agent.units)}")
+    print(f"clone: {config.repository}  version {versions.code_version(config.repository)}")
+    print(f"hub env: {config.hub_env} ({'found' if config.hub_env.exists() else 'MISSING'}, {config.hub_env_kind})")
+    failed = 0
+    agent.ensure_tunnel()
+    try:
+        hub = json.loads(agent.connect().call("GET", HUB_KEY) or "null")
+        print(f"Redis {agent.redis_address()}: ok, hub version {hub and hub.get('version')}"
+              + ("" if not hub or hub.get("version") == versions.code_version(config.repository)
+                 else "  DIFFERENT from this clone (update it)"))
+    except Exception as e:
+        print(f"Redis {agent.redis_address()}: FAILED ({e})")
+        failed = 1
+    agent.detect(force=True)
+    for unit in agent.units.values():
+        print(f"  {unit.label}: {', '.join(unit.offer) or 'nothing'}" + (f"  [{unit.note}]" if unit.note else ""))
+    return failed
+
+
+def command_init(args) -> int:
+    state = Path(os.path.expanduser(args.state_dir))
+    state.mkdir(parents=True, exist_ok=True)
+    os.chmod(state, 0o700)
+    key = state / "tunnel_key"
+    if args.hub_host and not key.exists():
+        made = run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key), "-C", f"jarvis-node-{args.name}"], 60)
+        if made.returncode != 0:
+            print(made.stderr, file=sys.stderr)
+            return 1
+    known = state / "known_hosts"
+    if args.hub_host and not known.exists():
+        scan = run(["ssh-keyscan", "-t", "ed25519", args.hub_host], 30)
+        if not scan.stdout.strip():
+            print(f"ssh-keyscan {args.hub_host} failed: {scan.stderr.strip()}", file=sys.stderr)
+            return 1
+        known.write_text(scan.stdout)
+    config = state / "jarvis_node.toml"
+    if not config.exists():
+        text = (AGENT_DIR / "examples" / f"{args.example}.toml").read_text()
+        text = re.sub(r'^name = ".*?"', f'name = "{args.name}"', text, count=1, flags=re.M)
+        if args.hub_host:
+            text = text.replace("hub.example.lan", args.hub_host)
+        text = text.replace("~/.jarvis-node", args.state_dir)
+        config.write_text(text)
+    steps = [f"Server {args.name}: {state}"]
+    if args.hub_host:
+        steps.append(f"""1. On the hub, add this line to /home/tunnel/.ssh/authorized_keys:
+   restrict,port-forwarding,permitopen="127.0.0.1:16379",permitopen="127.0.0.1:15432",permitopen="127.0.0.1:3900" {(state / 'tunnel_key.pub').read_text().strip()}""")
+    steps.append(f"""2. On the hub: fleet/jarvis_node.py worker-env --hub-env .env > worker.env, copied to
+   {state / 'worker.env'} (chmod 600)
+3. Edit {config} (capabilities; repository: a dedicated clone, installed with its engines)
+4. {Path(__file__).resolve()} check -c {config}, then run (or ensure)""")
+    print("\n".join(steps))
+    return 0
+
+
+def command_worker_env(args) -> int:
+    env, dropped, warnings = worker_env_from_hub(read_env_file(Path(os.path.expanduser(args.hub_env))))
+    serious = [w for w in warnings if "credentials" in w or "administration" in w]
+    if serious and not args.allow_owner_credentials:
+        print("\n".join(serious) + "\nSet up the restricted users first, or pass --allow-owner-credentials.",
+              file=sys.stderr)
+        return 1
+    for warning in warnings:
+        print(f"# note: {warning}", file=sys.stderr)
+    if dropped:
+        print(f"# Not given to workers: {', '.join(dropped)}", file=sys.stderr)
+    print("# Workers of the fleet's other servers (fleet/jarvis_node.py worker-env): chmod 600")
+    for key, value in env.items():
+        print(f"{key}={value}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["run", "ensure", "stop", "status", "check", "init", "worker-env"])
+    parser.add_argument("-c", "--config", default=os.getenv("JARVIS_NODE_CONFIG", "~/.jarvis-node/jarvis_node.toml"))
+    parser.add_argument("--name", default=socket.gethostname().split(".")[0], help="init: this server's name")
+    parser.add_argument("--example", choices=["gpu-server", "laptop", "hub"], default="gpu-server", help="init")
+    parser.add_argument("--hub-host", help="init: the hub's address (SSH tunnel)")
+    parser.add_argument("--state-dir", default="~/.jarvis-node", help="init")
+    parser.add_argument("--hub-env", help="worker-env: the hub's .env")
+    parser.add_argument("--allow-owner-credentials", action="store_true",
+                        help="worker-env: without the workers' restricted users (not recommended)")
+    args = parser.parse_args()
+    if args.command == "init":
+        return command_init(args)
+    if args.command == "worker-env":
+        if not args.hub_env:
+            parser.error("worker-env: --hub-env <the hub's .env>")
+        return command_worker_env(args)
+    config_path = Path(os.path.expanduser(args.config)).resolve()
+    config = Config(config_path)
+    for folder in ("run", "logs"):
+        (config.state_dir / folder).mkdir(parents=True, exist_ok=True)
+    os.chmod(config.state_dir, 0o700)
+    if args.command == "run":
+        pidfile = agent_pidfile(config)
+        if pidfile.exists() and int(pidfile.read_text() or 0) != os.getpid() and pid_alive(int(pidfile.read_text()), "jarvis_node.py"):
+            print("an agent already runs for this state_dir", file=sys.stderr)
+            return 1
+        pidfile.write_text(str(os.getpid()))
+        Agent(config).run()
+        return 0
+    return {"ensure": lambda: command_ensure(config, config_path), "stop": lambda: command_stop(config),
+            "status": lambda: command_status(config), "check": lambda: command_check(config)}[args.command]()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

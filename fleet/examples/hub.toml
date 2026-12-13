@@ -1,0 +1,36 @@
+# The hub machine (JARVIS API, Redis, Postgres: compose.yaml + compose.fleet.yaml) also serves as an
+# AI server: its workers run in Docker on the compose network, reaching Redis and Postgres there.
+# The agent itself runs on the host (cron: `ensure`), reaching Redis on its published port.
+[node]
+name = "hub"
+mode = "docker"
+repository = "~/Projects/Self-Hosted-AI-Server"   # this clone: the hub's own code
+state_dir = "~/.jarvis-node"
+hub_env = "~/Projects/Self-Hosted-AI-Server/.env"
+hub_env_kind = "hub"      # the hub's own .env, reduced for the workers on the fly
+idle_stop_s = 900
+prebuild = true           # images built in the background when the code changes
+
+[connection]              # the agent on the host: Redis published by compose.fleet.yaml
+redis_host = "127.0.0.1"
+redis_port = 16379
+
+[engines]                 # as the agent reaches them; *_worker_url as the workers do
+ollama_url = "http://127.0.0.1:11434"        # published by compose.fleet.yaml
+ollama_worker_url = "http://ollama:11434"    # the compose service
+comfyui_url = "http://172.17.0.1:8188"       # ComfyUI on the host, listening on the Docker bridge
+comfyui_worker_url = "http://host.docker.internal:8188"
+
+# capability = max processes, or { max, min, always_on, start_delay_s, cpus, memory }
+# llm: models = "auto" (every model this Ollama has) or ["qwen3:4b-instruct", ...]
+# comfy: templates = "auto" (those whose nodes and model files this ComfyUI has) or a list;
+#        raw = true also takes raw ComfyUI workflows (admin keys)
+[capabilities]
+llm = { max = 2, models = "auto" }
+comfy = { max = 1, templates = "auto", raw = true }   # one GPU: one job at a time
+tts = { max = 1, memory = "4g" }
+stt = { max = 1, memory = "4g" }
+
+[docker]
+networks = ["self-hosted-ai-server_jarvis"]   # <compose project>_jarvis (docker network ls)
+volumes = ["~/Projects/Self-Hosted-AI-Server/data/outputs:/data/outputs"]   # local storage

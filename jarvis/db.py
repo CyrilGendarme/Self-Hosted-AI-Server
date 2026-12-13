@@ -102,6 +102,13 @@ class Job(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Profile used, if any. No foreign key: the job and its feedback outlive a deleted profile
     profile_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # Lease: a worker runs a job only by claiming it with the token of its dispatch, keeps it alive
+    # (heartbeat_at) and writes only while the token is still its own. Fleet: no job runs twice.
+    lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int | None] = mapped_column(nullable=True)
+    # Where it ran (the server's name in the fleet, or the worker's host)
+    node: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
 
     feedback: Mapped["Feedback | None"] = relationship(back_populates="job", uselist=False, lazy="selectin")
 
@@ -161,7 +168,8 @@ def get_sessionmaker() -> sessionmaker:
 
 # Columns added after a table first shipped: create_all does not add columns to existing tables
 _ADDED_COLUMNS = {
-    "jarvis_jobs": {"profile_id": "VARCHAR(36)"},
+    "jarvis_jobs": {"profile_id": "VARCHAR(36)", "lease_token": "CHAR(36)", "heartbeat_at": "TIMESTAMP WITH TIME ZONE",
+                    "attempts": "INTEGER", "node": "VARCHAR(200)"},
     "jarvis_profiles": {"references": "JSON"},
 }
 

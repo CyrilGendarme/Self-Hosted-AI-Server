@@ -1,0 +1,27 @@
+# A laptop helping when work piles up: joins while the agent runs, leaves when it stops (running
+# jobs finish first). start_delay_s leaves single jobs to the servers.
+[node]
+name = "laptop-1"
+mode = "auto"
+repository = "~/jarvis-node/repo"
+state_dir = "~/.jarvis-node"
+hub_env = "~/.jarvis-node/worker.env"
+idle_stop_s = 300
+auto_update = true
+start_delay_s = 45
+
+[tunnel]
+target = "tunnel@hub.example.lan"
+key = "~/.jarvis-node/tunnel_key"
+known_hosts = "~/.jarvis-node/known_hosts"
+redis_port = 16379
+postgres_port = 15432
+s3_port = 13900
+
+[engines]
+ollama_url = "http://127.0.0.1:11434"
+comfyui_url = "http://127.0.0.1:8188"
+
+[capabilities]
+llm = { max = 1, models = ["qwen3:4b-instruct"] }
+tts = 1

@@ -1,0 +1,135 @@
+"""AI server fleet: which queue a job goes to, which servers offer it, and the hub's version.
+
+Fleet mode (JARVIS_FLEET=true): one Celery queue per capability and model, so each model can live
+on the servers that have it, and every server offering a queue shares its load:
+
+    llm.<model>        chat on that Ollama model          (llm.qwen3_4b-instruct)
+    comfy.<template>   images, edits, videos, storyboards (comfy.qwen21, comfy.txt2img_sd15)
+    comfy.raw          raw ComfyUI workflows (admin keys), on the servers that allow it
+    tts, stt           text to speech, speech to text
+
+A jarvis-node agent on each AI server (fleet/jarvis_node.py) publishes what it offers
+(jarvis:fleet:node:<name>, expiring) and starts the workers of its queues when jobs wait.
+Without fleet mode: the three engine queues of compose.yaml (llm, comfy, audio), as before.
+"""
+
+import json
+import re
+import time
+from functools import lru_cache
+from pathlib import Path
+
+from jarvis.config import get_settings
+from jarvis.db import QUEUE_OF_KIND, JobKind
+
+NODE_KEY = "jarvis:fleet:node:{name}"
+HUB_KEY = "jarvis:fleet:hub"
+BUSY_KEY = "jarvis:fleet:busy:{node}"
+REPOSITORY = Path(__file__).resolve().parent.parent
+
+
+def slug(name: str) -> str:
+    """A model or template name as a queue name: qwen3:4b-instruct -> qwen3_4b-instruct."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+
+
+def llm_queue(model: str) -> str:
+    return f"llm.{slug(model)}"
+
+
+def comfy_queue(template: str | None) -> str:
+    return f"comfy.{slug(template)}" if template else "comfy.raw"
+
+
+def queue_for(kind: JobKind, params: dict) -> str:
+    """The Celery queue of a job."""
+    if not get_settings().fleet:
+        return QUEUE_OF_KIND[kind]
+    if kind == JobKind.chat:
+        return llm_queue(params.get("model") or get_settings().ollama_default_model)
+    if kind == JobKind.audio_synthesize:
+        return "tts"
+    if kind == JobKind.audio_transcribe:
+        return "stt"
+    return comfy_queue(None if params.get("workflow") else params.get("template"))
+
+
+# ---------------------------------------------------------------- Redis
+
+
+@lru_cache
+def redis_client():
+    import redis
+
+    return redis.Redis.from_url(get_settings().redis_url, socket_timeout=3, socket_connect_timeout=3,
+                                decode_responses=True)
+
+
+def nodes() -> list[dict]:
+    """The servers whose agent runs, as they published themselves."""
+    r = redis_client()
+    out = []
+    for key in sorted(r.scan_iter(NODE_KEY.format(name="*"), count=100)):
+        raw = r.get(key)
+        if raw:
+            try:
+                out.append(json.loads(raw))
+            except ValueError:
+                pass
+    return out
+
+
+def offered() -> dict[str, list[str]]:
+    """{queue: [servers offering it]}: servers whose version is the hub's only."""
+    out: dict[str, list[str]] = {}
+    for node in nodes():
+        if node.get("version_ok") is False:
+            continue
+        for queue in node.get("queues") or []:
+            out.setdefault(queue, []).append(node["name"])
+    return out
+
+
+class Unavailable(Exception):
+    """No server of the fleet offers this queue."""
+
+
+def check_offered(queue: str) -> None:
+    """Fleet mode: refuse a job no server can run (else it would wait forever)."""
+    if not get_settings().fleet:
+        return
+    try:
+        servers = offered().get(queue)
+    except Exception as e:  # Redis down: create_job reports it when enqueueing
+        raise Unavailable(f"Fleet state unavailable (Redis): {e}") from e
+    if not servers:
+        what = (f"model {queue[4:]!r}" if queue.startswith("llm.") else
+                "raw workflows" if queue == "comfy.raw" else
+                f"template {queue[6:]!r}" if queue.startswith("comfy.") else queue)
+        raise Unavailable(f"No server of the fleet offers {what} (queue {queue}); see GET /api/v1/fleet")
+
+
+def pending(queue: str) -> int:
+    """Jobs waiting in a queue (Celery's Redis list)."""
+    return int(redis_client().llen(queue) or 0)
+
+
+def publish_hub(version: str | None = None) -> str:
+    """The hub's code version, which the agents' workers must run (refreshed every minute)."""
+    from jarvis.code_version import code_version
+
+    version = version or code_version(REPOSITORY, get_settings().workflows_dir)
+    redis_client().set(HUB_KEY, json.dumps({"version": version, "updated_at": time.time()}), ex=600)
+    return version
+
+
+def mark_busy(node: str, job_id: str, ttl: float = 90) -> None:
+    """A worker runs this job (the agent never stops a busy worker); kept up by the heartbeat."""
+    r = redis_client()
+    key = BUSY_KEY.format(node=node)
+    r.zadd(key, {job_id: time.time() + ttl})
+    r.expire(key, int(ttl) + 60)
+
+
+def unmark_busy(node: str, job_id: str) -> None:
+    redis_client().zrem(BUSY_KEY.format(node=node), job_id)

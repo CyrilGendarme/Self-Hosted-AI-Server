@@ -19,6 +19,17 @@ class Settings(BaseSettings):
     # When true, tasks run inline in the API process (tests, debugging without workers)
     celery_eager: bool = False
 
+    # AI server fleet (docs/reference.md "Fleet"): one queue per model / workflow, run by the jarvis-node
+    # agents of the servers offering it. False: the compose workers' engine queues (one machine).
+    fleet: bool = False
+    # Set by the agent on its workers: the server's name (jobs show where they ran)
+    node_name: str | None = None
+    # A running job's worker renews its lease every heartbeat; a job without one for
+    # lease_timeout_s lost its server (asleep, cut off, dead): run again elsewhere, up to max_attempts
+    heartbeat_s: float = 20.0
+    lease_timeout_s: float = 180.0
+    max_attempts: int = 2
+
     # Engines. host.docker.internal = the Windows/Linux host from inside the containers
     ollama_url: str = "http://host.docker.internal:11434"
     ollama_default_model: str = "qwen3:4b-instruct"

@@ -1,0 +1,37 @@
+# Overlay: this machine is the hub of an AI server fleet (docs/reference.md "Fleet"). Add it to COMPOSE_FILE
+# (compose.yaml;compose.fleet.yaml) in .env, with JARVIS_REDIS_PASSWORD (and, for the workers'
+# restricted user, JARVIS_REDIS_WORKER_PASSWORD).
+#   - jobs go to one queue per model / workflow, run by the jarvis-node agents (fleet/)
+#   - Redis and Postgres published on this machine's 127.0.0.1 only: other servers come through
+#     an SSH tunnel; Redis gets a password
+#   - the compose workers stop: the hub's own agent runs its workers (fleet/examples/hub.toml)
+services:
+  redis:
+    env_file: .env
+    command: >
+      sh -c 'exec redis-server --appendonly yes --requirepass "$${JARVIS_REDIS_PASSWORD:?JARVIS_REDIS_PASSWORD missing in .env}"
+      $${JARVIS_REDIS_WORKER_PASSWORD:+--user worker on ">$$JARVIS_REDIS_WORKER_PASSWORD" "~*" "&*" +@all -@admin -@dangerous}'
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$JARVIS_REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+    ports:
+      - "127.0.0.1:${JARVIS_FLEET_REDIS_PORT:-16379}:6379"
+
+  db:
+    ports:
+      - "127.0.0.1:${JARVIS_FLEET_PG_PORT:-15432}:5432"
+
+  ollama:
+    ports:
+      - "127.0.0.1:${JARVIS_FLEET_OLLAMA_PORT:-11434}:11434"   # the hub's agent lists its models
+
+  api:
+    environment:
+      JARVIS_FLEET: "true"
+      JARVIS_REDIS_URL: redis://:${JARVIS_REDIS_PASSWORD:-}@redis:6379/0
+
+  worker-llm:
+    deploy: { replicas: 0 }
+  worker-comfy:
+    deploy: { replicas: 0 }
+  worker-audio:
+    deploy: { replicas: 0 }

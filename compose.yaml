@@ -1,5 +1,5 @@
 # JARVIS: gateway + Redis + Celery workers. The AI engines with GPU needs (Ollama, ComfyUI) run
-# natively on the host and are reached at host.docker.internal (see README).
+# natively on the host and are reached at host.docker.internal (see docs/reference.md).
 #
 # Standalone by default: its own Postgres ("db", profile "db") holds the jobs and API keys.
 # Overlays (COMPOSE_FILE in .env, set by install.sh / install.ps1):
@@ -69,7 +69,7 @@ services:
     <<: *app
     container_name: jarvis-api
     ports:
-      # Localhost only by default. LAN access: JARVIS_BIND=0.0.0.0 in .env (README: security)
+      # Localhost only by default. LAN access: JARVIS_BIND=0.0.0.0 in .env (docs/reference.md: security)
       - "${JARVIS_BIND:-127.0.0.1}:${JARVIS_PORT:-18000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]

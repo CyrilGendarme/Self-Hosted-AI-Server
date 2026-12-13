@@ -1,0 +1,29 @@
+# An AI server joining the fleet through an SSH tunnel to the hub (Redis, Postgres, S3 storage).
+# Its engines (Ollama, ComfyUI) run here, installed by install.sh in `repository`; its workers run
+# in Docker when it works here (mode auto), else as virtualenv processes.
+[node]
+name = "gpu-1"             # unique in the fleet
+mode = "auto"
+repository = "~/jarvis-node/repo"   # a dedicated clone (git clone + install.sh), updated by the agent
+state_dir = "~/.jarvis-node"
+hub_env = "~/.jarvis-node/worker.env"   # output of `jarvis_node.py worker-env` on the hub
+idle_stop_s = 600
+stop_timeout_s = 1800
+auto_update = true
+
+[tunnel]
+target = "tunnel@hub.example.lan"
+key = "~/.jarvis-node/tunnel_key"
+known_hosts = "~/.jarvis-node/known_hosts"
+redis_port = 16379         # local ends of the tunnel
+postgres_port = 15432
+s3_port = 13900            # the hub's Garage (storage); remove when the S3 endpoint is reachable
+# remote_redis = "127.0.0.1:16379"; remote_postgres = "127.0.0.1:15432"; remote_s3 = "127.0.0.1:3900"
+
+[engines]
+ollama_url = "http://127.0.0.1:11434"
+comfyui_url = "http://127.0.0.1:8188"
+
+[capabilities]
+llm = { max = 2, models = ["qwen3:14b"] }        # the big model: this server only (split)
+comfy = { max = 1, templates = "auto" }          # e.g. qwen21, storyboards: shared with others (parallel)

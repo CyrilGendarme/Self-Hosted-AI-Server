@@ -19,6 +19,7 @@ from jarvis.api.schemas import (
     ImageGenerateRequest, JobList, JobOut, ProfileCreate, ProfileList, ProfileOut, ProfileUpdate, StoryboardRequest,
     SynthesizeRequest, VideoGenerateRequest,
 )
+from jarvis import fleet
 from jarvis.auth import require_api_key
 from jarvis.config import get_settings
 from jarvis.db import (
@@ -71,6 +72,11 @@ def create_job(db: Session, key: ApiKey, kind: JobKind, params: dict, job_id: st
     from jarvis.worker import enqueue
 
     job = new_job(key, kind, params, profile, job_id)
+    try:  # Fleet: refuse what no server offers, rather than a job waiting forever
+        fleet.check_offered(fleet.queue_for(kind, job.params))
+    except fleet.Unavailable as e:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e)) from e
+    job.lease_token, job.attempts = str(uuid.uuid4()), 1
     db.add(job)
     db.commit()
     try:
@@ -178,6 +184,8 @@ def chat(req: ChatRequest, key: ApiKey = Depends(require_api_key), db: Session =
               "think": _first(req.think, ps.get("think"))}
     if req.run_async:
         return job_out(create_job(db, key, JobKind.chat, params, profile=prof))
+    if get_settings().fleet:  # the model lives on a server of the fleet: its job, awaited
+        return _chat_through_fleet(db, key, params, prof)
 
     # Synchronous: answered here, recorded as a finished job so it has a uid and can get feedback
     job = new_job(key, JobKind.chat, params, prof)
@@ -195,8 +203,27 @@ def chat(req: ChatRequest, key: ApiKey = Depends(require_api_key), db: Session =
     return ChatResponse(**out, id=job.id, profile=prof.name if prof else None, feedback_url=feedback_url(job))
 
 
+def _chat_through_fleet(db: Session, key: ApiKey, params: dict, prof: Profile | None) -> ChatResponse:
+    """Synchronous chat in fleet mode: a job on a server offering the model, waited for here."""
+    job = create_job(db, key, JobKind.chat, params, profile=prof)
+    deadline = time.monotonic() + get_settings().ollama_timeout
+    while time.monotonic() < deadline:
+        db.refresh(job)
+        if job.status == JobStatus.succeeded:
+            return ChatResponse(**job.result, id=job.id, profile=prof.name if prof else None,
+                                feedback_url=feedback_url(job))
+        if job.status in (JobStatus.failed, JobStatus.cancelled):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, job.error or f"Job {job.status.value}")
+        time.sleep(0.2)
+    raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, f"No answer yet: follow job {job.id} (GET /api/v1/jobs/{job.id})")
+
+
 @router.get("/llm/models", tags=["llm"])
 def llm_models(key: ApiKey = Depends(require_api_key)):
+    if get_settings().fleet:  # the models the fleet's servers offer
+        models = sorted({m for n in _fleet_nodes() if n.get("version_ok") is not False
+                         for m in (n.get("capabilities", {}).get("llm") or [])})
+        return {"models": models, "default": get_settings().ollama_default_model}
     try:
         return {"models": OllamaClient().list_models(), "default": get_settings().ollama_default_model}
     except EngineError as e:
@@ -780,6 +807,36 @@ def get_file(key: str, request: Request, api_key: ApiKey = Depends(require_api_k
 
 
 # ---------------------------------------------------------------- engines health
+
+
+def _fleet_nodes() -> list[dict]:
+    try:
+        return fleet.nodes()
+    except Exception as e:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Fleet state unavailable (Redis): {e}") from e
+
+
+@router.get("/fleet", tags=["system"])
+def fleet_status(key: ApiKey = Depends(require_api_key)):
+    """The AI servers of the fleet: what each offers (models, templates), its workers, and the
+    queues with the jobs waiting in them. Without fleet mode: empty."""
+    s = get_settings()
+    if not s.fleet:
+        return {"fleet": False, "nodes": [], "queues": {}}
+    nodes = _fleet_nodes()
+    hub = None
+    try:
+        hub = json.loads(fleet.redis_client().get(fleet.HUB_KEY) or "null")
+    except Exception:
+        pass
+    queues = {}
+    for queue in sorted({q for n in nodes for q in n.get("queues") or []}):
+        queues[queue] = {"servers": [n["name"] for n in nodes if queue in (n.get("queues") or [])
+                                     and n.get("version_ok") is not False],
+                         "pending": fleet.pending(queue)}
+    if not key.is_admin:  # standard keys: what is offered, not the servers' details
+        return {"fleet": True, "queues": {q: {"available": bool(v["servers"])} for q, v in queues.items()}}
+    return {"fleet": True, "hub_version": hub and hub.get("version"), "nodes": nodes, "queues": queues}
 
 
 @router.get("/engines", tags=["system"])

@@ -203,7 +203,7 @@ class ProfileCreate(BaseModel):
     model: str | None = Field(None, description="Ollama model, ComfyUI checkpoint, Piper voice or Whisper size; "
                                                 "empty = server default")
     description: str | None = None
-    settings: dict[str, Any] = Field(default_factory=dict, description="Per engine, see the profiles section of the README")
+    settings: dict[str, Any] = Field(default_factory=dict, description="Per engine, see the profiles section of docs/reference.md")
     training: bool = Field(False, description="Jobs run with this profile accept ok/nok feedback")
     shared: bool = Field(False, description="Usable by every key (admin keys only)")
 
