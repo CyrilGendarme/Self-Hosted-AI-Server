@@ -344,11 +344,20 @@ async def audio_transcribe(
 
 @router.post("/audio/synthesize", response_model=JobOut, status_code=202, tags=["audio"])
 def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
-    """Text to speech (Piper or Kokoro voice). Returns a job; its result has a WAV file."""
+    """Text to speech (Piper or Kokoro voices). Returns a job; its result has the WAV files.
+
+    One voice: speech.wav. Several voices: the same text once per voice. Lines: a dialogue, one voice
+    per line, joined into speech.wav."""
     prof, ps = use_profile(db, key, req.profile, JobKind.audio_synthesize)
-    params = {"text": req.text, "voice": req.voice or (prof.model if prof else None),
+    voice = req.voice or (prof.model if prof else None)
+    params = {"text": req.text, "voice": voice,
               "length_scale": _first(req.length_scale, ps.get("length_scale")),
               "speaker_id": _first(req.speaker_id, ps.get("speaker_id"))}
+    if req.voices:
+        params["voices"] = req.voices
+    if req.lines:
+        params["lines"] = [{"text": line.text, "voice": line.voice or voice} for line in req.lines]
+        params["pause_ms"] = req.pause_ms
     return job_out(create_job(db, key, JobKind.audio_synthesize, params, profile=prof))
 
 

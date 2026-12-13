@@ -96,7 +96,11 @@ fi
 step 2 "Settings (.env)"
 if [ -f "$ENV_FILE" ]; then info "Keeping the existing .env"
 else cp "$ROOT/.env.example" "$ENV_FILE"; chmod 600 "$ENV_FILE"; info "Created .env from .env.example"; fi
-mkdir -p "$ROOT/data/outputs" "$ROOT/models/piper" "$ROOT/models/whisper"
+mkdir -p "$ROOT/data/outputs" "$ROOT/models/piper" "$ROOT/models/whisper" "$ROOT/models/kokoro"
+# Docker creates a missing bind-mount folder as root: the workers (uid 1000) then cannot write to it
+for d in data/outputs models/whisper models/kokoro; do
+  [ -w "$ROOT/$d" ] || warn "$d is not writable by $(id -un): run  sudo chown -R $(id -u):$(id -g) $ROOT/$d"
+done
 if [ "$(env_get JARVIS_WHISPER_MODEL)" = small ] || [ -z "$(env_get JARVIS_WHISPER_MODEL)" ]; then
   env_set JARVIS_WHISPER_REVISION "$WHISPER_SMALL_REVISION"
 fi

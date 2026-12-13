@@ -49,7 +49,7 @@ else
   tar -C "$ROOT" --exclude=./dist --exclude=./offline --exclude=./engines --exclude=./.env --exclude=./data/outputs \
       --exclude=./models -cf - . | tar -C "$STAGE" -xf -; COMMIT=unknown
 fi
-mkdir -p "$STAGE/models/piper" "$STAGE/models/whisper" "$STAGE/data/outputs"
+mkdir -p "$STAGE/models/piper" "$STAGE/models/whisper" "$STAGE/models/kokoro" "$STAGE/data/outputs"
 
 # --- Container images (linux/amd64: Docker Engine and Docker Desktop alike) ----------------
 info "Container images"

@@ -84,12 +84,39 @@ class VideoGenerateRequest(ImageGenerateRequest):
     height: int | None = Field(None, ge=64, le=1024)
 
 
+class SpeechLine(BaseModel):
+    text: str = Field(..., min_length=1, max_length=5000)
+    voice: str | None = Field(None, description="Empty: the request's voice, else the profile's or the server default")
+
+
 class SynthesizeRequest(BaseModel):
-    text: str = Field(..., min_length=1, max_length=20000)
+    text: str | None = Field(None, min_length=1, max_length=20000, description="Required unless lines is given")
     voice: str | None = Field(None, description="Piper or kokoro:<voice> (GET /api/v1/audio/voices)")
+    voices: list[str] | None = Field(None, min_length=1, max_length=10,
+                                     description="Several voices: the text is spoken once per voice, one WAV each")
+    lines: list[SpeechLine] | None = Field(
+        None, min_length=1, max_length=200,
+        description="Dialogue or narration: each line in its own voice, joined into one WAV; "
+                    "the result gives each line's start and end in seconds")
+    pause_ms: int = Field(300, ge=0, le=5000, description="Silence between lines")
     length_scale: float | None = Field(None, gt=0.1, lt=5, description=">1 slower, <1 faster")
     speaker_id: int | None = None
     profile: str | None = PROFILE_FIELD
+
+    @model_validator(mode="after")
+    def _one_mode(self):
+        if (self.text is None) == (self.lines is None):
+            raise ValueError("give either text or lines")
+        if self.voices is not None:
+            if self.lines is not None:
+                raise ValueError("voices applies to text; give each line its voice instead")
+            if self.voice is not None:
+                raise ValueError("give voice or voices, not both")
+            if len(set(self.voices)) != len(self.voices):
+                raise ValueError("voices must be distinct")
+        if self.lines is not None and sum(len(line.text) for line in self.lines) > 20000:
+            raise ValueError("lines hold more than 20000 characters in all")
+        return self
 
 
 class JobOut(BaseModel):

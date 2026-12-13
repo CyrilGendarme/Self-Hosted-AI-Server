@@ -365,6 +365,7 @@
         ]),
         "Server default",
       );
+      document.querySelector("#voice-select").options[0].selected = true;
     } else {
       showMessage(document.querySelector("#audio-result"), voiceResult.reason.message, true);
     }
@@ -432,9 +433,37 @@
     event.preventDefault();
     submitJson(event.currentTarget, "/api/v1/videos/generate", ["prompt", "template", "frames", "fps", "width", "height"], document.querySelector("#video-result"), "Video job");
   });
+  // "af_bella" stands for "kokoro:af_bella" when only the latter is installed
+  function voiceName(name) {
+    return !voices.includes(name) && voices.includes(`kokoro:${name}`) ? `kokoro:${name}` : name;
+  }
+
+  function dialogueLines(text) {
+    return text.split("\n").map((line) => line.trim()).filter(Boolean).map((line, index) => {
+      const cut = line.indexOf(": ");
+      if (cut < 1) throw new Error(`Line ${index + 1}: write it as "voice: text"`);
+      const voice = voiceName(line.slice(0, cut).trim());
+      if (voices.length && !voices.includes(voice)) throw new Error(`Line ${index + 1}: unknown voice "${voice}"`);
+      return { voice, text: line.slice(cut + 2).trim() };
+    });
+  }
+
   document.querySelector("#tts-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    submitJson(event.currentTarget, "/api/v1/audio/synthesize", ["text", "voice"], document.querySelector("#audio-result"), "Speech synthesis job");
+    const form = event.currentTarget;
+    const target = document.querySelector("#audio-result");
+    const text = form.elements.text.value;
+    const chosen = [...form.elements.voice.selectedOptions].map((option) => option.value).filter(Boolean);
+    let extra;
+    try {
+      if (form.elements.dialogue.checked) extra = { lines: dialogueLines(text) };
+      else if (chosen.length > 1) extra = { text, voices: chosen };
+      else extra = chosen.length ? { text, voice: chosen[0] } : { text };
+    } catch (error) {
+      showMessage(target, error.message, true);
+      return;
+    }
+    submitJson(form, "/api/v1/audio/synthesize", [], target, "Speech synthesis job", extra);
   });
 
   document.querySelector("#edit-form").addEventListener("submit", async (event) => {

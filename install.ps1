@@ -94,7 +94,7 @@ if ($OfflineDir) {
 Step 2 "Settings (.env)"
 if (Test-Path $EnvFile) { Info "Keeping the existing .env" }
 else { Write-EnvLines (Get-Content (Join-Path $Root ".env.example")); Info "Created .env from .env.example" }
-foreach ($d in "data\outputs", "models\piper", "models\whisper") { New-Item -ItemType Directory -Force (Join-Path $Root $d) | Out-Null }
+foreach ($d in "data\outputs", "models\piper", "models\whisper", "models\kokoro") { New-Item -ItemType Directory -Force (Join-Path $Root $d) | Out-Null }
 $wm = Get-EnvValue "JARVIS_WHISPER_MODEL"
 if (-not $wm -or $wm -eq "small") { Set-EnvValue "JARVIS_WHISPER_REVISION" $V.WHISPER_SMALL_REVISION }
 if ($OfflineDir) {

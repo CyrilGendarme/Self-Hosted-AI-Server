@@ -88,7 +88,10 @@ training feedback. The 1080p video workflow is an upscaled 1920x1080 output, not
 use and slower CPU speed; the audio container defaults to a 4 GB memory limit, configurable
 with `JARVIS_AUDIO_MEMORY` in `.env` (raise it only if the host has enough RAM). Kokoro voices
 are available with the `kokoro:` prefix; Piper remains the default. The first Kokoro synthesis
-downloads model files into `./models/kokoro`.
+downloads model files into `./models/kokoro`. Several voices can be picked at once (Ctrl+click in
+the voice list): the text is spoken once per voice, to compare them. Tick "Dialogue" to give each
+line its own voice, written `voice: text` (e.g. `af_bella: Hello!`): the lines are joined into one
+WAV, at the same loudness.
 The key is kept only in the current browser tab's session storage; the UI is served by the API,
 so no separate frontend server or CORS configuration is needed.
 
@@ -338,7 +341,7 @@ Every generation request takes an optional `profile` (see [Profiles and feedback
 | `POST /api/v1/videos/generate` | text to video (AnimateDiff) → job. `frames`, `fps`, `template` (choose `animatediff_txt2vid_1080p` for an upscaled 1920x1080 file)… |
 | `GET /api/v1/workflows` | ComfyUI templates and their parameters |
 | `POST /api/v1/audio/transcribe` | multipart: `file` (+ `language`, `task`=transcribe/translate, `model` such as `large-v3`, `word_timestamps`) → job: text, segments, `.txt`, `.srt` |
-| `POST /api/v1/audio/synthesize` | `{"text", "voice", "length_scale"}` → job: WAV; select `kokoro:af_heart` for Kokoro |
+| `POST /api/v1/audio/synthesize` | `{"text", "voice", "length_scale"}` → job: WAV; select `kokoro:af_heart` for Kokoro. `"voices": [...]` (up to 10): one WAV per voice. `"lines": [{"voice", "text"}, ...]` (up to 200) + `pause_ms`: a dialogue in one WAV, with each line's start and end in seconds |
 | `GET /api/v1/audio/voices` | Installed Piper voices and supported Kokoro voices |
 | `GET /api/v1/jobs/{id}` · `GET /api/v1/jobs` · `DELETE /api/v1/jobs/{id}` | status / list / cancel |
 | `GET /api/v1/files/{key}` | download an output (only the job's own key, or an admin) |

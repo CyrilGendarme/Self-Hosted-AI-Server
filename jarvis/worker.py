@@ -184,22 +184,54 @@ def _transcribe(ctx: JobContext, p: dict) -> dict:
     return out
 
 
-def _synthesize(ctx: JobContext, p: dict) -> dict:
-    voice = p.get("voice")
+def _speak(text: str, voice: str | None, p: dict, strict: bool = True) -> tuple[bytes, str]:
+    """One clip in one voice. speaker_id only exists for Piper: with several voices it is skipped for Kokoro."""
     if voice and voice.startswith("kokoro:"):
-        if p.get("speaker_id") is not None:
+        if strict and p.get("speaker_id") is not None:
             raise EngineError("speaker_id is only supported by Piper voices")
         from jarvis.engines import kokoro
 
-        wav = kokoro.synthesize(p["text"], voice=voice.removeprefix("kokoro:"),
+        wav = kokoro.synthesize(text, voice=voice.removeprefix("kokoro:"),
                                 speed=1.0 / (p.get("length_scale") or 1.0))
-        used_voice = voice
-    else:
-        from jarvis.engines import piper
+        return wav, voice
+    from jarvis.engines import piper
 
-        wav = piper.synthesize(p["text"], voice=voice, length_scale=p.get("length_scale"),
-                               speaker_id=p.get("speaker_id"))
-        used_voice = voice or settings.piper_default_voice
+    wav = piper.synthesize(text, voice=voice, length_scale=p.get("length_scale"), speaker_id=p.get("speaker_id"))
+    return wav, voice or settings.piper_default_voice
+
+
+def _voice_file(voice: str) -> str:
+    return "speech_" + "".join(c if c.isalnum() or c in "-_." else "_" for c in voice) + ".wav"
+
+
+def _synthesize(ctx: JobContext, p: dict) -> dict:
+    if p.get("lines"):  # dialogue: one voice per line, joined
+        from jarvis.engines import wav as wavtools
+
+        clips, lines = [], []
+        for i, line in enumerate(p["lines"]):
+            if ctx.is_cancelled():
+                raise EngineError("Cancelled")
+            ctx.update(progress=i / len(p["lines"]))
+            clip, used = _speak(line["text"], line.get("voice"), p, strict=False)
+            clips.append(clip)
+            lines.append({"voice": used, "text": line["text"]})
+        joined, spans = wavtools.join(clips, p.get("pause_ms", 300))
+        for line, (start, end) in zip(lines, spans):
+            line.update(start=start, end=end)
+        return {"files": [ctx.store("speech.wav", joined, "audio/wav")], "lines": lines,
+                "voices": sorted({line["voice"] for line in lines})}
+    if p.get("voices"):  # the same text in each voice
+        files, used_voices = [], []
+        for i, voice in enumerate(p["voices"]):
+            if ctx.is_cancelled():
+                raise EngineError("Cancelled")
+            ctx.update(progress=i / len(p["voices"]))
+            clip, used = _speak(p["text"], voice, p, strict=False)
+            files.append(ctx.store(_voice_file(used), clip, "audio/wav"))
+            used_voices.append(used)
+        return {"files": files, "voices": used_voices}
+    wav, used_voice = _speak(p["text"], p.get("voice"), p)
     return {"files": [ctx.store("speech.wav", wav, "audio/wav")], "voice": used_voice}
 
 
