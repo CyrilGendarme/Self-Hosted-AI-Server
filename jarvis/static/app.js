@@ -1,0 +1,525 @@
+(() => {
+  const apiKeyInput = document.querySelector("#api-key");
+  const connection = document.querySelector("#connection-status");
+  const statusGrid = document.querySelector("#engine-status");
+  const savedKey = sessionStorage.getItem("jarvis-api-key") || "";
+  apiKeyInput.value = savedKey;
+  let profiles = [];
+  let workflows = {};
+  let voices = [];
+  const pendingPolls = new Set();
+
+  async function api(path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (apiKeyInput.value.trim()) headers.set("X-API-Key", apiKeyInput.value.trim());
+    if (options.body && !(options.body instanceof FormData)) headers.set("Content-Type", "application/json");
+    const response = await fetch(path, { ...options, headers });
+    if (!response.ok) {
+      let detail = `${response.status} ${response.statusText}`;
+      try {
+        const body = await response.json();
+        detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail || body);
+      } catch {
+        const text = await response.text();
+        if (text) detail = text;
+      }
+      throw new Error(detail);
+    }
+    if (response.status === 204) return null;
+    const type = response.headers.get("content-type") || "";
+    return type.includes("application/json") ? response.json() : response;
+  }
+
+  function showMessage(target, text, isError = false) {
+    target.replaceChildren();
+    const message = document.createElement("p");
+    message.className = isError ? "notice error" : "notice";
+    message.textContent = text;
+    target.append(message);
+  }
+
+  function addOption(select, value, label) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    select.append(option);
+  }
+
+  function fillSelect(select, items, placeholder) {
+    select.replaceChildren();
+    addOption(select, "", placeholder);
+    for (const [value, label] of items) addOption(select, value, label);
+  }
+
+  function selectedProfile(form) {
+    const value = new FormData(form).get("profile");
+    return value || undefined;
+  }
+
+  function fieldsToJson(form, names) {
+    const data = new FormData(form);
+    const body = {};
+    for (const name of names) {
+      const value = data.get(name);
+      if (value !== null && String(value).trim() !== "") {
+        body[name] = ["width", "height", "steps", "cfg", "frames", "fps", "denoise", "seed"].includes(name)
+          ? Number(value)
+          : value;
+      }
+    }
+    return body;
+  }
+
+  function addAction(parent, label, action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = label;
+    button.addEventListener("click", action);
+    parent.append(button);
+  }
+
+  async function appendFile(parent, file) {
+    const fileUrl = new URL(file.url, location.href);
+    const response = await api(fileUrl.pathname + fileUrl.search);
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const contentType = file.content_type || blob.type;
+    if (contentType.startsWith("image/")) {
+      const image = document.createElement("img");
+      image.src = objectUrl;
+      image.alt = file.filename || "Generated image";
+      parent.append(image);
+    } else if (contentType.startsWith("audio/")) {
+      const audio = document.createElement("audio");
+      audio.controls = true;
+      audio.src = objectUrl;
+      parent.append(audio);
+    } else if (contentType.startsWith("video/")) {
+      const video = document.createElement("video");
+      video.controls = true;
+      video.playsInline = true;
+      video.src = objectUrl;
+      parent.append(video);
+    } else if (contentType.startsWith("text/") || ["application/json", "application/x-subrip"].includes(contentType)) {
+      const preview = document.createElement("pre");
+      preview.textContent = await blob.text();
+      parent.append(preview);
+    }
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = file.filename || file.key?.split("/").pop() || "output";
+    link.textContent = `Download ${link.download}`;
+    parent.append(link);
+  }
+
+  async function renderResult(target, value, label = "Result") {
+    const card = document.createElement("article");
+    card.className = "output-card";
+    const title = document.createElement("strong");
+    title.textContent = label;
+    card.append(title);
+    const details = document.createElement("pre");
+    details.textContent = JSON.stringify(value, null, 2);
+    card.append(details);
+    const id = value?.id || value?.job_id;
+    if (id) {
+      const actions = document.createElement("div");
+      actions.className = "actions";
+      addAction(actions, "Open job", () => {
+        document.querySelector('[data-panel="jobs-panel"]').click();
+        refreshJobs().catch((error) => showMessage(document.querySelector("#job-list"), error.message, true));
+      });
+      if (value.feedback_url || value.feedback_url === "") {
+        addAction(actions, "Mark OK", () => sendFeedback(id, true, card));
+        addAction(actions, "Mark not OK", () => sendFeedback(id, false, card));
+      }
+      card.append(actions);
+    }
+    target.replaceChildren(card);
+    const result = value?.result || value;
+    if (Array.isArray(result?.files)) {
+      for (const file of result.files) {
+        try {
+          await appendFile(card, file);
+        } catch (error) {
+          const warning = document.createElement("p");
+          warning.className = "error-text";
+          warning.textContent = `Could not load ${file.filename || "output"}: ${error.message}`;
+          card.append(warning);
+        }
+      }
+    }
+    if (typeof value?.content === "string") {
+      const content = document.createElement("pre");
+      content.textContent = value.content;
+      card.prepend(content);
+    } else if (typeof result?.text === "string") {
+      const content = document.createElement("pre");
+      content.textContent = result.text;
+      card.prepend(content);
+    }
+  }
+
+  async function sendFeedback(jobId, ok, target) {
+    try {
+      const result = await api(`/api/v1/feedback/${encodeURIComponent(jobId)}`, {
+        method: "POST",
+        body: JSON.stringify({ ok }),
+      });
+      const message = document.createElement("p");
+      message.className = "notice success";
+      message.textContent = `Feedback saved: ${result.ok ? "OK" : "not OK"}.`;
+      target.append(message);
+    } catch (error) {
+      const message = document.createElement("p");
+      message.className = "notice error";
+      message.textContent = error.message;
+      target.append(message);
+    }
+  }
+
+  function populateProfiles() {
+    document.querySelectorAll(".profile-select").forEach((select) => {
+      const engine = select.dataset.engine;
+      const options = profiles.filter((profile) => profile.engine === engine)
+        .map((profile) => [profile.id, `${profile.name}${profile.model ? ` · ${profile.model}` : ""}`]);
+      fillSelect(select, options, "No profile");
+    });
+  }
+
+  function populateWorkflows() {
+    document.querySelectorAll(".workflow-select").forEach((select) => {
+      const options = Object.entries(workflows)
+        .filter(([, workflow]) => !workflow.kind || workflow.kind === (select.form.id === "video-form" ? "video_generate" : "image_generate"))
+        .map(([name]) => [name, name === "animatediff_txt2vid_1080p" ? "AnimateDiff · 1080p (upscaled)" : name]);
+      fillSelect(select, options, "Server default");
+      select.onchange = () => updateWorkflowPlaceholders(select);
+      updateWorkflowPlaceholders(select);
+    });
+  }
+
+  function updateWorkflowPlaceholders(select) {
+    const defaultName = select.form.id === "video-form" ? "animatediff_txt2vid" : "txt2img_sd15";
+    const workflow = workflows[select.value || defaultName] || {};
+    const defaults = workflow.defaults || {};
+    const hint = select.form.querySelector(".workflow-hint");
+    if (hint) hint.textContent = workflow.description || "";
+    for (const [name, fallback] of Object.entries({ width: "512", height: "512", steps: "20", cfg: "7", frames: "8", fps: "8" })) {
+      const input = select.form.elements.namedItem(name);
+      if (input) input.placeholder = String(defaults[name] ?? fallback);
+    }
+  }
+
+  async function refreshProfiles() {
+    const data = await api("/api/v1/profiles");
+    profiles = data.items;
+    populateProfiles();
+    const list = document.querySelector("#profile-list");
+    list.replaceChildren();
+    if (!profiles.length) {
+      list.textContent = "No profiles available for this API key.";
+      list.className = "list empty";
+      return;
+    }
+    list.className = "list";
+    for (const profile of profiles) {
+      const item = document.createElement("article");
+      item.className = "list-item";
+      const text = document.createElement("div");
+      text.className = "metadata";
+      const name = document.createElement("strong");
+      name.textContent = profile.name;
+      const metadata = document.createElement("small");
+      metadata.textContent = `${profile.engine} · ${profile.model || "default model"}${profile.training ? " · training" : ""}`;
+      text.append(name, metadata);
+      item.append(text);
+      const badge = document.createElement("span");
+      badge.className = "pill";
+      badge.textContent = profile.shared ? "shared" : "private";
+      item.append(badge);
+      list.append(item);
+    }
+  }
+
+  async function refreshJobs() {
+    const data = await api("/api/v1/jobs?limit=30");
+    const list = document.querySelector("#job-list");
+    list.replaceChildren();
+    if (!data.items.length) {
+      list.textContent = "No jobs yet. Start a test from another tab.";
+      list.className = "list empty";
+      return;
+    }
+    list.className = "list";
+    for (const job of data.items) {
+      const item = document.createElement("article");
+      item.className = "list-item";
+      const text = document.createElement("div");
+      text.className = "metadata";
+      const title = document.createElement("strong");
+      title.textContent = `${job.kind} · ${job.status}`;
+      const info = document.createElement("small");
+      info.textContent = `${job.id} · ${new Date(job.created_at).toLocaleString()}${job.profile ? ` · ${job.profile}` : ""}`;
+      text.append(title, info);
+      item.append(text);
+      const actions = document.createElement("div");
+      actions.className = "actions";
+      addAction(actions, "View result", () => renderResult(item, job, "Job details"));
+      if (["queued", "running"].includes(job.status)) {
+        addAction(actions, "Cancel", async () => {
+          try {
+            await api(`/api/v1/jobs/${encodeURIComponent(job.id)}`, { method: "DELETE" });
+            await refreshJobs();
+          } catch (error) {
+            showMessage(list, error.message, true);
+          }
+        });
+        if (!pendingPolls.has(job.id)) pollJob(job.id);
+      }
+      if (job.feedback_url && job.status === "succeeded") {
+        addAction(actions, "OK", () => sendFeedback(job.id, true, item));
+        addAction(actions, "Not OK", () => sendFeedback(job.id, false, item));
+      }
+      item.append(actions);
+      if (job.error) {
+        const error = document.createElement("small");
+        error.className = "error-text";
+        error.textContent = job.error;
+        item.append(error);
+      }
+      list.append(item);
+    }
+  }
+
+  async function pollJob(jobId, resultTarget = null, resultLabel = "Job result") {
+    pendingPolls.add(jobId);
+    try {
+      let job;
+      while (true) {
+        await new Promise((resolve) => setTimeout(resolve, 1800));
+        job = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
+        if (!["queued", "running"].includes(job.status)) break;
+      }
+      if (resultTarget) await renderResult(resultTarget, job, resultLabel);
+      await refreshJobs();
+    } catch (error) {
+      showMessage(document.querySelector("#job-list"), error.message, true);
+    } finally {
+      pendingPolls.delete(jobId);
+    }
+  }
+
+  async function refreshStatus() {
+    try {
+      const health = await api("/health");
+      connection.className = "notice success";
+      connection.textContent = `${health.service} ${health.version} is online.`;
+      if (!apiKeyInput.value.trim()) {
+        statusGrid.replaceChildren();
+        return;
+      }
+      const data = await api("/api/v1/engines");
+      statusGrid.replaceChildren();
+      const entries = [
+        ["Ollama", data.ollama?.online ? "Online" : "Offline"],
+        ["ComfyUI", data.comfyui?.online ? "Online" : "Offline"],
+        ["Workers", `${data.workers?.count || 0} connected · ${(data.workers?.queues || []).join(", ") || "no queues"}`],
+        ["Storage", data.storage || "Unknown"],
+      ];
+      for (const [name, state] of entries) {
+        const card = document.createElement("div");
+        card.className = "engine";
+        const title = document.createElement("strong");
+        title.textContent = name;
+        const value = document.createElement("span");
+        value.textContent = state;
+        card.append(title, value);
+        statusGrid.append(card);
+      }
+    } catch (error) {
+      connection.className = "notice error";
+      connection.textContent = error.message;
+      statusGrid.replaceChildren();
+    }
+  }
+
+  async function loadReferenceData() {
+    const [workflowResult, voiceResult] = await Promise.allSettled([
+      api("/api/v1/workflows"),
+      api("/api/v1/audio/voices"),
+    ]);
+    if (workflowResult.status === "fulfilled") {
+      workflows = workflowResult.value;
+      populateWorkflows();
+    } else {
+      showMessage(document.querySelector("#image-result"), workflowResult.reason.message, true);
+    }
+    if (voiceResult.status === "fulfilled") {
+      voices = voiceResult.value.voices || [];
+      fillSelect(
+        document.querySelector("#voice-select"),
+        voices.map((voice) => [
+          voice,
+          voice.startsWith("kokoro:") ? `Kokoro · ${voice.slice("kokoro:".length)}` : `Piper · ${voice}`,
+        ]),
+        "Server default",
+      );
+    } else {
+      showMessage(document.querySelector("#audio-result"), voiceResult.reason.message, true);
+    }
+    const [profileResult, jobsResult] = await Promise.allSettled([refreshProfiles(), refreshJobs()]);
+    if (profileResult.status === "rejected") showMessage(document.querySelector("#profile-list"), profileResult.reason.message, true);
+    if (jobsResult.status === "rejected") showMessage(document.querySelector("#job-list"), jobsResult.reason.message, true);
+  }
+
+  async function submitJson(form, path, fields, target, label, extra = {}) {
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try {
+      const body = fieldsToJson(form, fields);
+      const profile = selectedProfile(form);
+      if (profile) body.profile = profile;
+      Object.assign(body, extra);
+      const result = await api(path, { method: "POST", body: JSON.stringify(body) });
+      await renderResult(target, result, label);
+      if (result?.status_url) pollJob(result.id, target, label);
+      refreshJobs().catch((error) => showMessage(document.querySelector("#job-list"), error.message, true));
+    } catch (error) {
+      showMessage(target, error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => {
+    document.querySelectorAll(".tab, .panel").forEach((element) => element.classList.remove("active"));
+    tab.classList.add("active");
+    document.querySelector(`#${tab.dataset.panel}`).classList.add("active");
+  }));
+
+  document.querySelector("#auth-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    sessionStorage.setItem("jarvis-api-key", apiKeyInput.value.trim());
+    await refreshStatus();
+    if (apiKeyInput.value.trim()) {
+      try {
+        await loadReferenceData();
+        connection.textContent += " Reference data loaded.";
+      } catch (error) {
+        showMessage(connection, error.message, true);
+      }
+    }
+  });
+  document.querySelector("#refresh-status").addEventListener("click", refreshStatus);
+  document.querySelector("#refresh-profiles").addEventListener("click", () => refreshProfiles().catch((error) => showMessage(document.querySelector("#profile-list"), error.message, true)));
+  document.querySelector("#refresh-jobs").addEventListener("click", () => refreshJobs().catch((error) => showMessage(document.querySelector("#job-list"), error.message, true)));
+
+  document.querySelector("#chat-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    submitJson(form, "/api/v1/chat", ["prompt", "model", "system"], document.querySelector("#chat-result"), "Chat response", {
+      ...(data.has("async") ? { async: true } : {}),
+      ...(data.get("think") ? { think: data.get("think") === "true" } : {}),
+    });
+  });
+  document.querySelector("#image-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitJson(event.currentTarget, "/api/v1/images/generate", ["prompt", "negative_prompt", "template", "width", "height", "steps", "cfg", "seed"], document.querySelector("#image-result"), "Image job");
+  });
+  document.querySelector("#video-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitJson(event.currentTarget, "/api/v1/videos/generate", ["prompt", "template", "frames", "fps", "width", "height"], document.querySelector("#video-result"), "Video job");
+  });
+  document.querySelector("#tts-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitJson(event.currentTarget, "/api/v1/audio/synthesize", ["text", "voice"], document.querySelector("#audio-result"), "Speech synthesis job");
+  });
+
+  document.querySelector("#edit-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try {
+      const data = new FormData(form);
+      const body = new FormData();
+      for (const name of ["image", "prompt", "negative_prompt", "denoise", "profile"]) {
+        const value = data.get(name);
+        if (value instanceof File ? value.size > 0 : String(value || "").trim()) body.append(name, value);
+      }
+      const result = await api("/api/v1/images/edit", { method: "POST", body });
+      await renderResult(document.querySelector("#image-result"), result, "Image edit job");
+      pollJob(result.id, document.querySelector("#image-result"), "Image edit result");
+      refreshJobs().catch((error) => showMessage(document.querySelector("#job-list"), error.message, true));
+    } catch (error) {
+      showMessage(document.querySelector("#image-result"), error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  document.querySelector("#stt-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try {
+      const data = new FormData(form);
+      const body = new FormData();
+      for (const name of ["file", "language", "task", "model", "profile"]) {
+        const value = data.get(name);
+        if (value instanceof File ? value.size > 0 : String(value || "").trim()) body.append(name, value);
+      }
+      const result = await api("/api/v1/audio/transcribe", { method: "POST", body });
+      await renderResult(document.querySelector("#audio-result"), result, "Transcription job");
+      pollJob(result.id, document.querySelector("#audio-result"), "Transcription result");
+      refreshJobs().catch((error) => showMessage(document.querySelector("#job-list"), error.message, true));
+    } catch (error) {
+      showMessage(document.querySelector("#audio-result"), error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  document.querySelector("#profile-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try {
+      const data = new FormData(form);
+      let settings;
+      try {
+        settings = JSON.parse(data.get("settings"));
+      } catch {
+        throw new Error("Settings must be valid JSON.");
+      }
+      const result = await api("/api/v1/profiles", {
+        method: "POST",
+        body: JSON.stringify({
+          name: data.get("name"),
+          engine: data.get("engine"),
+          model: data.get("model") || null,
+          settings,
+          training: data.has("training"),
+        }),
+      });
+      await renderResult(document.querySelector("#profile-result"), result, "Created profile");
+      await refreshProfiles();
+    } catch (error) {
+      showMessage(document.querySelector("#profile-result"), error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  refreshStatus();
+  if (savedKey) {
+    Promise.all([refreshStatus(), loadReferenceData()]).catch((error) => {
+      connection.className = "notice error";
+      connection.textContent = error.message;
+    });
+  }
+})();

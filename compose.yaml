@@ -70,7 +70,7 @@ services:
     container_name: jarvis-api
     ports:
       # Localhost only by default. LAN access: JARVIS_BIND=0.0.0.0 in .env (README: security)
-      - "${JARVIS_BIND:-127.0.0.1}:${JARVIS_PORT:-8000}:8000"
+      - "${JARVIS_BIND:-127.0.0.1}:${JARVIS_PORT:-18000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
@@ -89,16 +89,19 @@ services:
     container_name: jarvis-worker-comfy
     command: celery -A jarvis.worker worker -Q comfy -c 1 -n comfy@%h --loglevel=INFO
 
-  # Whisper + Piper inside the worker (CPU, int8). Models: ./models
+  # Whisper + Piper + Kokoro inside the worker (CPU). Models: ./models
   worker-audio:
     <<: *app
     image: jarvis-audio:latest
     container_name: jarvis-worker-audio
     build: { context: ., target: audio }
+    environment:
+      HF_HOME: /models/kokoro/huggingface
     volumes:
       - ${JARVIS_OUTPUTS_DIR:-./data/outputs}:/data/outputs
       - ./models/piper:/models/piper:ro
       - ./models/whisper:/models/whisper
+      - ./models/kokoro:/models/kokoro
     deploy:
       resources:
         limits:

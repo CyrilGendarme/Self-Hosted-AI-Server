@@ -17,14 +17,14 @@ dependencies = [
 
 [project.optional-dependencies]
 # av 19 removed an argument faster-whisper 1.2 passes to av.open
-audio = ["faster-whisper>=1.1", "av<19", "piper-tts>=1.2"]
+audio = ["faster-whisper>=1.1", "av<19", "piper-tts>=1.2", "kokoro>=0.9.4"]
 dev = ["pytest>=8", "respx>=0.21"]
 
 [tool.setuptools.packages.find]
 include = ["jarvis*"]
 
 [tool.setuptools.package-data]
-jarvis = ["workflows/*.json"]
+jarvis = ["workflows/*.json", "static/*"]
 
 [build-system]
 requires = ["setuptools>=69"]

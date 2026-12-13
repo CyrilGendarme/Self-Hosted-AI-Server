@@ -34,6 +34,7 @@ class JobKind(str, enum.Enum):
     video_generate = "video_generate"
     audio_transcribe = "audio_transcribe"
     audio_synthesize = "audio_synthesize"
+    storyboard = "storyboard"
 
 
 # Celery queue of each kind: one worker pool per engine family
@@ -44,6 +45,7 @@ QUEUE_OF_KIND = {
     JobKind.video_generate: "comfy",
     JobKind.audio_transcribe: "audio",
     JobKind.audio_synthesize: "audio",
+    JobKind.storyboard: "comfy",
 }
 
 
@@ -62,6 +64,7 @@ ENGINE_OF_KIND = {
     JobKind.video_generate: ProfileEngine.video,
     JobKind.audio_synthesize: ProfileEngine.tts,
     JobKind.audio_transcribe: ProfileEngine.stt,
+    JobKind.storyboard: ProfileEngine.image,
 }
 
 
@@ -116,6 +119,9 @@ class Profile(Base):
     model: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     settings: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Reference images (image profiles: the character, object or style to keep): [{"name", "key"}],
+    # files in the storage under profiles/<id>/references/
+    references: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # Training: the jobs run with this profile accept ok/nok feedback
     training: Mapped[bool] = mapped_column(default=False)
     # Shared: every key can use it; otherwise only its owner (and admins)
@@ -156,6 +162,7 @@ def get_sessionmaker() -> sessionmaker:
 # Columns added after a table first shipped: create_all does not add columns to existing tables
 _ADDED_COLUMNS = {
     "jarvis_jobs": {"profile_id": "VARCHAR(36)"},
+    "jarvis_profiles": {"references": "JSON"},
 }
 
 
@@ -164,13 +171,16 @@ def init_db() -> None:
     engine = get_engine()
     Base.metadata.create_all(engine)
     insp = inspect(engine)
+    quote = engine.dialect.identifier_preparer.quote  # "references" is reserved in Postgres
     with engine.begin() as conn:
         for table, columns in _ADDED_COLUMNS.items():
             have = {c["name"] for c in insp.get_columns(table)}
             for name, ddl in columns.items():
                 if name not in have:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
-                    conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_{name} ON {table} ({name})"))
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {quote(name)} {ddl}"))
+                    if ddl.startswith("VARCHAR"):
+                        conn.execute(text(
+                            f"CREATE INDEX IF NOT EXISTS ix_{table}_{name} ON {table} ({quote(name)})"))
 
 
 def get_db():

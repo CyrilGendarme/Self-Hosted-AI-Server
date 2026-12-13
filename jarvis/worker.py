@@ -3,7 +3,7 @@
 Queues (one worker pool each, see compose.yaml):
     llm    Ollama               (async chat)
     comfy  ComfyUI              (images, edits, video): concurrency 1, the GPU does one at a time
-    audio  faster-whisper/Piper (runs in the worker itself, CPU)
+    audio  faster-whisper/Piper/Kokoro (runs in the worker itself, CPU)
 """
 
 import logging
@@ -87,15 +87,21 @@ def _chat(ctx: JobContext, p: dict) -> dict:
                                system=p.get("system"), think=p.get("think"))
 
 
+def _upload_inputs(ctx: JobContext, client, p: dict) -> dict:
+    """Stored images the workflow reads (the edited image, a profile's references) sent to ComfyUI:
+    {template parameter: name in ComfyUI's input folder}."""
+    keys = dict(p.get("input_keys") or {})
+    if p.get("input_key"):  # jobs queued before input_keys
+        keys.setdefault("input_image", p["input_key"])
+    return {param: client.upload_image(get_storage().get_bytes(key), f"{ctx.job_id}_{param}_{PurePosixPath(key).name}")
+            for param, key in keys.items()}
+
+
 def _comfy(ctx: JobContext, p: dict) -> dict:
     from jarvis.engines.comfyui import ComfyUIClient, build_from_template
 
     client = ComfyUIClient()
-    params = dict(p.get("params") or {})
-    if p.get("input_key"):  # image edit: send the stored input image to ComfyUI first
-        data = get_storage().get_bytes(p["input_key"])
-        params["input_image"] = client.upload_image(data, f"{ctx.job_id}_{PurePosixPath(p['input_key']).name}")
-
+    params = {**(p.get("params") or {}), **_upload_inputs(ctx, client, p)}
     workflow = p.get("workflow") or build_from_template(p["template"], params)
 
     def on_progress(position):
@@ -108,8 +114,56 @@ def _comfy(ctx: JobContext, p: dict) -> dict:
 
 def workflow_seed(workflow: dict):
     for node in workflow.values():
-        if isinstance(node, dict) and "seed" in node.get("inputs", {}):
-            return node["inputs"]["seed"]
+        inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+        for k in ("seed", "noise_seed"):
+            if k in inputs:
+                return inputs[k]
+    return None
+
+
+def _storyboard(ctx: JobContext, p: dict) -> dict:
+    """Every scene through the same template, style and references, then the scenes as one MP4."""
+    from jarvis.engines.comfyui import ComfyUIClient, build_from_template, build_slideshow
+
+    client = ComfyUIClient()
+    base = {**(p.get("params") or {}), **_upload_inputs(ctx, client, p)}
+    scenes, video = p["scenes"], p.get("video") or {}
+    want_video = bool(video.get("enabled")) and client.has_node("VHS_VideoCombine")
+    steps = len(scenes) + (1 if want_video else 0)
+    files, out_scenes, frames, size = [], [], [], None
+    for i, sc in enumerate(scenes, 1):
+        ctx.update(progress=(i - 1) / steps, result={"scene": i, "of": len(scenes)})
+        workflow = build_from_template(p["template"], {**base, "prompt": sc["prompt"], "seed": sc["seed"]})
+        outputs = client.run(workflow, is_cancelled=ctx.is_cancelled)
+        if not outputs:
+            raise EngineError(f"Scene {i}: ComfyUI returned no image")
+        name, data = outputs[0]
+        f = ctx.store(f"scene_{i:02}{PurePosixPath(name).suffix or '.png'}", data)
+        files.append(f)
+        out_scenes.append({"index": i, "prompt": sc.get("request_prompt", sc["prompt"]), "seed": sc["seed"],
+                           "seconds": sc["seconds"], "file": f["url"]})
+        if want_video:
+            frames.append((client.upload_image(data, f"{ctx.job_id}_scene_{i:02}.png"), sc["seconds"]))
+            size = size or _png_size(data)
+    result = {"scenes": out_scenes, "files": files, "template": p["template"]}
+    if want_video:
+        ctx.update(progress=len(scenes) / steps, result={"scene": "video"})
+        w, h = size or (base.get("width", 1024), base.get("height", 1024))
+        outputs = client.run(build_slideshow(frames, w, h, int(video.get("fps", 8)), video.get("background", "#ffffff")),
+                             is_cancelled=ctx.is_cancelled)
+        if outputs:
+            name, data = outputs[-1]
+            result["video"] = ctx.store(f"storyboard{PurePosixPath(name).suffix or '.mp4'}", data)
+            files.append(result["video"])
+    elif video.get("enabled"):
+        result["video_skipped"] = "ComfyUI has no VideoHelperSuite nodes (install with --video)"
+    return result
+
+
+def _png_size(data: bytes) -> tuple[int, int] | None:
+    """Width and height from a PNG header (no image library in the workers)."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
     return None
 
 
@@ -131,11 +185,22 @@ def _transcribe(ctx: JobContext, p: dict) -> dict:
 
 
 def _synthesize(ctx: JobContext, p: dict) -> dict:
-    from jarvis.engines import piper
+    voice = p.get("voice")
+    if voice and voice.startswith("kokoro:"):
+        if p.get("speaker_id") is not None:
+            raise EngineError("speaker_id is only supported by Piper voices")
+        from jarvis.engines import kokoro
 
-    wav = piper.synthesize(p["text"], voice=p.get("voice"), length_scale=p.get("length_scale"),
-                           speaker_id=p.get("speaker_id"))
-    return {"files": [ctx.store("speech.wav", wav, "audio/wav")], "voice": p.get("voice") or settings.piper_default_voice}
+        wav = kokoro.synthesize(p["text"], voice=voice.removeprefix("kokoro:"),
+                                speed=1.0 / (p.get("length_scale") or 1.0))
+        used_voice = voice
+    else:
+        from jarvis.engines import piper
+
+        wav = piper.synthesize(p["text"], voice=voice, length_scale=p.get("length_scale"),
+                               speaker_id=p.get("speaker_id"))
+        used_voice = voice or settings.piper_default_voice
+    return {"files": [ctx.store("speech.wav", wav, "audio/wav")], "voice": used_voice}
 
 
 HANDLERS = {
@@ -145,6 +210,7 @@ HANDLERS = {
     JobKind.video_generate: _comfy,
     JobKind.audio_transcribe: _transcribe,
     JobKind.audio_synthesize: _synthesize,
+    JobKind.storyboard: _storyboard,
 }
 
 

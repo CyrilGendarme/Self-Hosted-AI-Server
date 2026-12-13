@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JARVIS test console</title>
+  <link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">SELF-HOSTED AI SERVER</p>
+      <h1>JARVIS test console</h1>
+      <p class="muted">A local workbench for exercising the API and its engines.</p>
+    </div>
+    <form id="auth-form" class="auth">
+      <label for="api-key">API key</label>
+      <div class="auth-row">
+        <input id="api-key" type="password" placeholder="jv_..." autocomplete="off" required>
+        <button type="submit">Connect</button>
+      </div>
+      <small>Kept in this tab only.</small>
+    </form>
+  </header>
+
+  <main>
+    <section class="status-card">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">CONNECTION</p>
+          <h2>Server status</h2>
+        </div>
+        <button id="refresh-status" class="secondary" type="button">Refresh</button>
+      </div>
+      <div id="connection-status" class="notice" role="status">Enter an API key to connect.</div>
+      <div id="engine-status" class="engine-grid"></div>
+    </section>
+
+    <section class="workspace">
+      <nav class="tabs" aria-label="Test categories">
+        <button class="tab active" data-panel="chat-panel" type="button">Chat</button>
+        <button class="tab" data-panel="image-panel" type="button">Images</button>
+        <button class="tab" data-panel="video-panel" type="button">Video</button>
+        <button class="tab" data-panel="audio-panel" type="button">Audio</button>
+        <button class="tab" data-panel="profiles-panel" type="button">Profiles</button>
+        <button class="tab" data-panel="jobs-panel" type="button">Jobs</button>
+      </nav>
+
+      <section id="chat-panel" class="panel active">
+        <div class="section-heading"><div><p class="eyebrow">OLLAMA</p><h2>Chat</h2></div></div>
+        <form id="chat-form" class="form-grid">
+          <label class="wide">Prompt<textarea name="prompt" rows="4" required placeholder="Ask your local model something…"></textarea></label>
+          <label>Model<input name="model" placeholder="Use server default"></label>
+          <label>Profile<select name="profile" class="profile-select" data-engine="llm"></select></label>
+          <label class="wide">System prompt<textarea name="system" rows="2" placeholder="Optional"></textarea></label>
+          <label>Thinking<select name="think"><option value="">Use profile/model default</option><option value="true">Enabled</option><option value="false">Disabled</option></select></label>
+          <label class="check"><input name="async" type="checkbox"> Queue as a background job</label>
+          <div class="wide"><button type="submit">Send message</button></div>
+        </form>
+        <div id="chat-result" class="result" aria-live="polite"></div>
+      </section>
+
+      <section id="image-panel" class="panel">
+        <div class="section-heading"><div><p class="eyebrow">COMFYUI</p><h2>Images</h2></div></div>
+        <div class="form-grid">
+          <form id="image-form" class="subform">
+            <h3>Generate</h3>
+            <label>Prompt<textarea name="prompt" rows="3" required placeholder="Describe an image…"></textarea></label>
+            <label>Negative prompt<textarea name="negative_prompt" rows="2" placeholder="Optional elements to avoid"></textarea></label>
+            <div class="inline-fields">
+              <label>Workflow<select name="template" class="workflow-select"></select></label>
+              <label>Profile<select name="profile" class="profile-select" data-engine="image"></select></label>
+            </div>
+            <div class="inline-fields">
+              <label>Width<input name="width" type="number" min="64" max="2048" placeholder="512"></label>
+              <label>Height<input name="height" type="number" min="64" max="2048" placeholder="512"></label>
+              <label>Steps<input name="steps" type="number" min="1" max="150" placeholder="20"></label>
+              <label>CFG<input name="cfg" type="number" min="0" max="30" step="0.1" placeholder="7"></label>
+              <label>Seed<input name="seed" type="number" placeholder="Random"></label>
+            </div>
+            <button type="submit">Generate image</button>
+          </form>
+          <form id="edit-form" class="subform">
+            <h3>Edit</h3>
+            <label>Image<input name="image" type="file" accept="image/png,image/jpeg,image/webp,image/bmp" required></label>
+            <label>Prompt<textarea name="prompt" rows="3" required placeholder="How should it change?"></textarea></label>
+            <label>Negative prompt<textarea name="negative_prompt" rows="2" placeholder="Optional elements to avoid"></textarea></label>
+            <div class="inline-fields">
+              <label>Profile<select name="profile" class="profile-select" data-engine="image"></select></label>
+              <label>Denoise<input name="denoise" type="number" min="0" max="1" step="0.05" placeholder="0.5"></label>
+            </div>
+            <button type="submit">Edit image</button>
+          </form>
+        </div>
+        <div id="image-result" class="result" aria-live="polite"></div>
+      </section>
+
+      <section id="video-panel" class="panel">
+        <div class="section-heading"><div><p class="eyebrow">COMFYUI + ANIMATEDIFF</p><h2>Video</h2></div></div>
+        <form id="video-form" class="form-grid">
+          <label class="wide">Prompt<textarea name="prompt" rows="3" required placeholder="Describe a short video…"></textarea></label>
+          <label>Workflow<select name="template" class="workflow-select"></select></label>
+          <small class="wide workflow-hint" aria-live="polite"></small>
+          <label>Profile<select name="profile" class="profile-select" data-engine="video"></select></label>
+          <label>Frames<input name="frames" type="number" min="2" max="128" placeholder="8"></label>
+          <label>FPS<input name="fps" type="number" min="1" max="60" placeholder="8"></label>
+          <label>Width<input name="width" type="number" min="64" max="1024" placeholder="256"></label>
+          <label>Height<input name="height" type="number" min="64" max="1024" placeholder="256"></label>
+          <div class="wide"><button type="submit">Generate video</button></div>
+        </form>
+        <div id="video-result" class="result" aria-live="polite"></div>
+      </section>
+
+      <section id="audio-panel" class="panel">
+        <div class="section-heading"><div><p class="eyebrow">WHISPER + PIPER + KOKORO</p><h2>Audio</h2></div></div>
+        <div class="form-grid">
+          <form id="tts-form" class="subform">
+            <h3>Text to speech</h3>
+            <label>Text<textarea name="text" rows="4" required placeholder="Text to speak…"></textarea></label>
+            <div class="inline-fields">
+              <label>Voice<select name="voice" id="voice-select"></select></label>
+              <label>Profile<select name="profile" class="profile-select" data-engine="tts"></select></label>
+            </div>
+            <button type="submit">Synthesize speech</button>
+          </form>
+          <form id="stt-form" class="subform">
+            <h3>Speech to text</h3>
+            <label>Audio file<input name="file" type="file" accept="audio/*,video/*" required></label>
+            <div class="inline-fields">
+              <label>Language<input name="language" placeholder="Auto-detect"></label>
+              <label>Task<select name="task"><option value="transcribe">Transcribe</option><option value="translate">Translate to English</option></select></label>
+            </div>
+            <label>Model<select name="model"><option value="">Server/profile default</option><option value="large-v3">Whisper large-v3 · best accuracy (slower, more RAM)</option><option value="small">Whisper small · faster</option></select></label>
+            <label>Profile<select name="profile" class="profile-select" data-engine="stt"></select></label>
+            <button type="submit">Transcribe audio</button>
+          </form>
+        </div>
+        <div id="audio-result" class="result" aria-live="polite"></div>
+      </section>
+
+      <section id="profiles-panel" class="panel">
+        <div class="section-heading">
+          <div><p class="eyebrow">PRESETS</p><h2>Profiles</h2></div>
+          <button id="refresh-profiles" class="secondary" type="button">Refresh</button>
+        </div>
+        <form id="profile-form" class="form-grid">
+          <label>Name<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}"></label>
+          <label>Engine<select name="engine"><option>llm</option><option>image</option><option>video</option><option>tts</option><option>stt</option></select></label>
+          <label>Model / checkpoint / voice<input name="model" placeholder="Optional"></label>
+          <label>Settings (JSON)<input name="settings" value="{}" required></label>
+          <label class="check"><input name="training" type="checkbox"> Enable training feedback</label>
+          <div class="wide"><button type="submit">Create profile</button></div>
+        </form>
+        <div id="profile-result" class="result" aria-live="polite"></div>
+        <div id="profile-list" class="list"></div>
+      </section>
+
+      <section id="jobs-panel" class="panel">
+        <div class="section-heading">
+          <div><p class="eyebrow">ACTIVITY</p><h2>Recent jobs</h2></div>
+          <button id="refresh-jobs" class="secondary" type="button">Refresh</button>
+        </div>
+        <div id="job-list" class="list"></div>
+      </section>
+    </section>
+  </main>
+  <script src="/ui/app.js" defer></script>
+</body>
+</html>

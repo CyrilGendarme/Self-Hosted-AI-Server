@@ -1,0 +1,260 @@
+{
+ "meta": {
+  "description": "Qwen-Image 2.1 Turbo (8 steps): text to image; up to 4 reference images (reference_1..4, e.g. a character sheet) keep a character, object or style consistent. Asked for in the prompt, the image comes out with a transparent background (RGBA PNG).",
+  "kind": "image_generate",
+  "required": [
+   "prompt"
+  ],
+  "defaults": {
+   "unet": "qwen_image_2.1_turbo_int8_convrot.safetensors",
+   "clip": "qwen3vl_8b_int8_convrot.safetensors",
+   "vae": "qwen_image_2.1_vae_bf16.safetensors",
+   "negative_prompt": "",
+   "cfg": 1.0,
+   "sampler": "euler",
+   "sigmas": "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0",
+   "reference_resolution": 1024,
+   "seed": -1,
+   "reference_1": null,
+   "reference_2": null,
+   "reference_3": null,
+   "reference_4": null,
+   "width": 1024,
+   "height": 1024
+  }
+ },
+ "workflow": {
+  "1": {
+   "class_type": "UNETLoader",
+   "inputs": {
+    "unet_name": "{{unet}}",
+    "weight_dtype": "default"
+   }
+  },
+  "2": {
+   "class_type": "CLIPLoader",
+   "inputs": {
+    "clip_name": "{{clip}}",
+    "type": "qwen_image",
+    "device": "default"
+   }
+  },
+  "3": {
+   "class_type": "VAELoader",
+   "inputs": {
+    "vae_name": "{{vae}}"
+   }
+  },
+  "4": {
+   "class_type": "QwenImage21Cache",
+   "inputs": {
+    "model": [
+     "1",
+     0
+    ],
+    "device": "auto",
+    "dtype": "default"
+   }
+  },
+  "5": {
+   "class_type": "TextEncodeQwenImage21",
+   "inputs": {
+    "clip": [
+     "2",
+     0
+    ],
+    "vae": [
+     "3",
+     0
+    ],
+    "prompt": "{{prompt}}",
+    "negative_prompt": "{{negative_prompt}}",
+    "resolution": "{{reference_resolution}}",
+    "images.image_1": [
+     "21",
+     0
+    ],
+    "images.image_2": [
+     "23",
+     0
+    ],
+    "images.image_3": [
+     "25",
+     0
+    ],
+    "images.image_4": [
+     "27",
+     0
+    ]
+   }
+  },
+  "7": {
+   "class_type": "CFGGuider",
+   "inputs": {
+    "model": [
+     "4",
+     0
+    ],
+    "positive": [
+     "5",
+     0
+    ],
+    "negative": [
+     "5",
+     1
+    ],
+    "cfg": "{{cfg}}"
+   }
+  },
+  "8": {
+   "class_type": "KSamplerSelect",
+   "inputs": {
+    "sampler_name": "{{sampler}}"
+   }
+  },
+  "9": {
+   "class_type": "ManualSigmas",
+   "inputs": {
+    "sigmas": "{{sigmas}}"
+   }
+  },
+  "10": {
+   "class_type": "RandomNoise",
+   "inputs": {
+    "noise_seed": "{{seed}}"
+   }
+  },
+  "11": {
+   "class_type": "SamplerCustomAdvanced",
+   "inputs": {
+    "noise": [
+     "10",
+     0
+    ],
+    "guider": [
+     "7",
+     0
+    ],
+    "sampler": [
+     "8",
+     0
+    ],
+    "sigmas": [
+     "9",
+     0
+    ],
+    "latent_image": [
+     "6",
+     0
+    ]
+   }
+  },
+  "12": {
+   "class_type": "VAEDecode",
+   "inputs": {
+    "samples": [
+     "11",
+     0
+    ],
+    "vae": [
+     "3",
+     0
+    ]
+   }
+  },
+  "13": {
+   "class_type": "SaveImage",
+   "inputs": {
+    "filename_prefix": "jarvis/qwen",
+    "images": [
+     "12",
+     0
+    ]
+   }
+  },
+  "6": {
+   "class_type": "EmptyLatentImage",
+   "inputs": {
+    "width": "{{width}}",
+    "height": "{{height}}",
+    "batch_size": 1
+   }
+  },
+  "20": {
+   "class_type": "LoadImage",
+   "inputs": {
+    "image": "{{reference_1}}"
+   }
+  },
+  "21": {
+   "class_type": "JoinImageWithAlpha",
+   "inputs": {
+    "image": [
+     "20",
+     0
+    ],
+    "alpha": [
+     "20",
+     1
+    ]
+   }
+  },
+  "22": {
+   "class_type": "LoadImage",
+   "inputs": {
+    "image": "{{reference_2}}"
+   }
+  },
+  "23": {
+   "class_type": "JoinImageWithAlpha",
+   "inputs": {
+    "image": [
+     "22",
+     0
+    ],
+    "alpha": [
+     "22",
+     1
+    ]
+   }
+  },
+  "24": {
+   "class_type": "LoadImage",
+   "inputs": {
+    "image": "{{reference_3}}"
+   }
+  },
+  "25": {
+   "class_type": "JoinImageWithAlpha",
+   "inputs": {
+    "image": [
+     "24",
+     0
+    ],
+    "alpha": [
+     "24",
+     1
+    ]
+   }
+  },
+  "26": {
+   "class_type": "LoadImage",
+   "inputs": {
+    "image": "{{reference_4}}"
+   }
+  },
+  "27": {
+   "class_type": "JoinImageWithAlpha",
+   "inputs": {
+    "image": [
+     "26",
+     0
+    ],
+    "alpha": [
+     "26",
+     1
+    ]
+   }
+  }
+ }
+}

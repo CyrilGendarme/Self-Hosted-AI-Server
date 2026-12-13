@@ -82,6 +82,9 @@ PY
 
   info "Models"
   r="$(hf_rev "$SD15_REPO")"; pin SD15_REVISION "$r"; pin SD15_SHA256 "$(hf_sha "$SD15_REPO" "$r" "$SD15_FILE")"
+  r="$(hf_rev "$QWEN21_REPO")"; pin QWEN21_REVISION "$r"
+  for f in UNET TE VAE; do v="QWEN21_${f}_FILE"; pin "QWEN21_${f}_SHA256" "$(hf_sha "$QWEN21_REPO" "$r" "${!v}")"; done
+  r="$(hf_rev "$SDXL_REPO")"; pin SDXL_REVISION "$r"; pin SDXL_SHA256 "$(hf_sha "$SDXL_REPO" "$r" "$SDXL_FILE")"
   r="$(hf_rev "$ANIMATEDIFF_REPO")"; pin ANIMATEDIFF_REVISION "$r"; pin ANIMATEDIFF_SHA256 "$(hf_sha "$ANIMATEDIFF_REPO" "$r" "$ANIMATEDIFF_FILE")"
   r="$(hf_rev rhasspy/piper-voices)"; pin PIPER_VOICES_REVISION "$r"
   for key in $(grep -oE '^PIPER_SHA256_[A-Za-z0-9_]+_onnx=' "$VF" | sed 's/_onnx=$//; s/^PIPER_SHA256_//'); do
@@ -113,7 +116,8 @@ docker run --rm -e "DML=$TORCH_DIRECTML_VERSION" -v "$ROOT:/src:ro" -v "$T:/t" -
   pip install -q pip-tools uv 2>/dev/null; cp /src/pyproject.toml .; mkdir jarvis; touch jarvis/__init__.py
   C="pip-compile -q --strip-extras --allow-unsafe --no-header"
   $C --generate-hashes -o /t/api.lock pyproject.toml
-  $C --generate-hashes --extra audio -o /t/audio.lock pyproject.toml
+  $C --generate-hashes --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+    --extra audio -o /t/audio.lock pyproject.toml
   grep -vE "^\s*(#|$)" /t/comfyui.in > comfyui.in
   $C --no-annotate --no-emit-index-url --extra-index-url https://download.pytorch.org/whl/cpu -o /t/comfyui.txt comfyui.in
   echo "torch-directml==$DML" >> comfyui.in

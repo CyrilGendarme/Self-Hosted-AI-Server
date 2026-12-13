@@ -11,6 +11,13 @@ def test_health_is_public(client):
     assert r.status_code == 200 and r.json()["status"] == "online"
 
 
+def test_local_test_ui_is_served(client):
+    page = client.get("/ui/")
+    script = client.get("/ui/app.js")
+    assert page.status_code == 200 and "JARVIS test console" in page.text and "large-v3" in page.text
+    assert script.status_code == 200 and "X-API-Key" in script.text
+
+
 def test_api_key_required(client):
     assert client.post("/api/v1/chat", json={"prompt": "hi"}).status_code == 401
     assert client.post("/api/v1/chat", json={"prompt": "hi"}, headers={"X-API-Key": "jv_wrong"}).status_code == 401
@@ -121,6 +128,15 @@ def test_video_generate(client, auth):
     assert job["result"]["files"][0]["content_type"] == "video/mp4"
 
 
+def test_video_1080p_template_upscales_frames():
+    workflow = build_from_template("animatediff_txt2vid_1080p", {"prompt": "waves"})
+    assert workflow["5"]["inputs"]["width"] == 768
+    assert workflow["5"]["inputs"]["height"] == 432
+    assert workflow["22"]["inputs"]["width"] == 1920
+    assert workflow["22"]["inputs"]["height"] == 1080
+    assert workflow["21"]["inputs"]["images"] == ["22", 0]
+
+
 def test_raw_workflow_needs_admin(client, auth):
     r = client.post("/api/v1/images/generate", json={"workflow": {"1": {}}}, headers=auth)
     assert r.status_code == 403
@@ -133,23 +149,31 @@ def test_wrong_template_kind(client, auth):
 
 def test_workflows_listed(client, auth):
     r = client.get("/api/v1/workflows", headers=auth).json()
-    assert {"txt2img_sd15", "img2img_sd15", "animatediff_txt2vid"} <= set(r)
+    assert {"txt2img_sd15", "txt2img_sdxl", "img2img_sd15", "animatediff_txt2vid",
+            "animatediff_txt2vid_1080p"} <= set(r)
     assert "prompt" in r["txt2img_sd15"]["parameters"]
+    assert r["txt2img_sdxl"]["defaults"]["width"] == 1024
+    assert "not native 1080p" in r["animatediff_txt2vid_1080p"]["description"]
 
 
 def test_transcribe_job(client, auth, monkeypatch):
     from jarvis.engines import whisper
 
+    requested_models = []
+
     def fake(path, **kw):
+        requested_models.append(kw["model"])
         return {"text": "bonjour", "language": "fr", "language_probability": 0.9, "duration": 1.0,
                 "segments": [{"start": 0.0, "end": 1.0, "text": "bonjour"}]}
 
     monkeypatch.setattr(whisper, "transcribe", fake)
-    r = client.post("/api/v1/audio/transcribe", headers=auth, files={"file": ("a.wav", b"RIFF....", "audio/wav")})
+    r = client.post("/api/v1/audio/transcribe", headers=auth,
+                    files={"file": ("a.wav", b"RIFF....", "audio/wav")}, data={"model": "large-v3"})
     assert r.status_code == 202, r.text
     job = client.get(r.json()["status_url"], headers=auth).json()
     assert job["status"] == "succeeded", job
     assert job["result"]["text"] == "bonjour"
+    assert requested_models == ["large-v3"]
     srt = [f for f in job["result"]["files"] if f["filename"] == "transcript.srt"][0]
     body = client.get("/" + srt["url"].split("/", 3)[3], headers=auth).text
     assert "00:00:00,000 --> 00:00:01,000" in body
@@ -163,6 +187,41 @@ def test_synthesize_job(client, auth, monkeypatch):
     job = client.get(r.json()["status_url"], headers=auth).json()
     assert job["status"] == "succeeded", job
     assert job["result"]["files"][0]["content_type"] == "audio/wav"
+
+
+def test_synthesize_kokoro_voice(client, auth, monkeypatch):
+    from jarvis.engines import kokoro
+
+    calls = []
+
+    def fake(text, **kwargs):
+        calls.append((text, kwargs))
+        return b"RIFFwav"
+
+    monkeypatch.setattr(kokoro, "synthesize", fake)
+    r = client.post("/api/v1/audio/synthesize",
+                    json={"text": "Hello", "voice": "kokoro:af_heart", "length_scale": 1.25}, headers=auth)
+    job = client.get(r.json()["status_url"], headers=auth).json()
+    assert job["status"] == "succeeded", job
+    assert calls == [("Hello", {"voice": "af_heart", "speed": 0.8})]
+    assert job["result"]["voice"] == "kokoro:af_heart"
+
+
+def test_synthesize_kokoro_rejects_piper_speaker_id(client, auth):
+    r = client.post("/api/v1/audio/synthesize",
+                    json={"text": "Hello", "voice": "kokoro:af_heart", "speaker_id": 0}, headers=auth)
+    job = client.get(r.json()["status_url"], headers=auth).json()
+    assert job["status"] == "failed"
+    assert "speaker_id is only supported by Piper voices" in job["error"]
+
+
+def test_audio_voice_list_includes_kokoro(client, auth, monkeypatch):
+    from jarvis.engines import piper
+
+    monkeypatch.setattr(piper, "list_voices", lambda: ["en_US-lessac-medium"])
+    voices = client.get("/api/v1/audio/voices", headers=auth).json()["voices"]
+    assert "en_US-lessac-medium" in voices
+    assert "kokoro:af_heart" in voices
 
 
 def test_synthesize_missing_voice_fails_cleanly(client, auth):
@@ -191,3 +250,27 @@ def test_render_workflow_types():
 def test_build_template_random_seed():
     wf = build_from_template("txt2img_sd15", {"prompt": "x"})
     assert isinstance(wf["3"]["inputs"]["seed"], int) and wf["3"]["inputs"]["seed"] >= 0
+
+
+def test_build_sdxl_template_defaults():
+    wf = build_from_template("txt2img_sdxl", {"prompt": "a detailed portrait"})
+    assert wf["4"]["inputs"]["ckpt_name"] == "sd_xl_base_1.0.safetensors"
+    assert wf["5"]["inputs"]["width"] == wf["5"]["inputs"]["height"] == 1024
+    assert wf["3"]["inputs"]["steps"] == 30
+    assert wf["6"]["class_type"] == "CLIPTextEncodeSDXL"
+    assert wf["6"]["inputs"]["text_g"] == "a detailed portrait"
+
+
+def test_qwen21_unset_references_are_pruned():
+    wf = build_from_template("qwen21", {"prompt": "a cartoon robot", "reference_1": "robot.png"})
+    enc = next(n for n in wf.values() if n["class_type"] == "TextEncodeQwenImage21")["inputs"]
+    assert [k for k in enc if k.startswith("images.")] == ["images.image_1"]
+    loads = [n for n in wf.values() if n["class_type"] == "LoadImage"]
+    assert [n["inputs"]["image"] for n in loads] == ["robot.png"]
+    assert sum(n["class_type"] == "JoinImageWithAlpha" for n in wf.values()) == 1
+    for n in wf.values():  # every link points to a node that exists
+        for v in n["inputs"].values():
+            if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str):
+                assert v[0] in wf
+    bare = build_from_template("qwen21", {"prompt": "a cartoon robot"})
+    assert not any(n["class_type"] in ("LoadImage", "JoinImageWithAlpha") for n in bare.values())

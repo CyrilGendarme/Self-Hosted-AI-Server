@@ -11,16 +11,17 @@
 #                              none = no ComfyUI; directml: Windows only)
 #     --python 3.12            Python version of the target machine (ComfyUI wheels; default 3.12)
 #     --video                  AnimateDiff nodes and motion model (~1.8 GB)
+#     --storyboard             Qwen-Image 2.1 Turbo (~17 GB, storyboards); implies --video
 #     --no-sd15                without the SD 1.5 checkpoint (~2 GB)
 #     --model NAME | --no-model  Ollama model to include, run in Docker (default qwen3:4b-instruct)
 #     --voice NAME             Piper voice, repeatable (default en_US-lessac-medium)
 #     --out DIR                where to write it (default: ./dist)
 # Size: ~1.5 GB without ComfyUI and model, ~8-12 GB with everything (CUDA wheels are large).
 source "$(dirname "$0")/lib.sh"
-TARGET=linux; GPU=cpu; PYV=3.12; VIDEO=0; SD15=1; MODEL="$OLLAMA_DEFAULT_MODEL"; VOICES=(); OUT="$ROOT/dist"
+TARGET=linux; GPU=cpu; PYV=3.12; VIDEO=0; STORYBOARD=0; SD15=1; MODEL="$OLLAMA_DEFAULT_MODEL"; VOICES=(); OUT="$ROOT/dist"
 while [ $# -gt 0 ]; do case "$1" in
   --target) TARGET="$2"; shift 2 ;; --gpu) GPU="$2"; shift 2 ;; --python) PYV="$2"; shift 2 ;;
-  --video) VIDEO=1; shift ;; --no-sd15) SD15=0; shift ;;
+  --video) VIDEO=1; shift ;; --storyboard) STORYBOARD=1; VIDEO=1; shift ;; --no-sd15) SD15=0; shift ;;
   --model) MODEL="$2"; shift 2 ;; --no-model) MODEL=""; shift ;;
   --voice) VOICES+=("$2"); shift 2 ;; --out) OUT="$2"; shift 2 ;;
   -h|--help) sed -n '2,/^source/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
@@ -141,6 +142,12 @@ if [ "$GPU" != none ]; then
     [ -f "$CM/animatediff_models/$ANIMATEDIFF_FILE" ] && cp "$CM/animatediff_models/$ANIMATEDIFF_FILE" "$O/files/"
     fetch "$(hf "$ANIMATEDIFF_REPO" "$ANIMATEDIFF_REVISION" "$ANIMATEDIFF_FILE")" "$O/files/$ANIMATEDIFF_FILE" "$ANIMATEDIFF_SHA256"
   fi
+  if [ "$STORYBOARD" = 1 ]; then
+    while read -r url path sum; do
+      [ -f "$CM/$path" ] && cp "$CM/$path" "$O/files/"
+      fetch "$url" "$O/files/$(basename "$path")" "$sum"
+    done <<<"$(qwen21_files)"
+  fi
 fi
 
 cat > "$O/manifest.env" <<EOF
@@ -149,6 +156,7 @@ BUNDLE_TARGET=$TARGET
 BUNDLE_GPU=$([ "$GPU" = none ] || echo "$GPU")
 BUNDLE_PYTHON=$PYV
 BUNDLE_VIDEO=$VIDEO
+BUNDLE_STORYBOARD=$STORYBOARD
 BUNDLE_SD15=$([ "$GPU" = none ] && echo 0 || echo "$SD15")
 BUNDLE_OLLAMA_MODEL=$MODEL
 BUNDLE_VOICES=${VOICES[*]}

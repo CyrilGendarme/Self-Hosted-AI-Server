@@ -1,0 +1,38 @@
+{
+  "meta": {
+    "description": "High-quality text to image with Stable Diffusion XL 1.0",
+    "kind": "image_generate",
+    "required": ["prompt"],
+    "defaults": {
+      "checkpoint": "sd_xl_base_1.0.safetensors",
+      "negative_prompt": "blurry, low quality, deformed, watermark, text",
+      "width": 1024,
+      "height": 1024,
+      "steps": 30,
+      "cfg": 6.5,
+      "sampler": "dpmpp_2m",
+      "scheduler": "karras",
+      "seed": -1,
+      "batch_size": 1
+    }
+  },
+  "workflow": {
+    "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "{{checkpoint}}"}},
+    "5": {"class_type": "EmptyLatentImage", "inputs": {"width": "{{width}}", "height": "{{height}}", "batch_size": "{{batch_size}}"}},
+    "6": {"class_type": "CLIPTextEncodeSDXL", "inputs": {
+      "clip": ["4", 1], "width": "{{width}}", "height": "{{height}}", "crop_w": 0, "crop_h": 0,
+      "target_width": "{{width}}", "target_height": "{{height}}", "text_g": "{{prompt}}", "text_l": "{{prompt}}"
+    }},
+    "7": {"class_type": "CLIPTextEncodeSDXL", "inputs": {
+      "clip": ["4", 1], "width": "{{width}}", "height": "{{height}}", "crop_w": 0, "crop_h": 0,
+      "target_width": "{{width}}", "target_height": "{{height}}", "text_g": "{{negative_prompt}}", "text_l": "{{negative_prompt}}"
+    }},
+    "3": {"class_type": "KSampler", "inputs": {
+      "seed": "{{seed}}", "steps": "{{steps}}", "cfg": "{{cfg}}",
+      "sampler_name": "{{sampler}}", "scheduler": "{{scheduler}}", "denoise": 1.0,
+      "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]
+    }},
+    "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+    "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "jarvis/sdxl", "images": ["8", 0]}}
+  }
+}

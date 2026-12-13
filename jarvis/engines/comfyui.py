@@ -121,7 +121,59 @@ def build_from_template(name: str, params: dict) -> dict:
             raise TemplateError(f"Parameter {req!r} is required by template {name!r}")
     if values.get("seed") in (None, -1):
         values["seed"] = random.randint(0, 2**32 - 1)
-    return render_workflow(tpl["workflow"], values)
+    return prune_unset_images(render_workflow(tpl["workflow"], values))
+
+
+def _is_link(v) -> bool:
+    return isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and isinstance(v[1], int)
+
+
+def prune_unset_images(workflow: dict) -> dict:
+    """Optional image inputs: a LoadImage left unset (None) is removed, then, repeatedly, a node whose
+    links all point to removed nodes is removed too, and other nodes just lose those inputs."""
+    wf = {k: {**n, "inputs": dict(n.get("inputs", {}))} for k, n in workflow.items()}
+    gone = {k for k, n in wf.items() if n.get("class_type") == "LoadImage" and n["inputs"].get("image") is None}
+    while gone:
+        for k in gone:
+            wf.pop(k, None)
+        new = set()
+        for k, n in wf.items():
+            links = {name: v for name, v in n["inputs"].items() if _is_link(v)}
+            dead = [name for name, v in links.items() if v[0] in gone]
+            if not dead:
+                continue
+            if len(dead) == len(links):
+                new.add(k)
+            else:
+                for name in dead:
+                    del n["inputs"][name]
+        gone = new
+    return wf
+
+
+def build_slideshow(frames: list[tuple[str, float]], width: int, height: int, fps: int = 8,
+                    background: str = "#ffffff", prefix: str = "jarvis/storyboard") -> dict:
+    """ComfyUI workflow: images (names in ComfyUI's input folder, with their seconds) -> one MP4, each
+    image held for its duration, transparent parts over `background`. Needs VideoHelperSuite."""
+    wf: dict = {"bg": {"class_type": "EmptyImage", "inputs": {
+        "width": width, "height": height, "batch_size": 1, "color": int(background.lstrip("#"), 16)}}}
+    last = None
+    for i, (name, seconds) in enumerate(frames):
+        load, inv, comp, rep = f"l{i}", f"i{i}", f"c{i}", f"r{i}"
+        wf[load] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        wf[inv] = {"class_type": "InvertMask", "inputs": {"mask": [load, 1]}}  # LoadImage's mask is 1 - alpha
+        wf[comp] = {"class_type": "ImageCompositeMasked", "inputs": {
+            "destination": ["bg", 0], "source": [load, 0], "x": 0, "y": 0, "resize_source": True, "mask": [inv, 0]}}
+        wf[rep] = {"class_type": "RepeatImageBatch", "inputs": {"image": [comp, 0], "amount": max(1, round(seconds * fps))}}
+        if last is None:
+            last = rep
+        else:
+            wf[f"b{i}"] = {"class_type": "ImageBatch", "inputs": {"image1": [last, 0], "image2": [rep, 0]}}
+            last = f"b{i}"
+    wf["video"] = {"class_type": "VHS_VideoCombine", "inputs": {
+        "images": [last, 0], "frame_rate": fps, "loop_count": 0, "filename_prefix": prefix,
+        "format": "video/h264-mp4", "pingpong": False, "save_output": True}}
+    return wf
 
 
 # ---------------------------------------------------------------- client
@@ -142,6 +194,12 @@ class ComfyUIClient:
         except httpx.HTTPError as e:
             raise EngineError(f"ComfyUI unreachable at {self.base_url}: {e}") from e
         return r
+
+    def has_node(self, class_type: str) -> bool:
+        try:
+            return bool(self._request("GET", f"/object_info/{class_type}").json())
+        except (EngineError, ValueError):
+            return False
 
     def health(self) -> bool:
         try:

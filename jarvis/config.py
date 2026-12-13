@@ -57,7 +57,7 @@ class Settings(BaseSettings):
     max_upload_bytes: int = 200 * 1024 * 1024
 
     # Public base URL used to build file URLs returned to clients
-    public_base_url: str = "http://localhost:8000"
+    public_base_url: str = "http://localhost:18000"
 
 
 @lru_cache

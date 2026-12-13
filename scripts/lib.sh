@@ -86,6 +86,16 @@ git_at_commit() {
   git -C "$dir" -c advice.detachedHead=false checkout -q --force FETCH_HEAD
 }
 
+# Qwen-Image 2.1 Turbo: one line per file, URL PATH-UNDER-models/ SHA256 (the variables come from versions.env)
+# shellcheck disable=SC2154
+qwen21_files() {
+  local f
+  for f in UNET TE VAE; do
+    local file="QWEN21_${f}_FILE" sum="QWEN21_${f}_SHA256"
+    printf '%s %s %s\n' "https://huggingface.co/$QWEN21_REPO/resolve/$QWEN21_REVISION/${!file}" "${!file}" "${!sum}"
+  done
+}
+
 # --- Intel GPU driver in user space (see versions.env) --------------------------------------
 INTEL_RUNTIME_DIR="$ENGINES_DIR/intel-gpu-runtime"
 

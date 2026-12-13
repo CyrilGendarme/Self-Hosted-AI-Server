@@ -86,7 +86,7 @@ class VideoGenerateRequest(ImageGenerateRequest):
 
 class SynthesizeRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=20000)
-    voice: str | None = Field(None, description="Piper voice (GET /api/v1/audio/voices)")
+    voice: str | None = Field(None, description="Piper or kokoro:<voice> (GET /api/v1/audio/voices)")
     length_scale: float | None = Field(None, gt=0.1, lt=5, description=">1 slower, <1 faster")
     speaker_id: int | None = None
     profile: str | None = PROFILE_FIELD
@@ -132,6 +132,9 @@ class LlmSettings(_Settings):
 class ImageSettings(_Settings):
     template: str | None = Field(None, description="Workflow template for generation")
     edit_template: str | None = Field(None, description="Workflow template for /images/edit")
+    prompt_template: str | None = Field(
+        None, description="Wraps every prompt, \"{prompt}\" marks where it goes: the fixed style of the profile, e.g. "
+                          "\"{prompt}. Flat 2D cartoon, thick outlines, transparent background\"")
     params: dict[str, Any] = Field(default_factory=dict,
                                    description="Template parameters: negative_prompt, steps, cfg, width...")
 
@@ -196,6 +199,8 @@ class ProfileOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     feedback: dict[str, int] | None = Field(None, description="Counts of ok / nok (GET one profile)")
+    references: list[dict[str, Any]] = Field(default_factory=list, description="Reference images: name, url")
+
 
     model_config = {"from_attributes": True}
 
@@ -237,3 +242,31 @@ class FeedbackSample(BaseModel):
 class FeedbackList(BaseModel):
     items: list[FeedbackSample]
     total: int
+
+
+# ---------------------------------------------------------------- storyboards
+
+
+class StoryboardScene(BaseModel):
+    prompt: str = Field(..., min_length=1, description="What happens in this scene (the profile's style wraps it)")
+    seconds: float | None = Field(None, gt=0, le=60, description="Duration in the video; default seconds_per_scene")
+    seed: int | None = Field(None, description="Default: the storyboard's seed")
+
+
+class StoryboardRequest(BaseModel):
+    profile: str | None = Field(None, description="Image profile: model, style (prompt_template) and reference images "
+                                                  "of the character(s)")
+    scenes: list[StoryboardScene | str] = Field(..., min_length=1, max_length=60)
+    template: str | None = Field(None, description="Default: the profile's template, else qwen21")
+    width: int | None = Field(None, ge=256, le=2048)
+    height: int | None = Field(None, ge=256, le=2048)
+    seed: int | None = Field(None, description="Same seed for every scene keeps the look closer; -1 or empty: random")
+    params: dict[str, Any] = Field(default_factory=dict, description="Extra template parameters for every scene")
+    video: bool = Field(True, description="Also assemble the scenes into an MP4 (needs the video nodes: --video)")
+    seconds_per_scene: float = Field(2.0, gt=0, le=60)
+    fps: int = Field(8, ge=1, le=30)
+    background: str = Field("#ffffff", pattern=r"^#[0-9a-fA-F]{6}$",
+                            description="Video background behind transparent scenes")
+
+    def scene_list(self) -> list[StoryboardScene]:
+        return [s if isinstance(s, StoryboardScene) else StoryboardScene(prompt=s) for s in self.scenes]

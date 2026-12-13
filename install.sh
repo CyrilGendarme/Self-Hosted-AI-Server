@@ -15,6 +15,8 @@
 #   --comfyui | --no-comfyui   install ComfyUI for images and video (default: yes)
 #   --gpu cpu|nvidia|amd|intel PyTorch build for ComfyUI (default: detected, see check-system)
 #   --video                    also the AnimateDiff nodes and motion model (~1.8 GB)
+#   --storyboard               also Qwen-Image 2.1 Turbo (~17 GB; same character from scene to scene,
+#                              transparent images, /api/v1/storyboards); implies --video
 #   --no-models                don't download the SD 1.5 checkpoint (~2 GB)
 #   --no-service               don't run ComfyUI as a boot service (systemd, needs sudo)
 #   --voice NAME               Piper voice, repeatable (default en_US-lessac-medium); --no-voice
@@ -27,7 +29,7 @@
 source "$(dirname "$0")/scripts/lib.sh"
 S="$ROOT/scripts"
 
-OLLAMA=""; MODEL=""; PULL=""; COMFY=""; GPU=""; VIDEO=0; MODELS=1; SERVICE=""
+OLLAMA=""; MODEL=""; PULL=""; COMFY=""; GPU=""; VIDEO=0; STORYBOARD=0; MODELS=1; SERVICE=""
 VOICES=(); NO_VOICE=0; DB_MODE=auto; PG_DIR=""; START=1; TEST=1; ASSUME_YES=0; UPGRADE=0; OFFLINE=""
 while [ $# -gt 0 ]; do case "$1" in
   --yes|-y) ASSUME_YES=1; shift ;;
@@ -38,6 +40,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --no-comfyui) COMFY=0; shift ;;
   --gpu) GPU="$2"; shift 2 ;;
   --video) VIDEO=1; shift ;;
+  --storyboard) STORYBOARD=1; VIDEO=1; shift ;;
   --no-models) MODELS=0; shift ;;
   --no-service) SERVICE=0; shift ;;
   --voice) VOICES+=("$2"); shift 2 ;;
@@ -64,7 +67,7 @@ if [ -n "$OFFLINE" ]; then
   source "$OFFLINE/manifest.env"
   [ "${BUNDLE_TARGET:-}" = linux ] || die "This bundle is for ${BUNDLE_TARGET:-?}, not Linux"
   export JARVIS_OFFLINE_DIR="$OFFLINE"; OFFLINE_DIR="$OFFLINE"
-  GPU="${GPU:-${BUNDLE_GPU:-}}"; [ "${BUNDLE_VIDEO:-0}" = 1 ] && VIDEO=1; [ "${BUNDLE_SD15:-1}" = 1 ] || MODELS=0
+  GPU="${GPU:-${BUNDLE_GPU:-}}"; [ "${BUNDLE_VIDEO:-0}" = 1 ] && VIDEO=1; [ "${BUNDLE_STORYBOARD:-0}" = 1 ] && STORYBOARD=1; [ "${BUNDLE_SD15:-1}" = 1 ] || MODELS=0
   [ -n "${BUNDLE_GPU:-}" ] || COMFY="${COMFY:-0}"
   PULL=0
 fi
@@ -171,6 +174,7 @@ fi
 if [ "$COMFY" = 1 ]; then
   GPU="${GPU:-$(cat "$COMFY_DIR/.jarvis-gpu" 2>/dev/null || suggest_gpu)}"
   [ -d "$COMFY_DIR/custom_nodes/ComfyUI-AnimateDiff-Evolved" ] && VIDEO=1
+  [ -f "$COMFY_DIR/models/$QWEN21_UNET_FILE" ] && STORYBOARD=1  # re-run: keep it
   if [ -x "$COMFY_DIR/venv/bin/python" ] && [ "$(cat "$COMFY_DIR/.jarvis-gpu" 2>/dev/null)" = "$GPU" ] \
      && [ "$(cat "$COMFY_DIR/.jarvis-commit" 2>/dev/null)" = "$COMFYUI_COMMIT" ] \
      && { [ "$VIDEO" = 0 ] || [ -d "$COMFY_DIR/custom_nodes/ComfyUI-AnimateDiff-Evolved" ]; }; then
@@ -180,7 +184,7 @@ if [ "$COMFY" = 1 ]; then
     "$S/install-comfyui.sh" "${args[@]}"
   fi
   if [ "$MODELS" = 1 ]; then
-    models=(sd15); [ "$VIDEO" = 1 ] && models+=(animatediff)
+    models=(sd15); [ "$VIDEO" = 1 ] && models+=(animatediff); [ "$STORYBOARD" = 1 ] && models+=(qwen21)
     "$S/download-comfy-models.sh" "${models[@]}"
   fi
 else info "Skipped"; fi
@@ -204,7 +208,7 @@ fi
 step 7 "Start JARVIS"
 cd "$ROOT"
 if [ -n "$OFFLINE" ]; then docker compose up -d --no-build; else docker compose up -d --build; fi
-port="$(env_get JARVIS_PORT)"; BASE="http://127.0.0.1:${port:-8000}"
+port="$(env_get JARVIS_PORT)"; BASE="http://127.0.0.1:${port:-18000}"
 info "Waiting for the API on $BASE"
 for i in $(seq 90); do curl -fsS "$BASE/health" >/dev/null 2>&1 && break; sleep 2
   [ "$i" = 90 ] && { docker compose ps; docker compose logs --tail 30 api; die "The API did not start (logs above)"; }; done

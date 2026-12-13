@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# End-to-end check of a running stack: scripts/smoke-test.sh jv_... [http://localhost:8000]
+# End-to-end check of a running stack: scripts/smoke-test.sh jv_... [http://localhost:18000]
 # Each engine test is skipped when the engine is offline. Needs curl and jq.
 source "$(dirname "$0")/lib.sh"
-KEY="${1:?API key}"; BASE="${2:-http://localhost:8000}"
+KEY="${1:?API key}"; BASE="${2:-http://localhost:18000}"
 command -v jq >/dev/null || die "jq required (apt install jq)"
 H=(-H "X-API-Key: $KEY")
 api() { curl -fsS "${H[@]}" "$@"; }

@@ -2,7 +2,7 @@
 End-to-end check of a running stack: .\scripts\smoke-test.ps1 -Key jv_...
 Each engine test is skipped when the engine is offline.
 #>
-param([Parameter(Mandatory)][string]$Key, [string]$Base = "http://localhost:8000")
+param([Parameter(Mandatory)][string]$Key, [string]$Base = "http://localhost:18000")
 $ErrorActionPreference = "Stop"
 $h = @{ "X-API-Key" = $Key }
 function Wait-Job($job) {

@@ -1,8 +1,10 @@
 """JARVIS API gateway: the single entry point applications talk to."""
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
 from jarvis import __version__
 from jarvis.api.routes import router
@@ -24,6 +26,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(router)
+app.mount("/ui", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="test-ui")
 
 
 @app.get("/health", tags=["system"])

@@ -15,6 +15,8 @@ Options:
   -ComfyUI | -NoComfyUI       install ComfyUI for images and video (default: yes)
   -Gpu cpu|nvidia|directml|amd|intel   PyTorch build for ComfyUI (default: detected)
   -Video                      also the AnimateDiff nodes and motion model (~1.8 GB)
+  -Storyboard                 also Qwen-Image 2.1 Turbo (~17 GB; same character from scene to scene,
+                              transparent images, /api/v1/storyboards); implies -Video
   -NoModels                   don't download the SD 1.5 checkpoint (~2 GB)
   -NoService                  don't start ComfyUI at each logon (scheduled task)
   -Voice NAME[,NAME]          Piper voices (default en_US-lessac-medium); -NoVoice
@@ -34,6 +36,7 @@ param(
     [switch]$NoComfyUI,
     [ValidateSet("", "cpu", "nvidia", "directml", "amd", "intel")][string]$Gpu = "",
     [switch]$Video,
+    [switch]$Storyboard,
     [switch]$NoModels,
     [switch]$NoService,
     [string[]]$Voice = @(),
@@ -64,6 +67,7 @@ if ($Offline -or $bundleDir) {
     $env:JARVIS_OFFLINE_DIR = $bundleDir; $OfflineDir = $bundleDir
     if (-not $Gpu -and $B.BUNDLE_GPU) { $Gpu = $B.BUNDLE_GPU }
     if ($B.BUNDLE_VIDEO -eq "1") { $Video = [switch]$true }
+    if ($B.BUNDLE_STORYBOARD -eq "1") { $Storyboard = [switch]$true }
     if ($B.BUNDLE_SD15 -eq "0") { $NoModels = [switch]$true }
     if (-not $B.BUNDLE_GPU -and -not $ComfyUI) { $NoComfyUI = [switch]$true }
     $pull = $false
@@ -191,13 +195,15 @@ if ($comfy) {
                elseif ($names -match "AMD|Radeon") { "directml" } else { "cpu" }
     }
     if (Test-Path "$ComfyDir\custom_nodes\ComfyUI-AnimateDiff-Evolved") { $Video = [switch]$true }
+    if (Test-Path (Join-Path "$ComfyDir\models" ($V.QWEN21_UNET_FILE -replace "/", "\"))) { $Storyboard = [switch]$true }  # re-run: keep it
+    if ($Storyboard) { $Video = [switch]$true }
     $installed = (Test-Path "$ComfyDir\venv\Scripts\python.exe") -and (Test-Path $gpuFile) -and ((Get-Content $gpuFile).Trim() -eq $Gpu) -and
                  (Test-Path $commitFile) -and ((Get-Content $commitFile).Trim() -eq $V.COMFYUI_COMMIT) -and
                  (-not $Video -or (Test-Path "$ComfyDir\custom_nodes\ComfyUI-AnimateDiff-Evolved"))
     if ($installed) { Info "ComfyUI $($V.COMFYUI_VERSION) already installed in $ComfyDir ($Gpu)" }
     else { & "$S\install-comfyui.ps1" -Gpu $Gpu -Video:$Video }
     if (-not $NoModels) {
-        $models = @("sd15"); if ($Video) { $models += "animatediff" }
+        $models = @("sd15"); if ($Video) { $models += "animatediff" }; if ($Storyboard) { $models += "qwen21" }
         & "$S\download-comfy-models.ps1" $models
     }
 } else { Info "Skipped" }
@@ -224,7 +230,7 @@ Push-Location $Root
 try {
     if ($OfflineDir) { docker compose up -d --no-build } else { docker compose up -d --build }
     Check "docker compose up"
-    $port = Get-EnvValue "JARVIS_PORT"; if (-not $port) { $port = "8000" }
+    $port = Get-EnvValue "JARVIS_PORT"; if (-not $port) { $port = "18000" }
     $base = "http://127.0.0.1:$port"
     Info "Waiting for the API on $base"
     $ok = $false

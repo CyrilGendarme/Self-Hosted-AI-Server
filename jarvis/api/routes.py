@@ -1,6 +1,8 @@
 """/api/v1 endpoints."""
 
 import json
+import random
+import re
 import time
 import uuid
 from pathlib import PurePosixPath
@@ -14,8 +16,8 @@ from sqlalchemy.orm import Session
 
 from jarvis.api.schemas import (
     SETTINGS_OF_ENGINE, ChatRequest, ChatResponse, FeedbackIn, FeedbackList, FeedbackOut, FeedbackSample,
-    ImageGenerateRequest, JobList, JobOut, ProfileCreate, ProfileList, ProfileOut, ProfileUpdate, SynthesizeRequest,
-    VideoGenerateRequest,
+    ImageGenerateRequest, JobList, JobOut, ProfileCreate, ProfileList, ProfileOut, ProfileUpdate, StoryboardRequest,
+    SynthesizeRequest, VideoGenerateRequest,
 )
 from jarvis.auth import require_api_key
 from jarvis.config import get_settings
@@ -137,6 +139,14 @@ def use_profile(db: Session, key: ApiKey, ref: str | None, kind: JobKind) -> tup
     return p, dict(p.settings or {})
 
 
+def profile_out(p: Profile, **extra) -> ProfileOut:
+    from jarvis.storage import file_url
+
+    refs = [{"name": r["name"], "url": file_url(r["key"])} for r in (p.references or [])]
+    data = {c: getattr(p, c) for c in ProfileOut.model_fields if c not in ("references", "feedback")}
+    return ProfileOut(**data, references=refs, **extra)
+
+
 def _first(*values):
     return next((v for v in values if v is not None), None)
 
@@ -200,12 +210,32 @@ DEFAULT_TEMPLATE = {
     JobKind.image_generate: "txt2img_sd15",
     JobKind.image_edit: "img2img_sd15",
     JobKind.video_generate: "animatediff_txt2vid",
+    JobKind.storyboard: "qwen21",
 }
 
 
 def _profile_params(prof: Profile | None, ps: dict) -> dict:
     """Template parameters from a profile: its params, and its model as the checkpoint."""
     return {**(ps.get("params") or {}), **({"checkpoint": prof.model} if prof and prof.model else {})}
+
+
+def _styled(prompt: str | None, ps: dict) -> str | None:
+    """The profile's prompt_template around the request's prompt ("{prompt}" marks the place)."""
+    tpl = ps.get("prompt_template")
+    if not tpl or prompt is None:
+        return prompt
+    return tpl.replace("{prompt}", prompt) if "{prompt}" in tpl else f"{prompt}. {tpl}"
+
+
+def _reference_keys(prof: Profile | None, template: str, first: int = 1) -> dict:
+    """The profile's reference images, for the template's reference_N inputs: {param: storage key}."""
+    from jarvis.engines.comfyui import template_placeholders
+
+    if prof is None or not prof.references:
+        return {}
+    slots = sorted((p for p in template_placeholders(get_template(template)["workflow"]) if re.fullmatch(r"reference_\d+", p)),
+                   key=lambda p: int(p.rsplit("_", 1)[1]))
+    return {slot: ref["key"] for slot, ref in zip(slots[first - 1:], prof.references)}
 
 
 def _comfy_job(req: ImageGenerateRequest, kind: JobKind, key: ApiKey, db: Session) -> JobOut:
@@ -219,7 +249,12 @@ def _comfy_job(req: ImageGenerateRequest, kind: JobKind, key: ApiKey, db: Sessio
     params = {**_profile_params(prof, ps), **req.template_params()}
     if "prompt" in get_template(template)["meta"].get("required", []) and not params.get("prompt"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "'prompt' is required")
-    return job_out(create_job(db, key, kind, {"template": template, "params": params}, profile=prof))
+    params["prompt"] = _styled(params.get("prompt"), ps)
+    job = {"template": template, "params": params}
+    refs = _reference_keys(prof, template)
+    if refs:
+        job["input_keys"] = refs
+    return job_out(create_job(db, key, kind, job, profile=prof))
 
 
 @router.post("/images/generate", response_model=JobOut, status_code=202, tags=["images"])
@@ -260,8 +295,10 @@ async def images_edit(
     job_id = str(uuid.uuid4())
     input_key = await save_upload(image, job_id, ("image/",))
     merged = {**_profile_params(prof, ps), **extra, **values}
+    merged["prompt"] = _styled(merged.get("prompt"), ps)
+    keys = {"input_image": input_key, **_reference_keys(prof, template)}
     return job_out(create_job(db, key, JobKind.image_edit,
-                              {"template": template, "params": merged, "input_key": input_key}, job_id, prof))
+                              {"template": template, "params": merged, "input_keys": keys}, job_id, prof))
 
 
 @router.post("/videos/generate", response_model=JobOut, status_code=202, tags=["videos"])
@@ -281,7 +318,7 @@ def workflows(key: ApiKey = Depends(require_api_key)):
     }
 
 
-# ---------------------------------------------------------------- audio (Whisper / Piper)
+# ---------------------------------------------------------------- audio (Whisper / Piper / Kokoro)
 
 
 @router.post("/audio/transcribe", response_model=JobOut, status_code=202, tags=["audio"])
@@ -289,7 +326,7 @@ async def audio_transcribe(
     file: UploadFile = File(..., description="Audio or video file (wav, mp3, m4a, ogg, mp4...)"),
     language: str | None = Form(None, description="ISO code (en, fr...); empty = detect"),
     task: str | None = Form(None, pattern="^(transcribe|translate)$", description="Default transcribe"),
-    model: str | None = Form(None, description="Whisper size: tiny, base, small, medium..."),
+    model: str | None = Form(None, description="Whisper size: tiny, base, small, medium, large-v3..."),
     word_timestamps: bool | None = Form(None, description="Default false"),
     profile: str | None = Form(None, description="Speech-to-text (stt) profile name or id"),
     key: ApiKey = Depends(require_api_key),
@@ -307,7 +344,7 @@ async def audio_transcribe(
 
 @router.post("/audio/synthesize", response_model=JobOut, status_code=202, tags=["audio"])
 def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
-    """Text to speech (Piper). Returns a job; its result has a WAV file."""
+    """Text to speech (Piper or Kokoro voice). Returns a job; its result has a WAV file."""
     prof, ps = use_profile(db, key, req.profile, JobKind.audio_synthesize)
     params = {"text": req.text, "voice": req.voice or (prof.model if prof else None),
               "length_scale": _first(req.length_scale, ps.get("length_scale")),
@@ -317,10 +354,14 @@ def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_k
 
 @router.get("/audio/voices", tags=["audio"])
 def audio_voices(key: ApiKey = Depends(require_api_key)):
-    """Piper voices installed (the models/piper folder, shared with the audio worker)."""
+    """Piper voices installed and supported Kokoro voices."""
+    from jarvis.engines.kokoro import VOICE_LANGUAGES
     from jarvis.engines.piper import list_voices
 
-    return {"voices": list_voices(), "default": get_settings().piper_default_voice}
+    return {
+        "voices": list_voices() + [f"kokoro:{voice}" for voice in VOICE_LANGUAGES],
+        "default": get_settings().piper_default_voice,
+    }
 
 
 # ---------------------------------------------------------------- jobs
@@ -436,7 +477,7 @@ def create_profile(req: ProfileCreate, key: ApiKey = Depends(require_api_key), d
                 settings=settings, training=req.training, shared=req.shared, owner_key_id=key.id)
     db.add(p)
     _save_profile(db, p)
-    return ProfileOut.model_validate(p)
+    return profile_out(p)
 
 
 @router.get("/profiles", response_model=ProfileList, tags=["profiles"])
@@ -456,7 +497,7 @@ def list_profiles(
     if training is not None:
         q = q.where(Profile.training == training)
     rows = [p for p in db.scalars(q.order_by(Profile.engine, Profile.name)).all() if can_use(key, p)]
-    return ProfileList(items=[ProfileOut.model_validate(p) for p in rows], total=len(rows))
+    return ProfileList(items=[profile_out(p) for p in rows], total=len(rows))
 
 
 @router.get("/profiles/{ref}", response_model=ProfileOut, tags=["profiles"])
@@ -464,7 +505,7 @@ def get_profile(ref: str, engine: ProfileEngine | None = None, key: ApiKey = Dep
                 db: Session = Depends(get_db)):
     """One profile, by id or name, with its ok / nok feedback counts."""
     p = find_profile(db, key, ref, engine)
-    return ProfileOut.model_validate(p).model_copy(update={"feedback": _feedback_counts(db, p.id)})
+    return profile_out(p).model_copy(update={"feedback": _feedback_counts(db, p.id)})
 
 
 @router.patch("/profiles/{ref}", response_model=ProfileOut, tags=["profiles"])
@@ -486,7 +527,7 @@ def update_profile(ref: str, req: ProfileUpdate, engine: ProfileEngine | None = 
     for field, value in changes.items():
         setattr(p, field, value)
     _save_profile(db, p)
-    return ProfileOut.model_validate(p)
+    return profile_out(p)
 
 
 @router.delete("/profiles/{ref}", status_code=204, tags=["profiles"])
@@ -496,6 +537,110 @@ def delete_profile(ref: str, engine: ProfileEngine | None = None, key: ApiKey = 
     db.delete(_editable(db, key, ref, engine))
     db.commit()
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------- profile reference images
+
+REF_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+MAX_REFERENCES = 4  # what the qwen21 templates take
+
+
+@router.post("/profiles/{ref}/references", response_model=ProfileOut, status_code=201, tags=["profiles"])
+async def add_reference(
+    ref: str,
+    name: str = Form(..., description="Name of the reference (letters, digits, _ . -); same name = replaced"),
+    file: UploadFile | None = File(None, description="PNG / JPEG / WebP; transparency is kept"),
+    from_file: str | None = Form(None, description="Or a stored file of one of your jobs: its key (jobs/<id>/...) "
+                                                   "or URL, e.g. the character you liked"),
+    engine: ProfileEngine | None = None,
+    key: ApiKey = Depends(require_api_key),
+    db: Session = Depends(get_db),
+):
+    """Add a reference image to an image profile: the character (or object, style) its images keep.
+    Generation with the profile then passes the references to the model, in order (up to 4)."""
+    p = _editable(db, key, ref, engine)
+    if p.engine not in (ProfileEngine.image, ProfileEngine.video):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Reference images are for image profiles")
+    if not REF_NAME.match(name):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Invalid reference name")
+    if (file is None) == (from_file is None):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Give 'file' or 'from_file'")
+    storage = get_storage()
+    if file is not None:
+        if file.content_type not in IMAGE_TYPES:
+            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"Image type {file.content_type} not supported")
+        data, ctype = await file.read(), file.content_type
+        if not data or len(data) > get_settings().max_upload_bytes:
+            raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Empty or too large")
+    else:
+        src = from_file.split("/api/v1/files/", 1)[-1]
+        try:
+            src = safe_key(src)
+        except StorageError as e:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
+        parts = src.split("/")
+        if len(parts) < 3 or parts[0] != "jobs" or not storage.exists(src):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+        owned_job(db, key, parts[1])
+        ctype = guess_type(src)
+        if ctype not in IMAGE_TYPES:
+            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"{ctype} is not an image")
+        data = storage.get_bytes(src)
+    ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/bmp": "bmp"}[ctype]
+    refs = [r for r in (p.references or []) if r["name"] != name]
+    if len(refs) >= MAX_REFERENCES:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"A profile holds up to {MAX_REFERENCES} references")
+    stored = storage.put_bytes(f"profiles/{p.id}/references/{name}.{ext}", data, ctype)
+    p.references = [*refs, {"name": name, "key": stored}]
+    db.commit()
+    db.refresh(p)
+    return profile_out(p)
+
+
+@router.delete("/profiles/{ref}/references/{name}", response_model=ProfileOut, tags=["profiles"])
+def delete_reference(ref: str, name: str, engine: ProfileEngine | None = None,
+                     key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
+    p = _editable(db, key, ref, engine)
+    gone = [r for r in (p.references or []) if r["name"] == name]
+    if not gone:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such reference")
+    p.references = [r for r in p.references if r["name"] != name]
+    db.commit()
+    for r in gone:
+        try:
+            get_storage().delete(r["key"])
+        except Exception:
+            pass
+    db.refresh(p)
+    return profile_out(p)
+
+
+# ---------------------------------------------------------------- storyboards
+
+
+@router.post("/storyboards", response_model=JobOut, status_code=202, tags=["images"])
+def storyboard(req: StoryboardRequest, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
+    """A sequence of scenes with the same style and characters, one image each, and an MP4 of them in order.
+
+    The profile gives the model and template, the style (prompt_template) and the reference images of
+    the characters. Returns one job: its result has every scene image (transparent when asked for in
+    the style) and the video. Each scene is also kept in result.scenes with its prompt and seed.
+    """
+    prof, ps = use_profile(db, key, req.profile, JobKind.storyboard)
+    template = req.template or ps.get("template") or DEFAULT_TEMPLATE[JobKind.storyboard]
+    _check_template(template, JobKind.image_generate)
+    base = {**_profile_params(prof, ps), **req.params,
+            **{k: v for k, v in {"width": req.width, "height": req.height}.items() if v is not None}}
+    seed = req.seed if req.seed not in (None, -1) else random.randint(0, 2**32 - 1)
+    scenes = [{"prompt": _styled(s.prompt, ps), "request_prompt": s.prompt,
+               "seconds": s.seconds or req.seconds_per_scene, "seed": s.seed if s.seed is not None else seed}
+              for s in req.scene_list()]
+    job = {"template": template, "params": base, "scenes": scenes,
+           "video": {"enabled": req.video, "fps": req.fps, "background": req.background}}
+    refs = _reference_keys(prof, template)
+    if refs:
+        job["input_keys"] = refs
+    return job_out(create_job(db, key, JobKind.storyboard, job, profile=prof))
 
 
 # ---------------------------------------------------------------- feedback
@@ -599,9 +744,14 @@ def get_file(key: str, request: Request, api_key: ApiKey = Depends(require_api_k
     except StorageError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
     parts = key.split("/")
-    if len(parts) < 3 or parts[0] != "jobs":
+    if len(parts) < 3 or parts[0] not in ("jobs", "profiles"):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
-    owned_job(db, api_key, parts[1])
+    if parts[0] == "jobs":
+        owned_job(db, api_key, parts[1])
+    else:  # a profile's reference image: whoever can use the profile
+        p = db.get(Profile, parts[1])
+        if p is None or not can_use(api_key, p):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
     storage = get_storage()
     if not storage.exists(key):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
