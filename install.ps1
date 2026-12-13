@@ -12,6 +12,7 @@ Options:
   -Ollama native|docker|skip  Ollama app on Windows (default; uses the GPU), in a container
                               (CPU only), or not installed here
   -Model NAME                 Ollama model to pull (default qwen3:4b-instruct, ~2.5 GB); -NoPull to skip
+  -ModelTier small|balanced|powerful  preset: qwen3:1.7b, qwen3:4b-instruct, or qwen3:14b
   -ComfyUI | -NoComfyUI       install ComfyUI for images and video (default: yes)
   -Gpu cpu|nvidia|directml|amd|intel   PyTorch build for ComfyUI (default: detected)
   -Video                      also the AnimateDiff nodes and motion model (~1.8 GB)
@@ -32,6 +33,7 @@ param(
     [switch]$Yes,
     [ValidateSet("", "native", "docker", "skip")][string]$Ollama = "",
     [string]$Model = "",
+    [ValidateSet("", "small", "balanced", "powerful")][string]$ModelTier = "",
     [switch]$NoPull,
     [switch]$ComfyUI,
     [switch]$NoComfyUI,
@@ -53,6 +55,7 @@ param(
 )
 $bundleDir = $OfflineDir   # lib.ps1 sets $OfflineDir from JARVIS_OFFLINE_DIR
 . (Join-Path $PSScriptRoot "scripts\lib.ps1")
+if ($Model -and $ModelTier) { throw "-Model and -ModelTier cannot be used together" }
 $S = Join-Path $Root "scripts"
 $ComfyDir = Join-Path $Engines "ComfyUI"
 $global:JarvisYes = [bool]$Yes
@@ -147,8 +150,22 @@ switch ($dbMode) {
 
 # --- 4. Ollama (LLM) -----------------------------------------------------------------------
 Step 4 "Ollama (LLM)"
-if (-not $Model) { $Model = Get-EnvValue "JARVIS_OLLAMA_DEFAULT_MODEL" }
-if (-not $Model) { $Model = $V.OLLAMA_DEFAULT_MODEL }
+$modelSize = "model-dependent size"
+if ($ModelTier) {
+    switch ($ModelTier) {
+        "small" { $Model = "qwen3:1.7b"; $modelSize = "~1.4 GB" }
+        "balanced" { $Model = "qwen3:4b-instruct"; $modelSize = "~2.5 GB" }
+        "powerful" { $Model = "qwen3:14b"; $modelSize = "~9.3 GB" }
+    }
+} else {
+    if (-not $Model) { $Model = Get-EnvValue "JARVIS_OLLAMA_DEFAULT_MODEL" }
+    if (-not $Model) { $Model = $V.OLLAMA_DEFAULT_MODEL }
+    switch ($Model) {
+        "qwen3:1.7b" { $modelSize = "~1.4 GB" }
+        "qwen3:4b-instruct" { $modelSize = "~2.5 GB" }
+        "qwen3:14b" { $modelSize = "~9.3 GB" }
+    }
+}
 $ollamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
 if (-not $Ollama) {
     # Keep the current choice on a re-run / upgrade
@@ -158,7 +175,7 @@ if (-not $Ollama) {
     elseif (Ask "Install the Ollama app on Windows ('n' = run it in Docker, CPU only)?" $true) { $Ollama = "native" }
     else { $Ollama = "docker" }
 }
-if ($null -eq $pull) { $pull = $false; if ($Ollama -ne "skip" -and -not $NoPull) { $pull = Ask "Pull the model $Model (~2.5 GB)?" $true } }
+if ($null -eq $pull) { $pull = $false; if ($Ollama -ne "skip" -and -not $NoPull) { $pull = Ask "Pull the model $Model ($modelSize)?" $true } }
 Set-EnvValue "JARVIS_OLLAMA_DEFAULT_MODEL" $Model
 switch ($Ollama) {
     "native" {

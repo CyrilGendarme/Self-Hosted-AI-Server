@@ -12,6 +12,7 @@
 #   --ollama native|docker|skip  Ollama on the host (default; uses the GPU, needs sudo), in a
 #                              container (CPU only, no sudo), or not installed here
 #   --model NAME               Ollama model to pull (default qwen3:4b-instruct, ~2.5 GB); --no-pull to skip
+#   --model-tier small|balanced|powerful  preset: qwen3:1.7b, qwen3:4b-instruct, or qwen3:14b
 #   --comfyui | --no-comfyui   install ComfyUI for images and video (default: yes)
 #   --gpu cpu|nvidia|amd|intel PyTorch build for ComfyUI (default: detected, see check-system)
 #   --video                    also the AnimateDiff nodes and motion model (~1.8 GB)
@@ -30,12 +31,13 @@
 source "$(dirname "$0")/scripts/lib.sh"
 S="$ROOT/scripts"
 
-OLLAMA=""; MODEL=""; PULL=""; COMFY=""; GPU=""; VIDEO=0; STORYBOARD=0; MODELS=1; SERVICE=""
+OLLAMA=""; MODEL=""; MODEL_TIER=""; PULL=""; COMFY=""; GPU=""; VIDEO=0; STORYBOARD=0; MODELS=1; SERVICE=""
 VOICES=(); VOICE_LANGS=""; NO_VOICE=0; DB_MODE=auto; PG_DIR=""; START=1; TEST=1; ASSUME_YES=0; UPGRADE=0; OFFLINE=""
 while [ $# -gt 0 ]; do case "$1" in
   --yes|-y) ASSUME_YES=1; shift ;;
   --ollama) OLLAMA="$2"; shift 2 ;;
   --model) MODEL="$2"; shift 2 ;;
+  --model-tier) [ "$#" -ge 2 ] || die "--model-tier requires small|balanced|powerful"; MODEL_TIER="$2"; shift 2 ;;
   --no-pull) PULL=0; shift ;;
   --comfyui) COMFY=1; shift ;;
   --no-comfyui) COMFY=0; shift ;;
@@ -58,6 +60,8 @@ while [ $# -gt 0 ]; do case "$1" in
 esac; done
 export ASSUME_YES
 [ -z "$OLLAMA" ] || case "$OLLAMA" in native|docker|skip) ;; *) die "--ollama native|docker|skip" ;; esac
+[ -z "$MODEL_TIER" ] || case "$MODEL_TIER" in small|balanced|powerful) ;; *) die "--model-tier small|balanced|powerful" ;; esac
+[ -z "$MODEL" ] || [ -z "$MODEL_TIER" ] || die "--model and --model-tier cannot be used together"
 [ -z "$GPU" ] || case "$GPU" in cpu|nvidia|amd|intel) ;; *) die "--gpu cpu|nvidia|amd|intel" ;; esac
 step() { printf '\n\033[1m[%s] %s\033[0m\n' "$1" "$2"; }
 COMFY_DIR="$ENGINES_DIR/ComfyUI"
@@ -147,6 +151,17 @@ esac
 # --- 4. Ollama (LLM) -----------------------------------------------------------------------
 step 4 "Ollama (LLM)"
 MODEL="${MODEL:-$(env_get JARVIS_OLLAMA_DEFAULT_MODEL)}"; MODEL="${MODEL:-$OLLAMA_DEFAULT_MODEL}"
+MODEL_SIZE="model-dependent size"
+case "$MODEL_TIER" in
+  small) MODEL=qwen3:1.7b; MODEL_SIZE="~1.4 GB" ;;
+  balanced) MODEL=qwen3:4b-instruct; MODEL_SIZE="~2.5 GB" ;;
+  powerful) MODEL=qwen3:14b; MODEL_SIZE="~9.3 GB" ;;
+  *) case "$MODEL" in
+    qwen3:1.7b) MODEL_SIZE="~1.4 GB" ;;
+    qwen3:4b-instruct) MODEL_SIZE="~2.5 GB" ;;
+    qwen3:14b) MODEL_SIZE="~9.3 GB" ;;
+  esac ;;
+esac
 if [ -z "$OLLAMA" ]; then
   # Keep the current choice on a re-run / upgrade
   if command -v ollama >/dev/null; then OLLAMA=native
@@ -155,7 +170,7 @@ if [ -z "$OLLAMA" ]; then
   elif ask "Install Ollama on this machine (needs sudo; 'n' = run it in Docker, CPU only)?" y; then OLLAMA=native
   else OLLAMA=docker; fi
 fi
-if [ -z "$PULL" ] && [ "$OLLAMA" != skip ]; then ask "Pull the model $MODEL (~2.5 GB)?" y && PULL=1 || PULL=0; fi
+if [ -z "$PULL" ] && [ "$OLLAMA" != skip ]; then ask "Pull the model $MODEL ($MODEL_SIZE)?" y && PULL=1 || PULL=0; fi
 env_set JARVIS_OLLAMA_DEFAULT_MODEL "$MODEL"
 case "$OLLAMA" in
   native)

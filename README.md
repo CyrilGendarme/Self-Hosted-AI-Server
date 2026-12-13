@@ -49,7 +49,8 @@ The installer, in order:
 1. checks the machine (CPU, RAM, disk, GPUs) and Docker / Compose 2.20+
 2. creates `.env` from `.env.example`
 3. sets up the bundled Postgres with a generated password (container `jarvis-db`)
-4. installs Ollama (native, or in Docker with `--ollama docker`) and pulls `qwen3:4b-instruct`
+4. installs Ollama (native, or in Docker with `--ollama docker`) and pulls the default
+   `qwen3:4b-instruct` model (choose another size with `--model-tier`)
 5. installs ComfyUI with the PyTorch build for the detected GPU, and the SD 1.5 checkpoint
 6. downloads a Piper voice (`en_US-lessac-medium`); Kokoro downloads its model on first use
 7. builds and starts the containers, waits for the API, downloads the Whisper model, and
@@ -66,6 +67,7 @@ models, and only adds what is missing. Options (`./install.sh --help`, or the to
 | `--yes` | `-Yes` | defaults, no questions |
 | `--ollama native\|docker\|skip` | `-Ollama ...` | where Ollama runs (native uses the GPU; docker is CPU only, no sudo) |
 | `--model NAME`, `--no-pull` | `-Model`, `-NoPull` | Ollama model |
+| `--model-tier small\|balanced\|powerful` | `-ModelTier ...` | install a preset model tier instead of the default (cannot combine with `--model`) |
 | `--comfyui`, `--no-comfyui` | `-ComfyUI`, `-NoComfyUI` | images and video |
 | `--gpu cpu\|nvidia\|amd\|intel` | `-Gpu ...\|directml` | PyTorch build for ComfyUI (default: detected) |
 | `--video`, `--no-models` | `-Video`, `-NoModels` | AnimateDiff; skip the model downloads |
@@ -75,6 +77,21 @@ models, and only adds what is missing. Options (`./install.sh --help`, or the to
 | `--offline [DIR]` | `-Offline [-OfflineDir DIR]` | install from an offline bundle (see below) |
 | `--upgrade` | `-Upgrade` | move engines to the pinned versions (use `scripts/upgrade`) |
 | `--no-start`, `--no-test` | `-NoStart`, `-NoTest` | configure only; skip the smoke test |
+
+Choose the Ollama model size at install time with `--model-tier` (Linux) or `-ModelTier`
+(Windows):
+
+| Tier | Model installed | Approx. download | Best for |
+|---|---|---:|---|
+| `small` | `qwen3:1.7b` | 1.4 GB | Less memory and quicker, simpler responses |
+| `balanced` | `qwen3:4b-instruct` | 2.5 GB | Default balance of quality and resource use |
+| `powerful` | `qwen3:14b` | 9.3 GB | Higher-quality responses; allow at least 12 GB of available system memory |
+
+For example, `./install.sh --model-tier powerful` or
+`.\install.ps1 -ModelTier powerful`. This sets the JARVIS default model and pulls it during
+installation if model downloads are accepted. To use any other Ollama model, pass its tag with
+`--model NAME` / `-Model NAME` instead. When neither option is supplied, the installer keeps the
+model already configured in `.env` (or uses the balanced default on a fresh install).
 
 Then open <http://localhost:18000/docs>, and create one key per application:
 `scripts/create-key.sh my-app` (`.\scripts\create-key.ps1 my-app`).
