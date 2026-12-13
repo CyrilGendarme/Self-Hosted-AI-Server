@@ -1,0 +1,54 @@
+"""All text-to-speech voices (Piper installed + Kokoro supported) and their languages."""
+
+from jarvis.config import get_settings
+from jarvis.engines import kokoro, piper
+
+LANGUAGE_NAMES = {
+    "en": "English", "fr": "French", "nl": "Dutch", "de": "German", "es": "Spanish", "it": "Italian",
+    "pt": "Portuguese", "hi": "Hindi", "pl": "Polish", "ru": "Russian", "uk": "Ukrainian", "tr": "Turkish",
+    "sv": "Swedish", "da": "Danish", "fi": "Finnish", "no": "Norwegian", "cs": "Czech", "el": "Greek",
+    "ar": "Arabic", "zh": "Chinese", "ja": "Japanese", "ca": "Catalan", "hu": "Hungarian", "ro": "Romanian",
+}
+REGION_NAMES = {"US": "US", "GB": "UK", "BE": "Belgium", "FR": "France", "NL": "Netherlands", "DE": "Germany",
+                "ES": "Spain", "MX": "Mexico", "IT": "Italy", "BR": "Brazil", "PT": "Portugal", "IN": "India"}
+
+
+def language_name(tag: str) -> str:
+    lang, _, region = tag.partition("-")
+    name = LANGUAGE_NAMES.get(lang, lang)
+    return f"{name} ({REGION_NAMES.get(region, region)})" if region else name
+
+
+def matches(tag: str, wanted: str) -> bool:
+    """"fr" matches fr-FR and fr-BE; "fr-BE" (or fr_BE) only fr-BE."""
+    tag, wanted = tag.lower(), wanted.replace("_", "-").lower()
+    return tag == wanted or tag.startswith(wanted + "-")
+
+
+def all_voices(language: str | None = None) -> list[dict]:
+    """Piper first (installed, offline), then Kokoro, optionally only one language."""
+    voices = piper.voice_details() + kokoro.voice_details()
+    for v in voices:
+        v["language_name"] = language_name(v["language"])
+    return [v for v in voices if not language or matches(v["language"], language)]
+
+
+def languages() -> list[dict]:
+    counts: dict[str, int] = {}
+    for v in all_voices():
+        counts[v["language"]] = counts.get(v["language"], 0) + 1
+    return [{"code": c, "name": language_name(c), "voices": n}
+            for c, n in sorted(counts.items(), key=lambda kv: language_name(kv[0]))]
+
+
+def default_voice(language: str) -> str | None:
+    """The server default if it speaks that language, else the best single-speaker Piper voice that does,
+    else the first Kokoro one."""
+    found = all_voices(language)
+    default = get_settings().piper_default_voice
+    if any(v["id"] == default for v in found):
+        return default
+    if not found:
+        return None
+    rank = {"x_low": 0, "low": 1, "medium": 2, "high": 3}
+    return min(found, key=lambda v: (v["engine"] != "piper", "#" in v["id"], -rank.get(v.get("quality"), -1)))["id"]

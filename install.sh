@@ -20,6 +20,7 @@
 #   --no-models                don't download the SD 1.5 checkpoint (~2 GB)
 #   --no-service               don't run ComfyUI as a boot service (systemd, needs sudo)
 #   --voice NAME               Piper voice, repeatable (default en_US-lessac-medium); --no-voice
+#   --voice-languages en,fr    also every pinned Piper voice of these languages (en+fr: 36, ~2.6 GB)
 #   --bundled-postgres         use the bundled Postgres (default on a new install)
 #   --shared-postgres DIR      use the shared Postgres of standalone-postgresql-container in DIR
 #   --offline [DIR]            install from an offline bundle (default DIR: ./offline)
@@ -30,7 +31,7 @@ source "$(dirname "$0")/scripts/lib.sh"
 S="$ROOT/scripts"
 
 OLLAMA=""; MODEL=""; PULL=""; COMFY=""; GPU=""; VIDEO=0; STORYBOARD=0; MODELS=1; SERVICE=""
-VOICES=(); NO_VOICE=0; DB_MODE=auto; PG_DIR=""; START=1; TEST=1; ASSUME_YES=0; UPGRADE=0; OFFLINE=""
+VOICES=(); VOICE_LANGS=""; NO_VOICE=0; DB_MODE=auto; PG_DIR=""; START=1; TEST=1; ASSUME_YES=0; UPGRADE=0; OFFLINE=""
 while [ $# -gt 0 ]; do case "$1" in
   --yes|-y) ASSUME_YES=1; shift ;;
   --ollama) OLLAMA="$2"; shift 2 ;;
@@ -44,6 +45,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --no-models) MODELS=0; shift ;;
   --no-service) SERVICE=0; shift ;;
   --voice) VOICES+=("$2"); shift 2 ;;
+  --voice-languages) VOICE_LANGS="${2//,/ }"; shift 2 ;;
   --no-voice) NO_VOICE=1; shift ;;
   --bundled-postgres) DB_MODE=bundled; shift ;;
   --shared-postgres) DB_MODE=shared; PG_DIR="$2"; shift 2 ;;
@@ -200,6 +202,8 @@ step 6 "Piper voices"
 if [ "$NO_VOICE" = 1 ]; then info "Skipped"
 else
   for v in "${VOICES[@]}"; do "$S/download-piper-voice.sh" "$v"; done
+  # shellcheck disable=SC2086 # one argument per language
+  [ -z "$VOICE_LANGS" ] || "$S/download-piper-voices.sh" $VOICE_LANGS
   [ -f "$ROOT/models/piper/$(env_get JARVIS_PIPER_DEFAULT_VOICE).onnx" ] || env_set JARVIS_PIPER_DEFAULT_VOICE "${VOICES[0]}"
 fi
 

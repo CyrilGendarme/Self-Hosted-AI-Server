@@ -350,6 +350,13 @@ def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_k
     per line, joined into speech.wav."""
     prof, ps = use_profile(db, key, req.profile, JobKind.audio_synthesize)
     voice = req.voice or (prof.model if prof else None)
+    language = req.language or ps.get("language")
+    if not voice and language and not req.voices:
+        from jarvis.engines import voices
+
+        voice = voices.default_voice(language)
+        if not voice:
+            raise HTTPException(422, f"No voice for language {language!r} (GET /api/v1/audio/voices)")
     params = {"text": req.text, "voice": voice,
               "length_scale": _first(req.length_scale, ps.get("length_scale")),
               "speaker_id": _first(req.speaker_id, ps.get("speaker_id"))}
@@ -362,14 +369,17 @@ def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_k
 
 
 @router.get("/audio/voices", tags=["audio"])
-def audio_voices(key: ApiKey = Depends(require_api_key)):
-    """Piper voices installed and supported Kokoro voices."""
-    from jarvis.engines.kokoro import VOICE_LANGUAGES
-    from jarvis.engines.piper import list_voices
+def audio_voices(language: str | None = Query(None, description="Only this language: fr, en-GB..."),
+                 key: ApiKey = Depends(require_api_key)):
+    """Installed Piper voices and supported Kokoro voices, with their language; every language in languages."""
+    from jarvis.engines import voices
 
+    found = voices.all_voices(language)
     return {
-        "voices": list_voices() + [f"kokoro:{voice}" for voice in VOICE_LANGUAGES],
-        "default": get_settings().piper_default_voice,
+        "voices": [v["id"] for v in found],
+        "details": found,
+        "languages": voices.languages(),
+        "default": voices.default_voice(language) if language else get_settings().piper_default_voice,
     }
 
 

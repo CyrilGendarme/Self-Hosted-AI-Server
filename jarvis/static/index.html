@@ -119,6 +119,8 @@
             <label>Text<textarea name="text" rows="4" required placeholder="Text to speak…"></textarea></label>
             <label class="check"><input name="dialogue" type="checkbox"> Dialogue: one line per speaker, written <code>voice: text</code> (e.g. <code>af_bella: Hello!</code>)</label>
             <div class="inline-fields">
+              <label>Language<select name="language" id="language-select"></select></label>
+              <label>Search voices<input id="voice-search" type="search" placeholder="lessac, vctk, female…"></label>
               <label>Voices (Ctrl+click for several: the text is spoken in each)<select name="voice" id="voice-select" multiple size="6"></select></label>
               <label>Profile<select name="profile" class="profile-select" data-engine="tts"></select></label>
             </div>

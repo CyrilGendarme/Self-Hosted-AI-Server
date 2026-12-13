@@ -20,6 +20,7 @@ Options:
   -NoModels                   don't download the SD 1.5 checkpoint (~2 GB)
   -NoService                  don't start ComfyUI at each logon (scheduled task)
   -Voice NAME[,NAME]          Piper voices (default en_US-lessac-medium); -NoVoice
+  -VoiceLanguages en,fr       also every pinned Piper voice of these languages (en+fr: 36, ~2.6 GB)
   -BundledPostgres            use the bundled Postgres (default on a new install)
   -SharedPostgres DIR         use the shared Postgres of standalone-postgresql-container in DIR
   -Offline [-OfflineDir DIR]  install from an offline bundle (default DIR: .\offline)
@@ -40,6 +41,7 @@ param(
     [switch]$NoModels,
     [switch]$NoService,
     [string[]]$Voice = @(),
+    [string[]]$VoiceLanguages = @(),
     [switch]$NoVoice,
     [switch]$BundledPostgres,
     [string]$SharedPostgres = "",
@@ -215,6 +217,7 @@ else {
     if (-not $Voice) { $Voice = @(Get-EnvValue "JARVIS_PIPER_DEFAULT_VOICE") | Where-Object { $_ } }
     if (-not $Voice) { $Voice = @("en_US-lessac-medium") }
     foreach ($v in $Voice) { & "$S\download-piper-voice.ps1" $v }
+    if ($VoiceLanguages) { & "$S\download-piper-voices.ps1" @VoiceLanguages }
     $piper = Join-Path $Root "models\piper"
     if (-not (Test-Path "$piper\$(Get-EnvValue 'JARVIS_PIPER_DEFAULT_VOICE').onnx")) { Set-EnvValue "JARVIS_PIPER_DEFAULT_VOICE" $Voice[0] }
 }

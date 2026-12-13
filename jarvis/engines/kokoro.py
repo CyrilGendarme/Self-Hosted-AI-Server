@@ -9,17 +9,29 @@ from io import BytesIO
 
 from jarvis.engines import EngineError
 
-VOICE_LANGUAGES = {
-    "af_heart": "a",
-    "af_bella": "a",
-    "af_nicole": "a",
-    "af_sarah": "a",
-    "am_michael": "a",
-    "bf_emma": "b",
-    "bf_isabella": "b",
-    "bm_george": "b",
-    "ff_siwis": "f",
+# Kokoro's language codes: the first letter of each voice name. Japanese (j) and Chinese (z) are left out:
+# they need extra phonemizer packages.
+LANGUAGES = {
+    "a": "en-US",
+    "b": "en-GB",
+    "e": "es-ES",
+    "f": "fr-FR",
+    "h": "hi-IN",
+    "i": "it-IT",
+    "p": "pt-BR",
 }
+_VOICES = """
+af_heart af_alloy af_aoede af_bella af_jessica af_kore af_nicole af_nova af_river af_sarah af_sky
+am_adam am_echo am_eric am_fenrir am_liam am_michael am_onyx am_puck am_santa
+bf_alice bf_emma bf_isabella bf_lily bm_daniel bm_fable bm_george bm_lewis
+ef_dora em_alex em_santa  ff_siwis  hf_alpha hf_beta hm_omega hm_psi  if_sara im_nicola  pf_dora pm_alex pm_santa
+""".split()
+VOICE_LANGUAGES = {voice: voice[0] for voice in _VOICES}
+
+
+def voice_details() -> list[dict]:
+    return [{"id": f"kokoro:{v}", "engine": "kokoro", "language": LANGUAGES[v[0]],
+             "gender": "female" if v[1] == "f" else "male"} for v in _VOICES]
 
 _lock = threading.Lock()
 

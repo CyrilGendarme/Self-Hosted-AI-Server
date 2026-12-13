@@ -91,7 +91,15 @@ are available with the `kokoro:` prefix; Piper remains the default. The first Ko
 downloads model files into `./models/kokoro`. Several voices can be picked at once (Ctrl+click in
 the voice list): the text is spoken once per voice, to compare them. Tick "Dialogue" to give each
 line its own voice, written `voice: text` (e.g. `af_bella: Hello!`): the lines are joined into one
-WAV, at the same loudness.
+WAV, at the same loudness. The Language list filters the voices (45 Kokoro voices: English US/UK,
+French, Spanish, Italian, Portuguese (Brazil), Hindi; plus the installed Piper voices). With a
+language and no voice, that language's default voice speaks; the search box narrows long lists.
+Each speaker of a multi-speaker Piper model is a voice of its own, `<model>#<speaker>`
+(e.g. `en_GB-vctk-medium#p225`, `fr_FR-mls-medium#1840`). Every English and French Piper voice is
+pinned in `requirements/piper-voices.lock` (36 models, best quality of each, about 2.6 GB):
+`scripts/download-piper-voices.sh en fr` (`.ps1` on Windows), or `install.sh --voice-languages en,fr`
+(`install.ps1 -VoiceLanguages en,fr`). One voice: `scripts/download-piper-voice.sh fr_FR-tom-medium`.
+Other languages: `scripts/pin-piper-voices.sh en fr nl` rewrites the lock first.
 The key is kept only in the current browser tab's session storage; the UI is served by the API,
 so no separate frontend server or CORS configuration is needed.
 
@@ -341,8 +349,8 @@ Every generation request takes an optional `profile` (see [Profiles and feedback
 | `POST /api/v1/videos/generate` | text to video (AnimateDiff) → job. `frames`, `fps`, `template` (choose `animatediff_txt2vid_1080p` for an upscaled 1920x1080 file)… |
 | `GET /api/v1/workflows` | ComfyUI templates and their parameters |
 | `POST /api/v1/audio/transcribe` | multipart: `file` (+ `language`, `task`=transcribe/translate, `model` such as `large-v3`, `word_timestamps`) → job: text, segments, `.txt`, `.srt` |
-| `POST /api/v1/audio/synthesize` | `{"text", "voice", "length_scale"}` → job: WAV; select `kokoro:af_heart` for Kokoro. `"voices": [...]` (up to 10): one WAV per voice. `"lines": [{"voice", "text"}, ...]` (up to 200) + `pause_ms`: a dialogue in one WAV, with each line's start and end in seconds |
-| `GET /api/v1/audio/voices` | Installed Piper voices and supported Kokoro voices |
+| `POST /api/v1/audio/synthesize` | `{"text", "voice", "length_scale"}` → job: WAV; select `kokoro:af_heart` for Kokoro. `"voices": [...]` (up to 10): one WAV per voice. `"language": "fr"` without a voice: that language's default voice. `"lines": [{"voice", "text"}, ...]` (up to 200) + `pause_ms`: a dialogue in one WAV, with each line's start and end in seconds |
+| `GET /api/v1/audio/voices` | Installed Piper voices and supported Kokoro voices, with language and gender; `?language=fr` filters; `languages` lists them all |
 | `GET /api/v1/jobs/{id}` · `GET /api/v1/jobs` · `DELETE /api/v1/jobs/{id}` | status / list / cancel |
 | `GET /api/v1/files/{key}` | download an output (only the job's own key, or an admin) |
 | `GET /api/v1/engines` | engines online, worker queues |

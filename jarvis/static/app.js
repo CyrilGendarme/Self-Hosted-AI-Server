@@ -7,6 +7,7 @@
   let profiles = [];
   let workflows = {};
   let voices = [];
+  let voiceDetails = [];
   const pendingPolls = new Set();
 
   async function api(path, options = {}) {
@@ -357,15 +358,13 @@
     }
     if (voiceResult.status === "fulfilled") {
       voices = voiceResult.value.voices || [];
+      voiceDetails = voiceResult.value.details || voices.map((id) => ({ id, language: "" }));
       fillSelect(
-        document.querySelector("#voice-select"),
-        voices.map((voice) => [
-          voice,
-          voice.startsWith("kokoro:") ? `Kokoro · ${voice.slice("kokoro:".length)}` : `Piper · ${voice}`,
-        ]),
-        "Server default",
+        document.querySelector("#language-select"),
+        (voiceResult.value.languages || []).map((l) => [l.code, `${l.name} · ${l.voices}`]),
+        "All languages",
       );
-      document.querySelector("#voice-select").options[0].selected = true;
+      populateVoices();
     } else {
       showMessage(document.querySelector("#audio-result"), voiceResult.reason.message, true);
     }
@@ -433,6 +432,24 @@
     event.preventDefault();
     submitJson(event.currentTarget, "/api/v1/videos/generate", ["prompt", "template", "frames", "fps", "width", "height"], document.querySelector("#video-result"), "Video job");
   });
+  function populateVoices() {
+    const language = document.querySelector("#language-select").value;
+    const terms = document.querySelector("#voice-search").value.toLowerCase().split(/\s+/).filter(Boolean);
+    const shown = voiceDetails.filter((v) => (!language || v.language === language)
+      && terms.every((t) => `${v.id} ${v.language} ${v.gender || ""}`.toLowerCase().includes(t)));
+    const label = (v) => {
+      const engine = v.id.startsWith("kokoro:") ? "Kokoro" : "Piper";
+      const name = v.id.startsWith("kokoro:") ? v.id.slice("kokoro:".length) : v.id;
+      const extra = [language ? "" : v.language, v.gender || ""].filter(Boolean).join(", ");
+      return `${engine} · ${name}${extra ? ` (${extra})` : ""}`;
+    };
+    fillSelect(document.querySelector("#voice-select"), shown.map((v) => [v.id, label(v)]),
+      `${language ? "Default for this language" : "Server default"} · ${shown.length} voice${shown.length === 1 ? "" : "s"}`);
+    document.querySelector("#voice-select").options[0].selected = true;
+  }
+  document.querySelector("#language-select").addEventListener("change", populateVoices);
+  document.querySelector("#voice-search").addEventListener("input", populateVoices);
+
   // "af_bella" stands for "kokoro:af_bella" when only the latter is installed
   function voiceName(name) {
     return !voices.includes(name) && voices.includes(`kokoro:${name}`) ? `kokoro:${name}` : name;
@@ -459,6 +476,8 @@
       if (form.elements.dialogue.checked) extra = { lines: dialogueLines(text) };
       else if (chosen.length > 1) extra = { text, voices: chosen };
       else extra = chosen.length ? { text, voice: chosen[0] } : { text };
+      const language = form.elements.language.value;
+      if (language && !extra.voice && !extra.voices) extra.language = language;
     } catch (error) {
       showMessage(target, error.message, true);
       return;

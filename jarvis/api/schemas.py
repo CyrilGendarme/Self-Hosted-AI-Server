@@ -92,6 +92,8 @@ class SpeechLine(BaseModel):
 class SynthesizeRequest(BaseModel):
     text: str | None = Field(None, min_length=1, max_length=20000, description="Required unless lines is given")
     voice: str | None = Field(None, description="Piper or kokoro:<voice> (GET /api/v1/audio/voices)")
+    language: str | None = Field(None, pattern=r"^[A-Za-z]{2,3}([-_][A-Za-z]{2})?$",
+                                 description="Without a voice: that language's default voice (fr, en-GB...)")
     voices: list[str] | None = Field(None, min_length=1, max_length=10,
                                      description="Several voices: the text is spoken once per voice, one WAV each")
     lines: list[SpeechLine] | None = Field(
@@ -172,6 +174,8 @@ class VideoSettings(_Settings):
 
 
 class TtsSettings(_Settings):
+    language: str | None = Field(None, pattern=r"^[A-Za-z]{2,3}([-_][A-Za-z]{2})?$",
+                                 description="Used when neither the request nor the profile names a voice")
     length_scale: float | None = Field(None, gt=0.1, lt=5)
     speaker_id: int | None = None
 

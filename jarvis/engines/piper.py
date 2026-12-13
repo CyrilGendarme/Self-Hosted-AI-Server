@@ -6,6 +6,7 @@ Download them with scripts/download_piper_voice.ps1 / .sh (from huggingface.co/r
 """
 
 import io
+import json
 import re
 import threading
 import wave
@@ -30,6 +31,55 @@ def list_voices() -> list[str]:
     return sorted(p.name[: -len(".onnx")] for p in d.glob("*.onnx") if p.with_suffix(".onnx.json").exists())
 
 
+QUALITY = {"x_low": 0, "low": 1, "medium": 2, "high": 3}
+
+
+@lru_cache(maxsize=256)
+def _config(name: str, mtime: float) -> dict:
+    try:
+        return json.loads((voices_dir() / f"{name}.onnx.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def config(name: str) -> dict:
+    """The voice's .onnx.json (language, speakers), cached until the file changes."""
+    path = voices_dir() / f"{name}.onnx.json"
+    return _config(name, path.stat().st_mtime if path.exists() else 0.0)
+
+
+def voice_details() -> list[dict]:
+    """Installed voices with their language. A multi-speaker model gives one voice per speaker:
+    <model>#<speaker>, e.g. en_GB-vctk-medium#p225."""
+    out = []
+    for name in list_voices():
+        cfg = config(name)
+        code = (cfg.get("language") or {}).get("code") or name.split("-", 1)[0]
+        quality = name.rsplit("-", 1)[-1]
+        base = {"engine": "piper", "language": code.replace("_", "-"), "gender": None,
+                "quality": quality if quality in QUALITY else None}
+        speakers = cfg.get("speaker_id_map") or {}
+        if cfg.get("num_speakers", 1) > 1 and speakers:
+            for speaker in sorted(speakers, key=speakers.get):
+                out.append({"id": f"{name}#{speaker}", "model": name, "speaker": speaker, **base})
+        else:
+            out.append({"id": name, **base})
+    return out
+
+
+def _split(voice: str, speaker_id: int | None) -> tuple[str, int | None]:
+    """"model#speaker" -> (model, speaker id); a plain model keeps the speaker_id given."""
+    if "#" not in voice:
+        return voice, speaker_id
+    model, speaker = voice.split("#", 1)
+    if not (voices_dir() / f"{model}.onnx").exists():
+        return model, speaker_id  # _voice reports the missing model
+    speakers = config(model).get("speaker_id_map") or {}
+    if speaker not in speakers:
+        raise EngineError(f"Voice {model!r} has no speaker {speaker!r}")
+    return model, speakers[speaker]
+
+
 @lru_cache(maxsize=4)
 def _voice(name: str):
     try:
@@ -52,7 +102,8 @@ def synthesize(text: str, voice: str | None = None, length_scale: float | None =
     """Text -> WAV bytes."""
     if not text.strip():
         raise EngineError("Empty text")
-    v = _voice(voice or get_settings().piper_default_voice)
+    name, speaker_id = _split(voice or get_settings().piper_default_voice, speaker_id)
+    v = _voice(name)
     buf = io.BytesIO()
     with _lock, wave.open(buf, "wb") as wav:
         if hasattr(v, "synthesize_wav"):  # piper-tts >= 1.3
