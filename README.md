@@ -31,13 +31,63 @@ Common options (Windows: `-ModelTier`, `-Gpu`, ...; full list: `./install.sh --h
 | Option | |
 |---|---|
 | `--model-tier small\|balanced\|powerful` | LLM size: `qwen3:1.7b`, `qwen3:4b-instruct` (default), `qwen3:14b` |
+| `--model-tier writer-small\|writer` | natural French and English writing: `gemma4:e4b`, `gemma4:26b` (see below) |
 | `--gpu cpu\|nvidia\|amd\|intel` | GPU for ComfyUI (default: detected) |
 | `--video` | video generation (AnimateDiff) |
 | `--storyboard` | storyboards (Qwen-Image, 17.3 GB download) |
 | `--voice-languages en,fr` | every English and French Piper voice (about 2.6 GB) |
 | `--no-comfyui` | no images or video |
 
-## 3. Use
+## 3. Requirements per model
+
+How demanding each engine and model is. Classes are estimates from the model sizes and the
+timings measured on an Intel Core Ultra 7 laptop ([Performance](docs/reference.md#performance)).
+Disk sizes are measured on that laptop, except `qwen3:1.7b` and `qwen3:14b` (Ollama's published
+sizes) and Whisper `large-v3` (estimate).
+
+| Capability | Model | Installed by | CPU | RAM | GPU | Disk |
+|---|---|---|---|---|---|---|
+| Chat (Ollama) | `qwen3:1.7b` | `--model-tier small` | low | low | low | 1.4 GB |
+| Chat (Ollama) | `qwen3:4b-instruct` | default | medium | medium | low | 2.5 GB |
+| Chat (Ollama) | `qwen3:14b` | `--model-tier powerful` | high | high | medium | 9.3 GB |
+| Writing (Ollama) | `gemma4:e4b` | `--model-tier writer-small` | medium | high | low | 6.6 GB |
+| Writing (Ollama) | `gemma4:26b` | `--model-tier writer` | medium | very high | low | 18 GB |
+| Images (ComfyUI) | SD 1.5: `txt2img_sd15`, `img2img_sd15` | default | high | medium | medium | 2.0 GB |
+| Images (ComfyUI) | SDXL: `txt2img_sdxl` | `scripts/download-comfy-models.sh sdxl` | very high | high | high | 6.5 GB |
+| Video (ComfyUI) | AnimateDiff: `animatediff_txt2vid`, `animatediff_txt2vid_1080p` | `--video` | very high | high | high | 3.7 GB (SD 1.5 + 1.7 GB) |
+| Images, storyboards (ComfyUI) | Qwen-Image 2.1 Turbo: `qwen21`, `qwen21_edit` | `--storyboard` | very high | very high | very high | 17.3 GB |
+| Speech to text | Whisper `small` | default | low | low | low | 0.5 GB |
+| Speech to text | Whisper `large-v3` | first use, or `scripts/download-whisper-model.sh large-v3` | high | medium | low | about 3 GB (estimate) |
+| Text to speech | Piper, one voice | default (`en_US-lessac-medium`) | low | low | low | about 60 MB |
+| Text to speech | Piper, every English and French voice | `--voice-languages en,fr` | low | low | low | 2.6 GB |
+| Text to speech | Kokoro (45 voices) | on first use | low | low | low | 0.3 GB |
+
+**Writing in French and English.** The Gemma 4 tiers write noticeably more natural French than
+the Qwen models (idiomatic spoken French, fewer repetitions). `gemma4:26b` is a mixture of
+experts: it holds 26B parameters in RAM but uses about 4B per word, so it runs on a CPU without a
+GPU. Measured on the laptop of the [Performance](docs/reference.md#performance) section, 6 threads:
+
+| Model | Speed (tokens/s) | RAM used | French |
+|---|---|---|---|
+| `qwen3:4b-instruct` (default) | 16-20 | 3.0 GiB | correct, repetitive |
+| `gemma4:e4b` | 9-17 | 6.5 GiB | natural, rare grammar slips |
+| `gemma4:26b` | 8-12 | 18.1 GiB | the most natural; best for texts others will read |
+
+On hybrid CPUs, set `JARVIS_OLLAMA_NUM_THREAD` to the number of performance cores: with 8
+threads instead of 6, both Gemma models ran half as fast on that laptop. Gemma tends to
+introduce its answer ("Here is a proposal..."): a profile with a system prompt such as
+"Answer with the requested text only" removes it.
+
+- **CPU:** low = seconds on any recent CPU; medium = seconds to tens of seconds, 4+ cores;
+  high = minutes per result, 8+ cores; very high = too slow on a CPU alone.
+- **RAM**, while the model is loaded: low = under 2 GB; medium = 2 to 6 GB; high = 6 to 16 GB;
+  very high = over 16 GB. Keep 2 to 4 GB free on top.
+- **GPU:** low = not needed (speech runs on the CPU only); medium = recommended, about 10 to 30
+  times faster; high = needed in practice; very high = needed, with 16 GB or more of GPU memory
+  (dedicated, or an integrated GPU sharing enough RAM).
+- **Engines:** ComfyUI and its Python environment add about 3 GB (CPU build) to 9 GB (GPU build).
+
+## 4. Use
 
 - API docs: <http://localhost:18000/docs>
 - Test UI: <http://localhost:18000/ui/>
@@ -54,7 +104,7 @@ Outputs are saved in `data/outputs/jobs/<job id>/`.
 The API listens on 127.0.0.1 only. To open it to the LAN, see
 [Security and network](docs/reference.md#security-and-network).
 
-## 4. Upgrade and uninstall
+## 5. Upgrade and uninstall
 
 ```bash
 scripts/upgrade.sh              # git pull + upgrade, keeps your choices
@@ -64,7 +114,7 @@ scripts/uninstall.sh --purge    # also deletes data, models and .env
 
 Windows: the same scripts as `.ps1` (`.\scripts\uninstall.ps1 -Purge`).
 
-## 5. Offline install
+## 6. Offline install
 
 On a machine with internet and Docker, build a bundle, copy it, install:
 
@@ -76,55 +126,92 @@ tar -xf jarvis-offline-linux-cpu.tar && cd jarvis-offline-linux-cpu && ./install
 
 Windows bundles: [Offline install](docs/reference.md#offline-install).
 
-## 6. Deploy on several servers (fleet)
+## 7. Deploy on several servers (fleet)
 
-One machine is the hub (API, database, queues). Other AI servers join it through an SSH tunnel
-and take the jobs for the models and workflows they have. Servers can join or leave at any time.
+One server is the fleet manager (hub): API, database, queues and file storage. AI servers join
+it through an SSH tunnel and run the jobs of the models they installed. Servers can join or
+leave at any time; several servers with the same model share its jobs.
 
-**On the hub**
-
-1. In `.env`, set `COMPOSE_FILE=compose.yaml;compose.fleet.yaml` and three secrets
-   (`openssl rand -hex 24` each): `JARVIS_REDIS_PASSWORD`, `JARVIS_REDIS_WORKER_PASSWORD`,
-   `JARVIS_DB_WORKER_PASSWORD`.
-2. Create the workers' database role, once:
-   ```bash
-   docker exec -i jarvis-db psql -U jarvis -d jarvis \
-     -v worker_password=<JARVIS_DB_WORKER_PASSWORD> < scripts/create-worker-db-role.sql
-   ```
-3. With other servers, store outputs in S3
-   ([R2-storage](docs/reference.md#r2-storage-garage-for-the-outputs)).
-4. `docker compose up -d`
-5. To run AI work on the hub too: copy `fleet/examples/hub.toml`, adjust its paths, then
-   `python3 fleet/jarvis_node.py ensure -c <config>` (in cron every 5 minutes).
-6. Create a `tunnel` user without a shell, for the other servers' SSH tunnels.
-
-**On each AI server**
+**Fleet manager** (Linux, Docker, an SSH server, sudo), with its IP address or domain name:
 
 ```bash
-git clone <this repository> ~/jarvis-node/repo && cd ~/jarvis-node/repo
-./install.sh --no-service       # its engines and models
-python3 fleet/jarvis_node.py init --name gpu-1 --hub-host <hub address> --example gpu-server
+git clone <this repository> jarvis && cd jarvis
+scripts/fleet-hub.sh install --host hub.example.com                  # also runs AI work itself
+scripts/fleet-hub.sh install --host hub.example.com --manager-only   # no AI engine here
 ```
 
-- Add the line `init` prints to `/home/tunnel/.ssh/authorized_keys` on the hub.
-- On the hub, run `python3 fleet/jarvis_node.py worker-env --hub-env .env > worker.env`; copy it
-  to `~/.jarvis-node/worker.env` on the server and `chmod 600` it.
-- In `~/.jarvis-node/jarvis_node.toml`, choose what the server offers:
-  ```toml
-  [capabilities]
-  llm = { max = 2, models = ["qwen3:14b"] }   # or "auto"
-  comfy = { max = 1, templates = "auto" }
-  tts = 1
-  stt = 1
-  ```
-- Check, then start (put `ensure` in cron every 5 minutes):
-  ```bash
-  python3 fleet/jarvis_node.py check -c ~/.jarvis-node/jarvis_node.toml
-  python3 fleet/jarvis_node.py ensure -c ~/.jarvis-node/jarvis_node.toml
-  ```
+It installs JARVIS in fleet mode, an S3 storage (Garage) for the jobs' files, restricted
+database and Redis users for the workers, and a `tunnel` SSH user that can only forward to them.
+Options: `--ssh-port`, `--expose-api` (API on the network, plain HTTP), `--storage keep`
+(your own S3), `-- <install.sh options>`.
 
-`GET /api/v1/fleet` lists the servers and what they offer. Details:
+**Each AI server.** On the manager, make its join code (one line, secret: it holds the server's
+key and the workers' passwords):
+
+```bash
+scripts/fleet-hub.sh add-worker gpu-1
+```
+
+On the AI server, choose what it installs and offers:
+
+```bash
+git clone <this repository> jarvis && cd jarvis
+scripts/fleet-worker.sh install --join <code> --llm qwen3:14b,qwen3:4b-instruct --images sd15 --tts --stt
+```
+
+| Option | Installs and offers |
+|---|---|
+| `--llm MODELS` | Ollama models, comma-separated (`default`: the hub's default model); `--llm-max N` at once |
+| `--images sd15,sdxl` | ComfyUI with these image models (generate, edit) |
+| `--video`, `--storyboard` | AnimateDiff video; Qwen-Image 2.1 storyboards |
+| `--tts`, `--voice NAME`, `--voice-languages en,fr` | text to speech (the hub's default voice, plus these) |
+| `--stt` | speech to text |
+| `--gpu cpu\|nvidia\|amd\|intel` | PyTorch build for ComfyUI (default: detected) |
+
+Run it again with other options to change what the server offers, or with a code of another
+manager to move it there. The server's name comes with the code.
+
+| Command | |
+|---|---|
+| `scripts/fleet-hub.sh workers` | servers allowed, servers online and what they offer |
+| `scripts/fleet-hub.sh remove-worker gpu-1` | revoke a server |
+| `scripts/fleet-worker.sh status`, `check` | the server's state; tunnel, hub version, engines |
+| `scripts/fleet-worker.sh stop`, `start`, `leave` | leave the fleet for now, join again, leave for good |
+
+AI servers need the same version of the code as the manager: they `git pull` when the manager is
+ahead. Linux servers; on Windows, run them in WSL. Details:
 [Fleet](docs/reference.md#fleet-several-ai-servers).
+
+## 8. Deploy the fleet manager on every push
+
+Each push on `main` deploys the manager to one server, once the tests pass
+(`.github/workflows/deploy.yml`). GitHub connects with an SSH key that can only run
+`scripts/deploy-hub.sh` there, which updates the server's clone to the pushed commit, rebuilds
+and restarts the hub, and starts any AI worker agent set up on that server. `.env`, the
+database, the storage and the volumes are never touched.
+
+**Once, on the server** (Linux, Docker, an SSH server; a user in the `docker` group):
+
+1. Give that user read access to this repository if it is private: a GitHub deploy key
+   (repository > Settings > Deploy keys, read only).
+2. Clone on `main` and install the manager (this prints the `admin` API key, once):
+   ```bash
+   git clone -b main <this repository> ~/jarvis && cd ~/jarvis
+   scripts/fleet-hub.sh install --host hub.example.com --manager-only
+   ```
+3. Make GitHub's key and get the settings to enter in GitHub:
+   ```bash
+   scripts/deploy-hub.sh setup
+   ```
+   It prints the variables `DEPLOY_HOST`, `DEPLOY_PORT`, `DEPLOY_USER`, `DEPLOY_KNOWN_HOSTS`
+   and the secret `DEPLOY_SSH_KEY`: set them in the repository > Settings > Secrets and
+   variables > Actions (or with the `gh` commands it prints).
+
+Then GitHub > Actions > Deploy shows each deployment; "Run workflow" deploys now. By hand on the
+server: `scripts/deploy-hub.sh`. To also run AI work on that server, install a worker there
+yourself (section 7: `fleet-hub.sh add-worker`, then `fleet-worker.sh install --join ...`): the
+next deployments keep it running and move it to the new version. Without `DEPLOY_HOST`, the
+workflow does nothing.
 
 ## Development
 

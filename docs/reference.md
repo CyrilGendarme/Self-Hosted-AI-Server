@@ -89,6 +89,8 @@ Choose the Ollama model size at install time with `--model-tier` (Linux) or `-Mo
 | `small` | `qwen3:1.7b` | 1.4 GB | Less memory and quicker, simpler responses |
 | `balanced` | `qwen3:4b-instruct` | 2.5 GB | Default balance of quality and resource use |
 | `powerful` | `qwen3:14b` | 9.3 GB | Higher-quality responses; allow at least 12 GB of available system memory |
+| `writer-small` | `gemma4:e4b` | 6.6 GB | Natural French and English writing on a small machine; 6.5 GiB of RAM in use |
+| `writer` | `gemma4:26b` | 18 GB | The most natural French and English; mixture of experts, runs on a CPU (8-12 words/s on the laptop below); 18 GiB of RAM in use, allow 24 GB |
 
 For example, `./install.sh --model-tier powerful` or
 `.\install.ps1 -ModelTier powerful`. This sets the JARVIS default model and pulls it during
@@ -247,6 +249,8 @@ power; Arc 140T integrated GPU; 62 GB RAM), through the API:
 | Image Qwen-Image 2.1 Turbo, 1024x768, 1 reference image, 8 steps | not run | 113-116 s (152 s for the first after a start) |
 | Storyboard, 6 scenes 1024x768 + MP4 | not run | 734 s |
 | Chat `qwen3:4b-instruct`, short answer | 2-6 s; 1-3 s with 8 threads | - |
+| Text `gemma4:e4b`, 70-160 words, 6 threads | 9-17 tok/s (load 7-13 s) | - |
+| Text `gemma4:26b`, 80-180 words, 6 threads | 8-12 tok/s (load 22 s) | - |
 | Text to speech, one sentence | 1 s | - |
 | Speech to text, Whisper small, one sentence | 2 s | - |
 
@@ -255,8 +259,11 @@ LLM on this kind of machine:
 - **Threads.** On hybrid CPUs Ollama's default thread count is slow. Generation speed of
   `qwen3:4b-instruct` (median of 4 interleaved runs): default 11.9 tok/s, 7 threads 17.0,
   8 threads 17.2 (+43%); 12 threads 5.8, 16 threads 3.2. Set `JARVIS_OLLAMA_NUM_THREAD` in
-  `.env` (here 8; start from the number of performance cores and try a few values). A request
-  or profile can still set `options.num_thread`.
+  `.env` (start from the number of performance cores and try a few values). A request
+  or profile can still set `options.num_thread`. Gemma 4 depends on it much more: on this
+  laptop `gemma4:26b` generated 12.0-12.7 tok/s with 6 threads and 5.4-6.8 with 8,
+  `gemma4:e4b` 11.9-12.4 against 5.9-6.0, while `qwen3:4b-instruct` stayed at 16-20 either
+  way (two interleaved rounds). Here: 6, the performance-core count.
 - **Integrated GPU.** Ollama can run the model on the Arc iGPU (Vulkan), but generation is
   limited by the memory bandwidth both share: 11.4 tok/s on the iGPU against 12 on the CPU, with
   a slower load and more memory. Not worth it; a dedicated GPU is.
@@ -558,6 +565,26 @@ agent (process mode) sharing `qwen3:4b-instruct`:
 | 6 asynchronous chats at once | done in 28 s: 5 on the hub's warm worker, 1 on the second server (its worker started when 2 jobs waited) |
 | Hub worker killed mid-job | dispatched again 190 s later (lease 180 s + sweep), finished by the second server 20 s after |
 | Hub updated (API rebuilt) | both agents switched to the new version within a minute, without an error |
+
+### Scripted setup
+
+`scripts/fleet-hub.sh` and `scripts/fleet-worker.sh` do the steps below (README, section 7):
+
+- `fleet-hub.sh install --host HOST` writes the fleet settings and secrets in `.env`, starts
+  Garage (`compose.fleet-storage.yaml`, volumes `garage_meta` / `garage_data`, published on
+  127.0.0.1:3900 for the tunnels) with the bucket `jarvis-outputs`, runs `install.sh`, creates
+  the workers' database role and the `tunnel` user, and starts the hub's own agent
+  (`~/.jarvis-node-hub`, in cron).
+- `fleet-hub.sh add-worker NAME` makes a key pair for that server, adds its public key to
+  `/home/tunnel/.ssh/authorized_keys` (`restrict`, `command="/bin/false"`, forwarding to
+  Redis, Postgres and S3 only) and prints a join code (`fleet/jarvis_node.py join-code`): the
+  server's name, the hub's address and SSH host keys (pinned: no trust on first use), the
+  private key and the workers' env. Anyone holding the code can join the fleet until
+  `remove-worker NAME`.
+- `fleet-worker.sh install --join CODE ...` installs only the engines and models chosen, writes
+  `~/.jarvis-node` (key, known_hosts, worker.env, `jarvis_node.toml` with the capabilities
+  chosen; `JARVIS_NODE_STATE` for another folder) with `fleet/jarvis_node.py join`, runs
+  `check`, adds `ensure` to cron and starts the agent. A code of another hub moves the server.
 
 ### The hub
 

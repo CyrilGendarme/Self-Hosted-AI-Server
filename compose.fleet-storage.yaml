@@ -1,0 +1,28 @@
+# Overlay: S3 storage (Garage) on the fleet hub, for the jobs' files written by every server.
+# Set up by scripts/fleet-hub.sh install: GARAGE_RPC_SECRET, GARAGE_ADMIN_TOKEN and the
+# JARVIS_S3_* key in .env; the API and the hub's workers reach it at http://garage:3900, other
+# servers through their SSH tunnel (published on this machine's 127.0.0.1 only).
+services:
+  garage:
+    image: dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a
+    container_name: jarvis-garage
+    restart: unless-stopped
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET:?GARAGE_RPC_SECRET missing in .env (openssl rand -hex 32)}
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN:?GARAGE_ADMIN_TOKEN missing in .env}
+    volumes:
+      - ./fleet/garage.toml:/etc/garage.toml:ro
+      - garage_meta:/var/lib/garage/meta
+      - garage_data:/var/lib/garage/data
+    ports:
+      - "127.0.0.1:${JARVIS_FLEET_S3_PORT:-3900}:3900"
+    networks: [jarvis]
+    healthcheck:
+      test: ["CMD", "/garage", "status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  garage_meta:
+  garage_data:

@@ -279,6 +279,81 @@ def test_tunnel_rewrites_hosts_and_forwards_s3(node, tmp_path):
     assert "127.0.0.1:13900:127.0.0.1:3900" in cmd and cmd[-1] == "tunnel@hub.example.lan"
 
 
+def _join_args(node, **kw):
+    import argparse
+    base = dict(name=None, hub_host=None, hub_env=None, ssh_port=22, ssh_user="tunnel", ssh_dir="/etc/ssh",
+                code=None, code_file=None, repository=str(ROOT), mode="process", llm=None, llm_max=1,
+                comfy_templates=None, comfy_max=1, raw=False, tts=False, stt=False,
+                ollama_url="http://172.17.0.1:11434", comfyui_url="http://172.17.0.1:8188", state_dir=None)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_join_code_round_trip(node, tmp_path, capsys):
+    """A join code made on the hub sets a server up: key, pinned host key, worker env, its capabilities."""
+    ssh = tmp_path / "ssh"
+    ssh.mkdir()
+    (ssh / "ssh_host_rsa_key.pub").write_text("ssh-rsa AAAArsa root@hub\n")
+    (ssh / "ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAed root@hub\n")
+    hub_env = tmp_path / ".env"
+    hub_env.write_text("JARVIS_DATABASE_URL=postgresql+psycopg://jarvis:owner@db:5432/jarvis\n"
+                       "JARVIS_DB_WORKER_PASSWORD=dbw\nJARVIS_REDIS_PASSWORD=admin\nJARVIS_REDIS_WORKER_PASSWORD=rw\n"
+                       "JARVIS_STORAGE_BACKEND=s3\nJARVIS_S3_ENDPOINT_URL=http://garage:3900\n"
+                       "JARVIS_S3_ACCESS_KEY_ID=k\nJARVIS_S3_SECRET_ACCESS_KEY=s\n")
+    args = _join_args(node, name="gpu-1", hub_host="hub.example.com", hub_env=str(hub_env), ssh_port=2222, ssh_dir=str(ssh))
+    assert node.command_join_code(args) == 0
+    made = json.loads(capsys.readouterr().out)
+    assert made["authorized_line"].startswith('restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:16379"')
+    assert made["authorized_line"].endswith(" jarvis-node-gpu-1") and "PRIVATE" not in made["authorized_line"]
+    assert "owner" not in json.dumps(node.decode_join(made["code"]))  # restricted users only
+
+    state = tmp_path / "state"
+    args = _join_args(node, code=made["code"], state_dir=str(state), llm="qwen3:14b", llm_max=2,
+                      comfy_templates="qwen21,qwen21_edit", tts=True)
+    assert node.command_join(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["name"] == "gpu-1" and out["hub"] == "hub.example.com"
+    assert (state / "known_hosts").read_text().splitlines()[0] == "[hub.example.com]:2222 ssh-ed25519 AAAAed"
+    assert "PRIVATE KEY" in (state / "tunnel_key").read_text()
+    assert oct((state / "tunnel_key").stat().st_mode & 0o777) == "0o600"
+    assert oct((state / "worker.env").stat().st_mode & 0o777) == "0o600"
+    config = node.Config(Path(out["config"]))
+    assert config.name == "gpu-1" and set(config.capabilities) == {"llm", "comfy", "tts"}
+    assert config.capabilities["llm"]["models"] == ["qwen3:14b"] and config.capabilities["llm"]["max"] == 2
+    assert config.capabilities["comfy"]["templates"] == ["qwen21", "qwen21_edit"]
+    cmd = node.tunnel_command(config.tunnel)
+    assert cmd[-1] == "tunnel@hub.example.com" and cmd[cmd.index("-p") + 1] == "2222"
+    assert "127.0.0.1:13900:127.0.0.1:3900" in cmd  # Garage of the hub, through the tunnel
+    env = node.Agent(config).worker_env_base()
+    assert env["JARVIS_DATABASE_URL"] == "postgresql+psycopg://jarvis_worker:dbw@127.0.0.1:15432/jarvis"
+    assert env["JARVIS_S3_ENDPOINT_URL"] == "http://127.0.0.1:13900"
+    assert env["JARVIS_OLLAMA_URL"] == "http://172.17.0.1:11434"
+
+    # Run again with another offer: the config changes, the previous one is kept
+    assert node.command_join(_join_args(node, code=made["code"], state_dir=str(state), stt=True)) == 0
+    assert set(node.Config(Path(out["config"])).capabilities) == {"stt"}
+    assert Path(out["config"] + ".bak").exists()
+
+
+def test_join_code_refusals(node, tmp_path, capsys):
+    ssh = tmp_path / "ssh"
+    ssh.mkdir()
+    (ssh / "ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAed root@hub\n")
+    hub_env = tmp_path / ".env"
+    hub_env.write_text("JARVIS_DB_WORKER_PASSWORD=d\nJARVIS_REDIS_WORKER_PASSWORD=r\nJARVIS_REDIS_PASSWORD=a\n")
+    args = _join_args(node, name="gpu-1", hub_host="hub", hub_env=str(hub_env), ssh_dir=str(ssh))
+    assert node.command_join_code(args) == 1  # local storage: other servers can't write the files
+    assert "storage is local" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="not a JARVIS join code"):
+        node.decode_join("hello")
+    with pytest.raises(ValueError, match="damaged"):
+        node.decode_join(node.JOIN_PREFIX + "abc")
+    good = node.encode_join({"name": "n", "hub": "h", "port": 22, "user": "tunnel", "known_hosts": ["x"],
+                             "key": "k", "worker_env": {"A": "1"}})
+    assert node.decode_join(good[:40] + "\n  " + good[40:])["name"] == "n"  # wrapped when pasted
+    assert node.command_join(_join_args(node, code=good, state_dir=str(tmp_path / "s"))) == 1  # offers nothing
+
+
 class AgentRedis:
     def __init__(self):
         self.data, self.lists, self.busy_nodes = {}, {}, {}

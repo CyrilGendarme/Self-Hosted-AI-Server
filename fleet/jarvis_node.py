@@ -31,9 +31,12 @@ Standard library only (Python >= 3.11 for TOML configurations; JSON ones: 3.10).
   check       configuration, tunnel, Redis, hub version, engines, what would be offered
   init        a new server: state folder, tunnel key, configuration from an example
   worker-env  (on the hub) the hub's .env reduced to what other servers' workers need
+  join-code   (on the hub) a new server's join code: its tunnel key, the hub's host keys, worker env
+  join        (on a server) joins the hub of a join code, with the capabilities given
 """
 
 import argparse
+import base64
 import hashlib
 import importlib.util
 import json
@@ -45,11 +48,13 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1201,6 +1206,8 @@ def tunnel_command(tunnel: dict) -> list:
                 "-L", f"127.0.0.1:{tunnel['postgres_port']}:{tunnel['remote_postgres']}"]
     if tunnel.get("s3_port"):
         forwards += ["-L", f"127.0.0.1:{tunnel['s3_port']}:{tunnel['remote_s3']}"]
+    if int(tunnel.get("port") or 22) != 22:
+        forwards += ["-p", str(int(tunnel["port"]))]
     return ["ssh", "-N", "-i", tunnel["key"], "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={tunnel['known_hosts']}",
             "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
@@ -1307,7 +1314,7 @@ def command_init(args) -> int:
     steps = [f"Server {args.name}: {state}"]
     if args.hub_host:
         steps.append(f"""1. On the hub, add this line to /home/tunnel/.ssh/authorized_keys:
-   restrict,port-forwarding,permitopen="127.0.0.1:16379",permitopen="127.0.0.1:15432",permitopen="127.0.0.1:3900" {(state / 'tunnel_key.pub').read_text().strip()}""")
+   {authorized_line((state / 'tunnel_key.pub').read_text(), args.name)}""")
     steps.append(f"""2. On the hub: fleet/jarvis_node.py worker-env --hub-env .env > worker.env, copied to
    {state / 'worker.env'} (chmod 600)
 3. Edit {config} (capabilities; repository: a dedicated clone, installed with its engines)
@@ -1333,20 +1340,219 @@ def command_worker_env(args) -> int:
     return 0
 
 
+# A join code: what a new server needs to join one hub, in one line made on the hub
+# (scripts/fleet-hub.sh add-worker): its own tunnel key, the hub's SSH host keys (no trust on
+# first use), the workers' env (restricted users). It holds secrets: pass it like a password.
+JOIN_PREFIX = "jvj1."
+JOIN_FIELDS = ("name", "hub", "port", "user", "known_hosts", "key", "worker_env")
+FLEET_PORTS = {"redis": 16379, "postgres": 15432, "s3": 3900}   # on the hub, 127.0.0.1 (compose.fleet*.yaml)
+
+
+def authorized_line(public_key: str, name: str, s3_port: int = FLEET_PORTS["s3"]) -> str:
+    """The hub's authorized_keys line of a server: port forwarding to Redis, Postgres, S3 only."""
+    kind, body = public_key.split()[:2]
+    opens = ",".join(f'permitopen="127.0.0.1:{p}"' for p in (FLEET_PORTS["redis"], FLEET_PORTS["postgres"], s3_port))
+    return f'restrict,port-forwarding,command="/bin/false",{opens} {kind} {body} jarvis-node-{name}'
+
+
+def encode_join(payload: dict) -> str:
+    raw = zlib.compress(json.dumps(payload, separators=(",", ":")).encode(), 9)
+    return JOIN_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode_join(code: str) -> dict:
+    code = "".join(code.split())
+    if not code.startswith(JOIN_PREFIX):
+        raise ValueError(f"not a JARVIS join code (it starts with {JOIN_PREFIX})")
+    body = code[len(JOIN_PREFIX):]
+    try:
+        payload = json.loads(zlib.decompress(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))))
+    except (ValueError, zlib.error) as e:
+        raise ValueError(f"damaged join code (copied whole?): {e}") from None
+    missing = [k for k in JOIN_FIELDS if not payload.get(k)]
+    if missing:
+        raise ValueError(f"join code without {', '.join(missing)}")
+    return payload
+
+
+def host_keys(host: str, port: int, ssh_dir: Path = Path("/etc/ssh")) -> list[str]:
+    """known_hosts lines of this machine's SSH server, ed25519 first."""
+    name = host if port == 22 else f"[{host}]:{port}"
+    files = sorted(ssh_dir.glob("ssh_host_*_key.pub"), key=lambda f: ("ed25519" not in f.name, f.name))
+    return [f"{name} {' '.join(f.read_text().split()[:2])}" for f in files]
+
+
+def s3_through_tunnel(env: dict) -> bool:
+    """The workers' S3 endpoint is a compose service of the hub (no dot: garage, r2s-garage): through the tunnel."""
+    if env.get("JARVIS_STORAGE_BACKEND") != "s3":
+        return False
+    host = urlsplit(env.get("JARVIS_S3_ENDPOINT_URL", "")).hostname or ""
+    return "." not in host or host in ("127.0.0.1", "localhost")
+
+
+def command_join_code(args) -> int:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.name or ""):
+        print("--name: letters, digits, '.', '_', '-' only", file=sys.stderr)
+        return 1
+    hub_env = read_env_file(Path(os.path.expanduser(args.hub_env)))
+    env, _, warnings = worker_env_from_hub(hub_env)
+    blocking = [w for w in warnings if "credentials" in w or "administration" in w or "storage is local" in w]
+    if blocking:
+        print("\n".join(blocking), file=sys.stderr)
+        return 1
+    keys = host_keys(args.hub_host, args.ssh_port, Path(args.ssh_dir))
+    if not keys:
+        print(f"No SSH host key in {args.ssh_dir}: is the SSH server installed?", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory() as tmp:
+        key = Path(tmp) / "key"
+        made = run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key), "-C", f"jarvis-node-{args.name}"], 60)
+        if made.returncode != 0:
+            print(made.stderr, file=sys.stderr)
+            return 1
+        private, public = key.read_text(), (Path(tmp) / "key.pub").read_text()
+    s3_port = int(hub_env.get("JARVIS_FLEET_S3_PORT") or FLEET_PORTS["s3"])
+    payload = {"v": 1, "name": args.name, "hub": args.hub_host, "port": args.ssh_port, "user": args.ssh_user,
+               "known_hosts": keys, "key": private, "worker_env": env,
+               "s3_tunnel": s3_port if s3_through_tunnel(env) else 0}
+    print(json.dumps({"authorized_line": authorized_line(public, args.name, s3_port), "code": encode_join(payload)}))
+    return 0
+
+
+def toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{k} = {toml_value(v)}" for k, v in value.items()) + " }"
+    return json.dumps(str(value))
+
+
+def write_config(path: Path, config: dict, header: str) -> None:
+    if path.suffix == ".json":
+        path.write_text(json.dumps(config, indent=2) + "\n")
+        return
+    lines = [f"# {line}" for line in header.splitlines()]
+    for section, values in config.items():
+        lines += ["", f"[{section}]"] + [f"{k} = {toml_value(v)}" for k, v in values.items()]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def names(value: str | None) -> list[str]:
+    return [v.strip() for v in (value or "").split(",") if v.strip()]
+
+
+def command_join(args) -> int:
+    code = Path(os.path.expanduser(args.code_file)).read_text() if args.code_file else args.code
+    if not code:
+        print("join: --code <join code> or --code-file <file>", file=sys.stderr)
+        return 1
+    try:
+        payload = decode_join(code)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
+    capabilities = {}
+    if args.llm:
+        capabilities["llm"] = {"max": args.llm_max, "models": names(args.llm)}
+    if args.comfy_templates:
+        capabilities["comfy"] = {"max": args.comfy_max, "templates": names(args.comfy_templates), "raw": args.raw}
+    if args.tts:
+        capabilities["tts"] = {"max": 1, "memory": "4g"}
+    if args.stt:
+        capabilities["stt"] = {"max": 1, "memory": "4g"}
+    if not capabilities:
+        print("join: nothing offered (--llm, --comfy-templates, --tts, --stt)", file=sys.stderr)
+        return 1
+    state = Path(os.path.expanduser(args.state_dir))
+    for folder in (state, state / "run", state / "logs"):
+        folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(state, 0o700)
+
+    def secret(path: Path, text: str) -> None:
+        path.touch(mode=0o600)
+        os.chmod(path, 0o600)
+        path.write_text(text)
+
+    secret(state / "tunnel_key", payload["key"] if payload["key"].endswith("\n") else payload["key"] + "\n")
+    (state / "known_hosts").write_text("\n".join(payload["known_hosts"]) + "\n")
+    secret(state / "worker.env", f"# Hub {payload['hub']}: from the join code of {payload['name']}\n"
+           + "".join(f"{k}={v}\n" for k, v in payload["worker_env"].items()))
+    # Another hub, or a new key: the old tunnel goes (the agent starts the new one)
+    tunnel_pid = state / "run" / "tunnel.pid"
+    if tunnel_pid.exists():
+        pid = int(tunnel_pid.read_text() or 0)
+        if pid_alive(pid, str(state / "tunnel_key")):
+            os.kill(pid, signal.SIGTERM)
+        tunnel_pid.unlink()
+
+    tunnel = {"target": f"{payload['user']}@{payload['hub']}", "port": int(payload["port"]),
+              "key": str(state / "tunnel_key"), "known_hosts": str(state / "known_hosts"),
+              "redis_port": FLEET_PORTS["redis"], "postgres_port": FLEET_PORTS["postgres"]}
+    if payload.get("s3_tunnel"):
+        tunnel.update(s3_port=13900, remote_s3=f"127.0.0.1:{int(payload['s3_tunnel'])}")
+    config = {
+        "node": {"name": payload["name"], "mode": args.mode, "repository": str(Path(args.repository).resolve()),
+                 "state_dir": str(state), "hub_env": str(state / "worker.env"), "idle_stop_s": 600,
+                 "stop_timeout_s": 1800, "auto_update": True},
+        "tunnel": tunnel,
+        "engines": {"ollama_url": args.ollama_url, "comfyui_url": args.comfyui_url},
+        "capabilities": capabilities,
+    }
+    has_toml = importlib.util.find_spec("tomllib") is not None
+    path = state / ("jarvis_node.toml" if has_toml else "jarvis_node.json")   # 3.10: no TOML reader
+    if path.exists():
+        shutil.copy2(path, path.with_name(path.name + ".bak"))
+    write_config(path, config, f"Server {payload['name']} of the hub {payload['hub']}: written by "
+                 "scripts/fleet-worker.sh (fleet/jarvis_node.py join).\nRun it again to change it; "
+                 "the previous version is kept as .bak.")
+    print(json.dumps({"config": str(path), "name": payload["name"], "hub": payload["hub"],
+                      "worker_env": {k: payload["worker_env"].get(k, "") for k in (
+                          "JARVIS_OLLAMA_DEFAULT_MODEL", "JARVIS_PIPER_DEFAULT_VOICE", "JARVIS_WHISPER_MODEL")}}))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["run", "ensure", "stop", "status", "check", "init", "worker-env"])
+    parser.add_argument("command", choices=["run", "ensure", "stop", "status", "check", "init", "worker-env",
+                                            "join-code", "join"])
     parser.add_argument("-c", "--config", default=os.getenv("JARVIS_NODE_CONFIG", "~/.jarvis-node/jarvis_node.toml"))
-    parser.add_argument("--name", default=socket.gethostname().split(".")[0], help="init: this server's name")
+    parser.add_argument("--name", help="init, join-code: the server's name (init: default the host name)")
     parser.add_argument("--example", choices=["gpu-server", "laptop", "hub"], default="gpu-server", help="init")
-    parser.add_argument("--hub-host", help="init: the hub's address (SSH tunnel)")
-    parser.add_argument("--state-dir", default="~/.jarvis-node", help="init")
-    parser.add_argument("--hub-env", help="worker-env: the hub's .env")
+    parser.add_argument("--hub-host", help="init, join-code: the hub's address (SSH tunnel)")
+    parser.add_argument("--state-dir", default="~/.jarvis-node", help="init, join")
+    parser.add_argument("--hub-env", help="worker-env, join-code: the hub's .env")
+    parser.add_argument("--ssh-port", type=int, default=22, help="join-code: the hub's SSH port")
+    parser.add_argument("--ssh-user", default="tunnel", help="join-code: the hub's tunnel user")
+    parser.add_argument("--ssh-dir", default="/etc/ssh", help="join-code: the hub's SSH host keys")
+    parser.add_argument("--code", help="join: the join code")
+    parser.add_argument("--code-file", help="join: a file holding the join code")
+    parser.add_argument("--repository", default=str(DEFAULT_REPOSITORY), help="join: this server's clone")
+    parser.add_argument("--mode", choices=["auto", "docker", "process"], default="auto", help="join: how workers run")
+    parser.add_argument("--llm", help="join: Ollama models offered, comma-separated")
+    parser.add_argument("--llm-max", type=int, default=1, help="join: LLM jobs at once")
+    parser.add_argument("--comfy-templates", help="join: ComfyUI templates offered, comma-separated")
+    parser.add_argument("--comfy-max", type=int, default=1, help="join: ComfyUI jobs at once")
+    parser.add_argument("--raw", action="store_true", help="join: also raw ComfyUI workflows (admin keys)")
+    parser.add_argument("--tts", action="store_true", help="join: offer text to speech")
+    parser.add_argument("--stt", action="store_true", help="join: offer speech to text")
+    parser.add_argument("--ollama-url", default="http://127.0.0.1:11434", help="join: this server's Ollama")
+    parser.add_argument("--comfyui-url", default="http://127.0.0.1:8188", help="join: this server's ComfyUI")
     parser.add_argument("--allow-owner-credentials", action="store_true",
                         help="worker-env: without the workers' restricted users (not recommended)")
     args = parser.parse_args()
     if args.command == "init":
+        args.name = args.name or socket.gethostname().split(".")[0]
         return command_init(args)
+    if args.command == "join-code":
+        if not (args.name and args.hub_host and args.hub_env):
+            parser.error("join-code: --name, --hub-host and --hub-env")
+        return command_join_code(args)
+    if args.command == "join":
+        return command_join(args)
     if args.command == "worker-env":
         if not args.hub_env:
             parser.error("worker-env: --hub-env <the hub's .env>")

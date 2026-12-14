@@ -1,0 +1,56 @@
+# Deploys the fleet manager (hub) on every push on main, once the tests pass: GitHub connects to
+# the server with a key that can only run scripts/deploy-hub.sh there, which updates its clone to
+# this commit and restarts the hub.
+# Setup, once (README, "Deploy on every push"): on the server, scripts/fleet-hub.sh install, then
+# scripts/deploy-hub.sh setup, which prints what to set in Settings > Secrets and variables > Actions:
+#   variables DEPLOY_HOST, DEPLOY_PORT, DEPLOY_USER, DEPLOY_KNOWN_HOSTS (the server's SSH host key:
+#   GitHub refuses a server whose key changed); secret DEPLOY_SSH_KEY.
+# Without DEPLOY_HOST, nothing runs (a fork, or before the setup).
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; a newer push waits (the server deploys the head of main)
+concurrency:
+  group: deploy-fleet-hub
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    if: vars.DEPLOY_HOST != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -e ".[dev]" && pytest -q
+
+  deploy:
+    needs: tests
+    runs-on: ubuntu-latest
+    environment: fleet-hub   # GitHub > Settings > Environments: history, optional approval
+    timeout-minutes: 45
+    steps:
+      - name: Deploy ${{ github.sha }} to ${{ vars.DEPLOY_HOST }}
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ vars.DEPLOY_HOST }}
+          PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          USER_NAME: ${{ vars.DEPLOY_USER }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$SSH_KEY" ] && [ -n "$KNOWN_HOSTS" ] && [ -n "$USER_NAME" ] \
+            || { echo "Set DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS and DEPLOY_USER (scripts/deploy-hub.sh setup)"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -p "$PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes -o ServerAliveInterval=30 "$USER_NAME@$HOST" "$COMMIT"

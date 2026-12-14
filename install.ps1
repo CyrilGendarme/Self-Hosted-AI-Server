@@ -13,6 +13,8 @@ Options:
                               (CPU only), or not installed here
   -Model NAME                 Ollama model to pull (default qwen3:4b-instruct, ~2.5 GB); -NoPull to skip
   -ModelTier small|balanced|powerful  preset: qwen3:1.7b, qwen3:4b-instruct, or qwen3:14b
+  -ModelTier writer-small|writer      natural French and English writing: gemma4:e4b (~6.6 GB),
+                              or gemma4:26b (~18 GB; MoE, fast on a CPU with 24 GB+ of RAM)
   -ComfyUI | -NoComfyUI       install ComfyUI for images and video (default: yes)
   -Gpu cpu|nvidia|directml|amd|intel   PyTorch build for ComfyUI (default: detected)
   -Video                      also the AnimateDiff nodes and motion model (~1.8 GB)
@@ -33,7 +35,7 @@ param(
     [switch]$Yes,
     [ValidateSet("", "native", "docker", "skip")][string]$Ollama = "",
     [string]$Model = "",
-    [ValidateSet("", "small", "balanced", "powerful")][string]$ModelTier = "",
+    [ValidateSet("", "small", "balanced", "powerful", "writer-small", "writer")][string]$ModelTier = "",
     [switch]$NoPull,
     [switch]$ComfyUI,
     [switch]$NoComfyUI,
@@ -156,6 +158,8 @@ if ($ModelTier) {
         "small" { $Model = "qwen3:1.7b"; $modelSize = "~1.4 GB" }
         "balanced" { $Model = "qwen3:4b-instruct"; $modelSize = "~2.5 GB" }
         "powerful" { $Model = "qwen3:14b"; $modelSize = "~9.3 GB" }
+        "writer-small" { $Model = "gemma4:e4b"; $modelSize = "~6.6 GB" }
+        "writer" { $Model = "gemma4:26b"; $modelSize = "~18 GB" }
     }
 } else {
     if (-not $Model) { $Model = Get-EnvValue "JARVIS_OLLAMA_DEFAULT_MODEL" }
@@ -164,6 +168,8 @@ if ($ModelTier) {
         "qwen3:1.7b" { $modelSize = "~1.4 GB" }
         "qwen3:4b-instruct" { $modelSize = "~2.5 GB" }
         "qwen3:14b" { $modelSize = "~9.3 GB" }
+        "gemma4:e4b" { $modelSize = "~6.6 GB" }
+        "gemma4:26b" { $modelSize = "~18 GB" }
     }
 }
 $ollamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
