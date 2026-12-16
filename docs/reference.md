@@ -596,7 +596,15 @@ agent (process mode) sharing `qwen3:4b-instruct`:
    worker_password=<JARVIS_DB_WORKER_PASSWORD> < scripts/create-worker-db-role.sql`
 3. Storage: other servers write the jobs' files, so the hub needs S3 storage
    (`JARVIS_STORAGE_BACKEND=s3`, [R2-storage](#r2-storage-garage-for-the-outputs)); local storage
-   serves only workers on the hub machine.
+   serves only workers on the hub machine. The other servers never get the S3 key: their
+   workers run with `JARVIS_STORAGE_BACKEND=presigned`, and each dispatch of a job carries URLs
+   the hub signed for that job only: read its inputs (the uploaded file, a profile's references),
+   write under `jobs/<job id>/` (form upload, at most `JARVIS_S3_PRESIGN_MAX_BYTES`, 5 GiB).
+   They stay valid `JARVIS_S3_PRESIGN_TTL_S` (7 days, S3's maximum): a job waiting longer in its
+   queue fails, and a job dispatched again (its server lost) gets new ones. A server reaches the
+   S3 through its tunnel and keeps the signed host in the `Host` header. Join codes of an older
+   hub held the key: their workers no longer use it, but make new codes (`add-worker`) and
+   change the S3 key (Garage: `garage key create`, then the `JARVIS_S3_*` of `.env`) to retire it.
 4. `docker compose up -d`. `GET /api/v1/fleet` shows the hub's version and no server yet:
    every job answers 503 until an agent offers it.
 5. The hub machine as an AI server too: `fleet/examples/hub.toml` (its own `.env`, Docker workers

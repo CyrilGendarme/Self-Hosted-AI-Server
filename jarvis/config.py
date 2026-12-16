@@ -55,7 +55,8 @@ class Settings(BaseSettings):
     piper_voices_dir: Path = Path("/models/piper")
     piper_default_voice: str = "en_US-lessac-medium"
 
-    # Storage of generated files: "local" (a folder) or "s3" (R2-storage / Garage, any S3)
+    # Storage of generated files: "local" (a folder) or "s3" (R2-storage / Garage, any S3);
+    # "presigned" on a fleet's AI servers (URLs signed by the hub for each job)
     storage_backend: str = "local"
     storage_local_root: Path = Path("/data/outputs")
     s3_endpoint_url: str = "http://r2s-garage:3900"
@@ -63,6 +64,9 @@ class Settings(BaseSettings):
     s3_bucket: str = "jarvis-outputs"
     s3_access_key_id: str = ""
     s3_secret_access_key: str = ""
+    # Fleet: the AI servers get no S3 key, only URLs signed per job ("presigned" backend there)
+    s3_presign_ttl_s: int = 7 * 24 * 3600   # a job may wait that long in its queue (S3's maximum)
+    s3_presign_max_bytes: int = 5 * 1024 ** 3   # per file written by a job (S3's form upload maximum)
 
     # Limits
     max_upload_bytes: int = 200 * 1024 * 1024

@@ -28,7 +28,7 @@ from sqlalchemy.orm import lazyload
 
 from jarvis.db import Job, JobKind, JobStatus, get_sessionmaker, init_db, utcnow
 from jarvis.engines import EngineError
-from jarvis.storage import file_url, get_storage
+from jarvis.storage import file_url, get_storage, job_grants, job_grants_for
 
 log = logging.getLogger("jarvis.worker")
 
@@ -50,8 +50,19 @@ def enqueue(job: Job) -> str:
     eager mode the task runs inside this call)."""
     from jarvis.fleet import queue_for
 
-    res = run_job.apply_async(args=[job.id, job.lease_token], queue=queue_for(job.kind, job.params or {}))
+    kwargs = {}
+    if settings.fleet:  # the AI servers hold no S3 key: this job's own signed URLs (None: not S3)
+        kwargs["grants"] = job_grants_for(job.id, input_keys(job.params or {}))
+    res = run_job.apply_async(args=[job.id, job.lease_token], kwargs=kwargs, queue=queue_for(job.kind, job.params or {}))
     return res.id
+
+
+def input_keys(p: dict) -> list[str]:
+    """The stored files a job reads: the edited image or the audio, a profile's references."""
+    keys = list((p.get("input_keys") or {}).values())
+    if p.get("input_key"):
+        keys.append(p["input_key"])
+    return sorted(set(keys))
 
 
 def node_name() -> str:
@@ -324,7 +335,8 @@ class _Heartbeat(threading.Thread):
 
 
 @celery_app.task(name="jarvis.run_job", bind=True)
-def run_job(self, job_id: str, token: str | None = None) -> str:
+def run_job(self, job_id: str, token: str | None = None, grants: dict | None = None) -> str:
+    job_grants.set(grants)  # a fleet server's access to the storage for this job (storage.py)
     ctx = JobContext(job_id, token)
     try:
         job = ctx.load()

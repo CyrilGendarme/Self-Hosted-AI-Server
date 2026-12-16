@@ -140,12 +140,22 @@ def with_netloc(url: str, host: str, port: int | str, user: str | None = None, p
     return urlunsplit((parts.scheme, f"{auth}{host}:{port}", parts.path, parts.query, parts.fragment))
 
 
-def worker_env_from_hub(hub_env: dict) -> tuple[dict, list, list]:
+def presigned_storage(env: dict) -> dict:
+    """The env of a server of another machine: S3 through URLs the hub signs for each job, no key."""
+    if env.get("JARVIS_STORAGE_BACKEND") != "s3":
+        return env
+    env = {k: v for k, v in env.items() if k not in ("JARVIS_S3_ACCESS_KEY_ID", "JARVIS_S3_SECRET_ACCESS_KEY")}
+    env["JARVIS_STORAGE_BACKEND"] = "presigned"
+    return env
+
+
+def worker_env_from_hub(hub_env: dict, presigned: bool = False) -> tuple[dict, list, list]:
     """
     (env, dropped keys, warnings) of the fleet's workers from the hub's .env: allowed keys, the
     database and Redis as the workers' restricted users when set up (JARVIS_DB_WORKER_PASSWORD:
     scripts/create-worker-db-role.sql; JARVIS_REDIS_WORKER_PASSWORD: compose.fleet.yaml).
-    Hosts are the hub's compose services; a tunnel's agent rewrites them.
+    Hosts are the hub's compose services; a tunnel's agent rewrites them. presigned: for the
+    servers of other machines, without the S3 key (presigned_storage).
     """
     env = {k: v for k, v in hub_env.items() if k in WORKER_ENV_ALLOWED}
     dropped = sorted(k for k in hub_env if k not in WORKER_ENV_ALLOWED)
@@ -171,6 +181,8 @@ def worker_env_from_hub(hub_env: dict) -> tuple[dict, list, list]:
         warnings.append("storage is local: only workers on the hub machine can write the jobs' files "
                         "(other servers need JARVIS_STORAGE_BACKEND=s3, docs/reference.md 'Fleet')")
     env["JARVIS_FLEET"] = "true"
+    if presigned:
+        env = presigned_storage(env)
     return env, dropped, warnings
 
 
@@ -894,8 +906,8 @@ class Agent:
             self.hub_env, _, warnings = worker_env_from_hub(raw)
             for warning in warnings:
                 log(f"note: {warning}")
-        else:
-            self.hub_env = raw
+        else:  # a join code of an older hub may hold the S3 key: its workers don't use it
+            self.hub_env = presigned_storage(raw)
         self.env_hash = hashlib.sha256(json.dumps(
             [self.worker_env_base(), config.tunnel, self.backend.mode], sort_keys=True, default=str
         ).encode()).hexdigest()[:12]
@@ -1384,7 +1396,7 @@ def host_keys(host: str, port: int, ssh_dir: Path = Path("/etc/ssh")) -> list[st
 
 def s3_through_tunnel(env: dict) -> bool:
     """The workers' S3 endpoint is a compose service of the hub (no dot: garage, r2s-garage): through the tunnel."""
-    if env.get("JARVIS_STORAGE_BACKEND") != "s3":
+    if env.get("JARVIS_STORAGE_BACKEND") not in ("s3", "presigned"):
         return False
     host = urlsplit(env.get("JARVIS_S3_ENDPOINT_URL", "")).hostname or ""
     return "." not in host or host in ("127.0.0.1", "localhost")
@@ -1395,7 +1407,7 @@ def command_join_code(args) -> int:
         print("--name: letters, digits, '.', '_', '-' only", file=sys.stderr)
         return 1
     hub_env = read_env_file(Path(os.path.expanduser(args.hub_env)))
-    env, _, warnings = worker_env_from_hub(hub_env)
+    env, _, warnings = worker_env_from_hub(hub_env, presigned=True)
     blocking = [w for w in warnings if "credentials" in w or "administration" in w or "storage is local" in w]
     if blocking:
         print("\n".join(blocking), file=sys.stderr)

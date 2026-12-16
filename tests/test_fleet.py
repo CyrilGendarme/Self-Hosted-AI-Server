@@ -114,11 +114,12 @@ def test_job_goes_to_its_model_queue(client, auth, fleet_on, monkeypatch):
     publish_node(fleet_on, "gpu-1", ["llm.qwen3_14b"])
     sent = []
     monkeypatch.setattr(worker.run_job, "apply_async",
-                        lambda args, queue: sent.append((args, queue)) or type("R", (), {"id": "t1"})())
+                        lambda args, kwargs, queue: sent.append((args, kwargs, queue)) or type("R", (), {"id": "t1"})())
     r = client.post("/api/v1/chat", json={"prompt": "Hi", "model": "qwen3:14b", "async": True}, headers=auth)
     assert r.status_code == 200, r.text
-    (job_id, token), queue = sent[0]
+    (job_id, token), kwargs, queue = sent[0]
     assert queue == "llm.qwen3_14b" and job_id == r.json()["id"] and len(token) == 36
+    assert kwargs == {"grants": None}   # local storage here: nothing to sign
 
 
 # ---------------------------------------------------------------- leases
@@ -307,6 +308,9 @@ def test_join_code_round_trip(node, tmp_path, capsys, monkeypatch):
     assert made["authorized_line"].startswith('restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:16379"')
     assert made["authorized_line"].endswith(" jarvis-node-gpu-1") and "PRIVATE" not in made["authorized_line"]
     assert "owner" not in json.dumps(node.decode_join(made["code"]))  # restricted users only
+    worker_env = node.decode_join(made["code"])["worker_env"]
+    assert worker_env["JARVIS_STORAGE_BACKEND"] == "presigned"   # no S3 key: URLs signed per job
+    assert "JARVIS_S3_ACCESS_KEY_ID" not in worker_env and "JARVIS_S3_SECRET_ACCESS_KEY" not in worker_env
 
     state = tmp_path / "state"
     args = _join_args(node, code=made["code"], state_dir=str(state), llm="qwen3:14b", llm_max=2,
@@ -328,7 +332,14 @@ def test_join_code_round_trip(node, tmp_path, capsys, monkeypatch):
     env = node.Agent(config).worker_env_base()
     assert env["JARVIS_DATABASE_URL"] == "postgresql+psycopg://jarvis_worker:dbw@127.0.0.1:15432/jarvis"
     assert env["JARVIS_S3_ENDPOINT_URL"] == "http://127.0.0.1:13900"
+    assert env["JARVIS_STORAGE_BACKEND"] == "presigned"
     assert env["JARVIS_OLLAMA_URL"] == "http://172.17.0.1:11434"
+
+    # A join code of an older hub held the S3 key: the workers don't get it
+    (state / "worker.env").write_text((state / "worker.env").read_text().replace(
+        "JARVIS_STORAGE_BACKEND=presigned", "JARVIS_STORAGE_BACKEND=s3") + "JARVIS_S3_SECRET_ACCESS_KEY=s\n")
+    env = node.Agent(node.Config(Path(out["config"]))).worker_env_base()
+    assert env["JARVIS_STORAGE_BACKEND"] == "presigned" and "JARVIS_S3_SECRET_ACCESS_KEY" not in env
 
     # Run again with another offer: the config changes, the previous one is kept
     assert node.command_join(_join_args(node, code=made["code"], state_dir=str(state), stt=True)) == 0
