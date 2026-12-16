@@ -1445,6 +1445,25 @@ def names(value: str | None) -> list[str]:
     return [v.strip() for v in (value or "").split(",") if v.strip()]
 
 
+def port_free(port: int) -> bool:
+    """Nothing listens on 127.0.0.1:port (a tunnel can open its local end there)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def local_port(preferred: int, taken: set) -> int:
+    """preferred when free here, else preferred + 10000, + 10001, ...; added to taken."""
+    for port in [preferred, *range(preferred + 10000, preferred + 10100)]:
+        if port < 65536 and port not in taken and port_free(port):
+            taken.add(port)
+            return port
+    raise RuntimeError(f"no free local port near {preferred} for the tunnel")
+
+
 def command_join(args) -> int:
     code = Path(os.path.expanduser(args.code_file)).read_text() if args.code_file else args.code
     if not code:
@@ -1489,11 +1508,15 @@ def command_join(args) -> int:
             os.kill(pid, signal.SIGTERM)
         tunnel_pid.unlink()
 
+    # Local ends of the tunnel: the usual ports, or free ones when this machine already uses them
+    # (a hub of its own on it publishes 16379 and 15432: the workers would reach that one instead)
+    taken: set[int] = set()
     tunnel = {"target": f"{payload['user']}@{payload['hub']}", "port": int(payload["port"]),
               "key": str(state / "tunnel_key"), "known_hosts": str(state / "known_hosts"),
-              "redis_port": FLEET_PORTS["redis"], "postgres_port": FLEET_PORTS["postgres"]}
+              "redis_port": local_port(FLEET_PORTS["redis"], taken),
+              "postgres_port": local_port(FLEET_PORTS["postgres"], taken)}
     if payload.get("s3_tunnel"):
-        tunnel.update(s3_port=13900, remote_s3=f"127.0.0.1:{int(payload['s3_tunnel'])}")
+        tunnel.update(s3_port=local_port(13900, taken), remote_s3=f"127.0.0.1:{int(payload['s3_tunnel'])}")
     config = {
         "node": {"name": payload["name"], "mode": args.mode, "repository": str(Path(args.repository).resolve()),
                  "state_dir": str(state), "hub_env": str(state / "worker.env"), "idle_stop_s": 600,

@@ -289,8 +289,9 @@ def _join_args(node, **kw):
     return argparse.Namespace(**base)
 
 
-def test_join_code_round_trip(node, tmp_path, capsys):
+def test_join_code_round_trip(node, tmp_path, capsys, monkeypatch):
     """A join code made on the hub sets a server up: key, pinned host key, worker env, its capabilities."""
+    monkeypatch.setattr(node, "port_free", lambda port: True)   # as on a machine without a hub
     ssh = tmp_path / "ssh"
     ssh.mkdir()
     (ssh / "ssh_host_rsa_key.pub").write_text("ssh-rsa AAAArsa root@hub\n")
@@ -471,3 +472,29 @@ def test_agent_engine_down_offers_nothing(agent, node, monkeypatch):
     agent.redis.data[node.HUB_KEY] = json.dumps({"version": "v1"})
     state = agent.tick()
     assert state["queues"] == ["comfy.qwen21"] and state["engines"]["ollama"]["online"] is False
+
+
+def test_join_tunnel_ports_avoid_a_local_hub(node, tmp_path, capsys, monkeypatch):
+    """On a machine that runs a hub too (16379, 15432 taken), the tunnel opens on free ports instead."""
+    monkeypatch.setattr(node, "port_free", lambda port: port not in (16379, 15432))
+    ssh = tmp_path / "ssh"
+    ssh.mkdir()
+    (ssh / "ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAed root@hub\n")
+    hub_env = tmp_path / ".env"
+    hub_env.write_text("JARVIS_DATABASE_URL=postgresql+psycopg://jarvis:owner@db:5432/jarvis\n"
+                       "JARVIS_REDIS_URL=redis://redis:6379/0\n"
+                       "JARVIS_DB_WORKER_PASSWORD=dbw\nJARVIS_REDIS_PASSWORD=admin\nJARVIS_REDIS_WORKER_PASSWORD=rw\n"
+                       "JARVIS_STORAGE_BACKEND=s3\nJARVIS_S3_ENDPOINT_URL=http://garage:3900\n"
+                       "JARVIS_S3_ACCESS_KEY_ID=k\nJARVIS_S3_SECRET_ACCESS_KEY=s\n")
+    assert node.command_join_code(_join_args(node, name="laptop", hub_host="hub", hub_env=str(hub_env),
+                                             ssh_dir=str(ssh))) == 0
+    made = json.loads(capsys.readouterr().out)
+    state = tmp_path / "state"
+    assert node.command_join(_join_args(node, code=made["code"], state_dir=str(state), llm="qwen3:4b")) == 0
+    config = node.Config(Path(json.loads(capsys.readouterr().out)["config"]))
+    assert (config.tunnel["redis_port"], config.tunnel["postgres_port"]) == (26379, 25432)
+    assert config.tunnel["s3_port"] == 13900   # free: kept
+    cmd = node.tunnel_command(config.tunnel)
+    assert "127.0.0.1:26379:127.0.0.1:16379" in cmd and "127.0.0.1:25432:127.0.0.1:15432" in cmd
+    env = node.Agent(config).worker_env_base()
+    assert "@127.0.0.1:25432/" in env["JARVIS_DATABASE_URL"] and "@127.0.0.1:26379/" in env["JARVIS_REDIS_URL"]

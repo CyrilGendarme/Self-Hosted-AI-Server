@@ -45,9 +45,9 @@ json_get() { python3 -c 'import json,sys; v=json.load(sys.stdin); [v:=v[k] for k
 cron_line() { echo "*/5 * * * * python3 $AGENT ensure -c $1 >/dev/null 2>&1"; }
 cron_set() {
   command -v crontab >/dev/null || { warn "crontab not found: start the agent at boot yourself: $(cron_line "$1")"; return; }
-  (crontab -l 2>/dev/null | grep -vF "$AGENT ensure"; cron_line "$1") | crontab -
+  ({ crontab -l 2>/dev/null | grep -vF "$AGENT ensure" || true; }; cron_line "$1") | crontab -   # no crontab yet: grep fails
 }
-cron_remove() { command -v crontab >/dev/null && (crontab -l 2>/dev/null | grep -vF "$AGENT ensure") | crontab - || true; }
+cron_remove() { command -v crontab >/dev/null && { crontab -l 2>/dev/null | grep -vF "$AGENT ensure" || true; } | crontab - || true; }
 
 cmd_install() {
   local code="" code_file="" llm="" llm_max=1 ollama=native images="" video=0 storyboard=0 gpu="" comfy_max=1

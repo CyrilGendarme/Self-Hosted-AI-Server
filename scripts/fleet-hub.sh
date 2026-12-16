@@ -129,7 +129,7 @@ EOF
 cron_ensure() {
   local line="*/5 * * * * python3 $AGENT ensure -c $1 >/dev/null 2>&1"
   if command -v crontab >/dev/null; then
-    (crontab -l 2>/dev/null | grep -vF "ensure -c $1"; echo "$line") | crontab -
+    ({ crontab -l 2>/dev/null | grep -vF "ensure -c $1" || true; }; echo "$line") | crontab -
     info "cron: the agent is started again within 5 minutes after a reboot or a crash"
   else warn "crontab not found: start the agent at boot yourself: $line"; fi
 }
