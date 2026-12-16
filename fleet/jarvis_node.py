@@ -1590,10 +1590,10 @@ def command_join(args) -> int:
     def secret(path: Path, text: str) -> None:
         path.touch(mode=0o600)
         os.chmod(path, 0o600)
-        path.write_text(text)
+        path.write_text(text, newline="\n")   # Windows: OpenSSH reads no CRLF key
 
     secret(state / "tunnel_key", payload["key"] if payload["key"].endswith("\n") else payload["key"] + "\n")
-    (state / "known_hosts").write_text("\n".join(payload["known_hosts"]) + "\n")
+    (state / "known_hosts").write_text("\n".join(payload["known_hosts"]) + "\n", newline="\n")
     secret(state / "worker.env", f"# Hub {payload['hub']}: from the join code of {payload['name']}\n"
            + "".join(f"{k}={v}\n" for k, v in payload["worker_env"].items()))
     # Another hub, or a new key: the old tunnel goes (the agent starts the new one)
