@@ -1,0 +1,12 @@
+# Windows only: what api.lock / audio.lock (resolved on Linux) leave out because their markers
+# only ask for it on Windows. Workers in process mode on Windows install it with them
+# (fleet/jarvis_node.py); uvloop, Linux/macOS only, is left out there.
+colorama==0.4.6 \
+    --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+    # via click, tqdm, loguru
+tzdata==2026.6 \
+    --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec
+    # via kombu
+win32-setctime==1.2.1 \
+    --hash=sha256:a9edc685b35414bec69392c866ed82456ad125ac4a6a4b703ec1d8b462d4f477
+    # via loguru

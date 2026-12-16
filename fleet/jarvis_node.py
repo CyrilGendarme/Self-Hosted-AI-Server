@@ -71,6 +71,13 @@ SNAPSHOT_ITEMS = ("jarvis", "workflows", "requirements", "Dockerfile")
 SNAPSHOT_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "static")
 # ComfyUI nodes whose file choices are inputs, not installed models (checked by the job itself)
 NOT_MODEL_LOADERS = {"LoadImage", "LoadImageMask", "VHS_LoadVideo", "VHS_LoadAudio"}
+WINDOWS = os.name == "nt"
+# Windows: what a process needs of the environment to start at all (sockets, temp files, the user)
+WINDOWS_ENV = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "USERNAME",
+               "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
+               "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
+# Windows: packages of the Linux-resolved locks that do not exist there
+WINDOWS_SKIP = {"uvloop"}
 
 # What workers of other servers get of the hub's .env: an allow-list (anything added to the .env
 # later stays off the workers until listed here). Never: the database owner's password, the
@@ -441,7 +448,45 @@ def comfy_device(url: str) -> str | None:
 # region Processes
 
 
+_cmdlines: dict = {}
+
+
+def _win_process(pid: int):
+    """Windows: (alive, creation time) of a process, without touching it (os.kill(pid, 0) there
+    terminates it)."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False, 0
+    try:
+        code, times = wintypes.DWORD(), [wintypes.FILETIME() for _ in range(4)]
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
+            return False, 0
+        kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times))
+        return True, (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _win_cmdline(pid: int) -> str:
+    alive, created = _win_process(pid)
+    if not alive:
+        return ""
+    if (pid, created) not in _cmdlines:   # a PID reused by another process: another creation time
+        out = run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                   f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"], 60)
+        _cmdlines[(pid, created)] = out.stdout
+    return _cmdlines[(pid, created)]
+
+
 def pid_alive(pid: int, marker: str) -> bool:
+    if not pid or pid < 0:
+        return False
+    if WINDOWS:
+        return marker in _win_cmdline(pid)
     try:
         os.kill(pid, 0)
     except (OSError, ValueError):
@@ -456,12 +501,49 @@ def pid_alive(pid: int, marker: str) -> bool:
 def start_detached(args: list, log_path: Path, env: dict = None, cwd: str = None) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "ab") as out:
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                   env=env, cwd=cwd, start_new_session=True)
-    return process.pid
+        if not WINDOWS:
+            process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                       env=env, cwd=cwd, start_new_session=True)
+            return process.pid
+        # Its own hidden console (Ctrl-C reaches it there: stop_process), outliving the caller's
+        # job (a terminal, the task scheduler) where the job allows it
+        flags = subprocess.CREATE_NO_WINDOW
+        for extra in (0x01000000, 0):   # CREATE_BREAKAWAY_FROM_JOB
+            try:
+                process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                           env=env, cwd=cwd, creationflags=flags | extra)
+                return process.pid
+            except PermissionError:
+                if not extra:
+                    raise
+    raise AssertionError("unreachable")
+
+
+# Windows: a process started by one that ignores Ctrl-C ignores it too (the attribute is
+# inherited); the agent and its workers accept it again, it is how they are stopped
+ACCEPT_CTRL_C = "import ctypes; ctypes.windll.kernel32.SetConsoleCtrlHandler(None, 0)"
+CELERY_WINDOWS = ACCEPT_CTRL_C + "; import sys; from celery.__main__ import main; sys.argv[0] = 'celery'; sys.exit(main())"
+
+
+def stop_process(pid: int, force: bool = False) -> None:
+    """SIGTERM (a warm shutdown: the running job finishes) or SIGKILL. Windows: Ctrl-C in the
+    process's console (Python: SIGINT, the same warm shutdown), or the whole tree killed."""
+    if not WINDOWS:
+        os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+        return
+    if not force:
+        code = ("import ctypes, sys; k = ctypes.WinDLL('kernel32'); k.FreeConsole(); "
+                "ok = k.AttachConsole(int(sys.argv[1])) and k.SetConsoleCtrlHandler(None, 1) "
+                "and k.GenerateConsoleCtrlEvent(0, 0); sys.exit(0 if ok else 1)")
+        if run([sys.executable, "-c", code, str(pid)], 30).returncode == 0:
+            return
+        log(f"pid {pid}: no console to interrupt: killed")
+    run(["taskkill", "/T", "/F", "/PID", str(pid)], 60)
 
 
 def run(args: list, timeout: float = None, **kwargs) -> subprocess.CompletedProcess:
+    if WINDOWS:
+        kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)  # no console window flashing
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kwargs)
 
 
@@ -621,9 +703,11 @@ class Backend:
     def request_stop(self, worker: dict, force: bool = False) -> None:
         raise NotImplementedError
 
-    def celery_args(self, unit: Unit, tag: str) -> list:
+    def celery_args(self, unit: Unit, tag: str, windows: bool = False) -> list:
+        # Windows processes: no prefork pool (nor its autoscaling) there, threads instead
+        pool = ["--pool", "threads", "--concurrency", str(unit.max)] if windows else ["--autoscale", f"{unit.max},{unit.min}"]
         return ["-A", "jarvis.worker", "worker", "-Q", ",".join(unit.queues),
-                "-n", unit.node(self.config.name, tag), "--autoscale", f"{unit.max},{unit.min}",
+                "-n", unit.node(self.config.name, tag), *pool,
                 "--loglevel", os.getenv("JARVIS_NODE_LOGLEVEL", "info")]
 
     def model_paths(self) -> dict:
@@ -644,10 +728,31 @@ class ProcessBackend(Backend):
         self.venv = config.state_dir / "venv"
         self.run_dir = config.state_dir / "run" / "workers"
         self.python = config.process.get("python") or sys.executable
+        self.bin = self.venv / ("Scripts" if WINDOWS else "bin")
 
     def _locks(self, unit: Unit, snapshot: dict) -> list[Path]:
         names = ["api.lock"] + (["audio.lock"] if unit.target == "audio" else [])
+        if WINDOWS and (snapshot["path"] / "requirements" / "windows-extra.lock").exists():
+            names.append("windows-extra.lock")
         return [snapshot["path"] / "requirements" / n for n in names]
+
+    def _installable(self, lock: Path) -> Path:
+        """The lock as pip installs it here: Windows, without its packages that don't exist there."""
+        if not WINDOWS:
+            return lock
+        kept, skip = [], False
+        for line in lock.read_text(encoding="utf-8").splitlines(keepends=True):
+            name = re.match(r"([A-Za-z0-9_.-]+)\s*(==|@)", line)
+            if name:
+                skip = name.group(1).lower().replace("_", "-") in WINDOWS_SKIP
+            elif line.strip() and not line[:1].isspace():
+                skip = False
+            if not skip:
+                kept.append(line)
+        filtered = self.venv / "locks" / lock.name
+        filtered.parent.mkdir(parents=True, exist_ok=True)
+        filtered.write_text("".join(kept), encoding="utf-8")
+        return filtered
 
     def build_key(self, unit, snapshot):
         return "venv:" + ",".join(files_hash(p) for p in self._locks(unit, snapshot))
@@ -673,7 +778,8 @@ class ProcessBackend(Backend):
             if stamp.exists() and stamp.read_text() == files_hash(lock):
                 continue
             log(f"dependencies: {lock.name} (in the background)")
-            installed = run([str(self.venv / "bin" / "pip"), "install", "--quiet", "--require-hashes", "-r", str(lock)], 3600)
+            installed = run([str(self.bin / "python"), "-m", "pip", "install", "--quiet", "--require-hashes",
+                             "-r", str(self._installable(lock))], 3600)
             if installed.returncode != 0:
                 raise RuntimeError("dependencies not installable here: " + installed.stderr.strip()[-300:])
             stamp.write_text(files_hash(lock))
@@ -697,12 +803,14 @@ class ProcessBackend(Backend):
 
     def start(self, unit, snapshot, version, env, env_hash, tag):
         node = unit.node(self.config.name, tag)
-        env = {**env, "PYTHONPATH": str(snapshot["path"]), "HOME": os.environ.get("HOME", str(Path.home())),
-               "PATH": f"{self.venv / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        system = {k: os.environ[k] for k in WINDOWS_ENV if WINDOWS and k in os.environ}
+        env = {**system, **env, "PYTHONPATH": str(snapshot["path"]), "HOME": os.environ.get("HOME", str(Path.home())),
+               "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
                "JARVIS_WORKFLOWS_DIR": str(snapshot["path"] / "workflows"),
                "JARVIS_STORAGE_LOCAL_ROOT": env.get("JARVIS_STORAGE_LOCAL_ROOT") or str(self.config.repository / "data" / "outputs")}
         worker_id = f"{unit.label}-{tag}"
-        pid = start_detached([str(self.venv / "bin" / "celery"), *self.celery_args(unit, tag)],
+        command = [str(self.bin / "python"), "-c", CELERY_WINDOWS] if WINDOWS else [str(self.bin / "celery")]
+        pid = start_detached([*command, *self.celery_args(unit, tag, windows=WINDOWS)],
                              self.config.state_dir / "logs" / f"{unit.label}.log", env=env, cwd=str(snapshot["path"]))
         self.run_dir.mkdir(parents=True, exist_ok=True)
         (self.run_dir / f"{worker_id}.json").write_text(json.dumps({
@@ -713,7 +821,7 @@ class ProcessBackend(Backend):
         path = self.run_dir / f"{worker['id']}.json"
         if not path.exists() or not pid_alive(worker["pid"], f"-n {worker['node']}"):
             return
-        os.kill(worker["pid"], signal.SIGKILL if force else signal.SIGTERM)  # TERM: warm shutdown
+        stop_process(worker["pid"], force)  # not forced: a warm shutdown
         info = json.loads(path.read_text())
         info["stopping_since"] = info.get("stopping_since") or now_iso()
         path.write_text(json.dumps(info))
@@ -1179,7 +1287,9 @@ class Agent:
             self.stopping = True
 
         signal.signal(signal.SIGTERM, stop)
-        signal.signal(signal.SIGINT, stop)
+        signal.signal(signal.SIGINT, stop)   # Windows: how stop_process stops it
+        if WINDOWS:
+            signal.signal(signal.SIGBREAK, stop)
         log(f"agent of {self.config.name} ({self.backend.mode}): {', '.join(self.units)}")
         while True:
             try:
@@ -1228,7 +1338,10 @@ def command_ensure(config: Config, config_path: Path) -> int:
     if pidfile.exists() and pid_alive(int(pidfile.read_text()), "jarvis_node.py"):
         return 0
     rotate_logs(config.state_dir / "logs", config.log_max_mb)
-    pid = start_detached([sys.executable, str(Path(__file__).resolve()), "run", "-c", str(config_path)],
+    python = sys.executable
+    if WINDOWS and Path(python).name.lower() == "pythonw.exe":   # the scheduled task's: no console to stop it with
+        python = str(Path(python).with_name("python.exe"))
+    pid = start_detached([python, str(Path(__file__).resolve()), "run", "-c", str(config_path)],
                          config.state_dir / "logs" / "agent.log")
     pidfile.write_text(str(pid))
     print(f"agent started (pid {pid}, logs {config.state_dir / 'logs' / 'agent.log'})")
@@ -1241,7 +1354,7 @@ def command_stop(config: Config) -> int:
         print("agent not running")
         return 0
     pid = int(pidfile.read_text())
-    os.kill(pid, signal.SIGTERM)
+    stop_process(pid)
     print(f"stopping (running jobs finish first, up to {int(config.stop_timeout_s)}s)...")
     deadline = time.time() + config.stop_timeout_s + 60
     while time.time() < deadline and pid_alive(pid, "jarvis_node.py"):
@@ -1486,7 +1599,7 @@ def command_join(args) -> int:
     if tunnel_pid.exists():
         pid = int(tunnel_pid.read_text() or 0)
         if pid_alive(pid, str(state / "tunnel_key")):
-            os.kill(pid, signal.SIGTERM)
+            stop_process(pid, force=True)
         tunnel_pid.unlink()
 
     tunnel = {"target": f"{payload['user']}@{payload['hub']}", "port": int(payload["port"]),
@@ -1502,12 +1615,14 @@ def command_join(args) -> int:
         "engines": {"ollama_url": args.ollama_url, "comfyui_url": args.comfyui_url},
         "capabilities": capabilities,
     }
+    if getattr(args, "python", None):
+        config["process"] = {"python": args.python}
     has_toml = importlib.util.find_spec("tomllib") is not None
     path = state / ("jarvis_node.toml" if has_toml else "jarvis_node.json")   # 3.10: no TOML reader
     if path.exists():
         shutil.copy2(path, path.with_name(path.name + ".bak"))
     write_config(path, config, f"Server {payload['name']} of the hub {payload['hub']}: written by "
-                 "scripts/fleet-worker.sh (fleet/jarvis_node.py join).\nRun it again to change it; "
+                 "scripts/fleet-worker.sh / .ps1 (fleet/jarvis_node.py join).\nRun it again to change it; "
                  "the previous version is kept as .bak.")
     print(json.dumps({"config": str(path), "name": payload["name"], "hub": payload["hub"],
                       "worker_env": {k: payload["worker_env"].get(k, "") for k in (
@@ -1539,6 +1654,7 @@ def main() -> int:
     parser.add_argument("--raw", action="store_true", help="join: also raw ComfyUI workflows (admin keys)")
     parser.add_argument("--tts", action="store_true", help="join: offer text to speech")
     parser.add_argument("--stt", action="store_true", help="join: offer speech to text")
+    parser.add_argument("--python", help="join: the Python of process-mode workers' virtualenv (default: this one)")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434", help="join: this server's Ollama")
     parser.add_argument("--comfyui-url", default="http://127.0.0.1:8188", help="join: this server's ComfyUI")
     parser.add_argument("--allow-owner-credentials", action="store_true",
@@ -1568,6 +1684,9 @@ def main() -> int:
             print("an agent already runs for this state_dir", file=sys.stderr)
             return 1
         pidfile.write_text(str(os.getpid()))
+        if WINDOWS:   # Ctrl-C stops it (stop_process), whoever started it
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(None, 0)
         Agent(config).run()
         return 0
     return {"ensure": lambda: command_ensure(config, config_path), "stop": lambda: command_stop(config),
