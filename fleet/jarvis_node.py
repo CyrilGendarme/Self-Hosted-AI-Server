@@ -778,8 +778,10 @@ class ProcessBackend(Backend):
             if stamp.exists() and stamp.read_text() == files_hash(lock):
                 continue
             log(f"dependencies: {lock.name} (in the background)")
+            # Windows: its extra lock along with each lock (what that lock's packages need there)
+            extra = [f for f in self._locks(unit, snapshot) if f.name == "windows-extra.lock" and f != lock]
             installed = run([str(self.bin / "python"), "-m", "pip", "install", "--quiet", "--require-hashes",
-                             "-r", str(self._installable(lock))], 3600)
+                             *(a for f in [lock, *extra] for a in ("-r", str(self._installable(f))))], 3600)
             if installed.returncode != 0:
                 raise RuntimeError("dependencies not installable here: " + installed.stderr.strip()[-300:])
             stamp.write_text(files_hash(lock))
