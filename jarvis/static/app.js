@@ -311,6 +311,35 @@
     }
   }
 
+  // The fleet as cards: one per AI server (admin keys), or what the fleet offers (other keys)
+  function fleetEntries(fleet, engines) {
+    const entries = [];
+    if (fleet.nodes) {
+      for (const node of fleet.nodes) {
+        const caps = node.capabilities || {};
+        const lines = [node.version_ok === false
+          ? `Online · version ${node.version || "?"} ≠ hub ${fleet.hub_version || "?"} (not used)`
+          : `Online · ${node.mode || ""}${node.tunnel === false ? " · tunnel down" : ""}`];
+        if (caps.llm?.length) lines.push(`Chat: ${caps.llm.join(", ")}`);
+        if (caps.comfy?.length) lines.push(`Images/video: ${caps.comfy.join(", ")}`);
+        const speech = ["tts", "stt"].filter((c) => caps[c] && (caps[c] === true || caps[c].length !== 0));
+        if (speech.length) lines.push(`Speech: ${speech.map((c) => c === "tts" ? "text to speech" : "speech to text").join(", ")}`);
+        const units = Object.entries(node.units || {});
+        const busy = units.reduce((n, [, u]) => n + (u.busy || 0), 0);
+        const max = units.reduce((n, [, u]) => n + (u.max || 0), 0);
+        const pending = units.reduce((n, [, u]) => n + (u.pending || 0), 0);
+        lines.push(`Jobs: ${busy}/${max} running${pending ? ` · ${pending} waiting` : ""}`);
+        entries.push([`Server ${node.name}`, lines.join("\n")]);
+      }
+      if (!fleet.nodes.length) entries.push(["AI servers", "None online: jobs wait until a server joins"]);
+    } else {
+      const offered = Object.entries(fleet.queues || {}).filter(([, q]) => q.available).map(([q]) => q);
+      entries.push(["Fleet offers", offered.join(", ") || "nothing online"]);
+    }
+    entries.push(["Storage", engines.storage || "Unknown"]);
+    return entries;
+  }
+
   async function refreshStatus() {
     try {
       const health = await api("/health");
@@ -320,9 +349,11 @@
         statusGrid.replaceChildren();
         return;
       }
-      const data = await api("/api/v1/engines");
+      const [data, fleet] = await Promise.all([api("/api/v1/engines"), api("/api/v1/fleet").catch(() => null)]);
       statusGrid.replaceChildren();
-      const entries = [
+      // Fleet mode: the AI servers subscribed to this hub and what each offers; the engines of the
+      // hub machine itself matter only when it runs AI work too
+      const entries = fleet?.fleet ? fleetEntries(fleet, data) : [
         ["Ollama", data.ollama?.online ? "Online" : "Offline"],
         ["ComfyUI", data.comfyui?.online ? "Online" : "Offline"],
         ["Workers", `${data.workers?.count || 0} connected · ${(data.workers?.queues || []).join(", ") || "no queues"}`],

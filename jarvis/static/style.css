@@ -70,7 +70,7 @@ small, .muted { color: var(--muted); }
   border-radius: 8px; background: #141a17;
 }
 .engine strong { display: block; text-transform: capitalize; }
-.engine span { color: var(--muted); font-size: 12px; }
+.engine span { color: var(--muted); font-size: 12px; white-space: pre-line; overflow-wrap: anywhere; }
 .workspace { margin: 18px 0 50px; overflow: hidden; }
 .tabs { display: flex; gap: 4px; overflow-x: auto; padding: 10px 12px; border-bottom: 1px solid var(--border); }
 .tab { flex: 0 0 auto; border: 0; background: transparent; color: var(--muted); }

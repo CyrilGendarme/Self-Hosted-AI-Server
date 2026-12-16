@@ -1,0 +1,26 @@
+{
+  // The test UI of this clone (jarvis/static) in front of a JARVIS server: scripts/ui-dev.py.
+  // The server comes from .env (JARVIS_UI_SSH, JARVIS_UI_SSH_KEY; or JARVIS_UI_API), kept out of git.
+  // Linux, macOS, Windows; needs the Python extension (debugpy) and an OpenSSH client.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Test UI on the fleet server",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/scripts/ui-dev.py",
+      "args": [],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Test UI on this machine's server",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/scripts/ui-dev.py",
+      "args": ["--api", "http://127.0.0.1:18000"],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}
