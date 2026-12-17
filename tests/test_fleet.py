@@ -509,3 +509,70 @@ def test_windows_pid_alive_does_not_kill(node):
         p.kill()
         p.wait()
     assert not node.pid_alive(p.pid, "marker-xyz")
+
+
+def test_fleet_lists_and_checks_the_published_voices(client, auth, fleet_on):
+    voices = [{"id": "fr_FR-siwis-medium", "engine": "piper", "language": "fr-FR", "quality": "medium"},
+              {"id": "fr_FR-mls-medium#1840", "model": "fr_FR-mls-medium", "speaker": "1840", "speaker_id": 0,
+               "engine": "piper", "language": "fr-FR", "quality": "medium"}]
+    publish_node(fleet_on, "laptop", ["tts"], voices=voices)
+    publish_node(fleet_on, "old", ["tts"], version_ok=False, voices=[{"id": "en_US-ryan-high"}])
+    body = client.get("/api/v1/audio/voices?language=fr", headers=auth).json()
+    assert body["voices"] == ["fr_FR-mls-medium#1840", "fr_FR-siwis-medium"] + [
+        v for v in body["voices"] if v.startswith("kokoro:")]
+    assert body["details"][0]["servers"] == ["laptop"]
+    assert body["default"] == "fr_FR-siwis-medium"
+
+    for refused in ({"text": "Hi", "voice": "en_US-ryan-high"},
+                    {"text": "Hi", "voices": ["fr_FR-siwis-medium", "fr_FR-mls-medium#123"]},
+                    {"lines": [{"text": "Hi", "voice": "fr_FR-mls-medium#9"}]}):
+        r = client.post("/api/v1/audio/synthesize", json=refused, headers=auth)
+        assert r.status_code == 503 and "offers the voice" in r.json()["detail"], refused
+
+
+def test_fleet_without_published_voices_checks_none(fleet_on):
+    publish_node(fleet_on, "laptop", ["tts"])   # an agent too old to publish its voices
+    fleet.check_job(JobKind.audio_synthesize, {"text": "Hi", "voice": "anything"})
+
+
+def test_tts_voices_config(node, tmp_path):
+    bad = tmp_path / "c.toml"
+    for text in ('[capabilities]\ntts = { voices = "some" }\n',
+                 '[capabilities]\ntts = { voices = { "fr_FR-mls-medium" = "most" } }\n',
+                 '[capabilities]\ntts = { voices = { "../x" = "all" } }\n'):
+        bad.write_text(text)
+        with pytest.raises(ValueError, match="tts.voices"):
+            node.Config(bad)
+    bad.write_text('[capabilities]\ntts = { voices = { "fr_FR-mls-medium" = ["1840"], "fr_FR-upmc-medium" = "all" } }\n')
+    assert node.Config(bad).capabilities["tts"]["voices"]["fr_FR-mls-medium"] == ["1840"]
+    bad.write_text('[capabilities]\ntts = 1\n')
+    assert node.Config(bad).capabilities["tts"]["voices"] == "auto"
+
+
+def test_agent_offers_its_piper_voices_and_speakers(node, tmp_path, monkeypatch):
+    piper = tmp_path / "models" / "piper"
+    piper.mkdir(parents=True)
+    for name, cfg in {"fr_FR-siwis-medium": {"language": {"code": "fr_FR"}, "num_speakers": 1},
+                      "fr_FR-mls-medium": {"language": {"code": "fr_FR"}, "num_speakers": 3,
+                                           "speaker_id_map": {"1840": 0, "3698": 1, "123": 2}}}.items():
+        (piper / f"{name}.onnx").write_bytes(b"")
+        (piper / f"{name}.onnx.json").write_text(json.dumps(cfg))
+    config = tmp_path / "c.toml"
+    config.write_text(f'[node]\nname = "laptop"\nmode = "process"\nstate_dir = "{tmp_path.as_posix()}"\n'
+                      f'repository = "{ROOT.as_posix()}"\nmodels_dir = "{(tmp_path / "models").as_posix()}"\n'
+                      '[connection]\nredis_host = "127.0.0.1"\n'
+                      '[capabilities]\ntts = { voices = { "fr_FR-mls-medium" = ["3698", "123", "nobody"], '
+                      '"fr_FR-tom-medium" = "all" } }\n')
+    a = node.Agent(node.Config(config))
+    a.backend, a.redis = FakeBackend(), AgentRedis()
+    a.snapshots.refresh = lambda: {"version": "v1", "path": ROOT}
+    a.redis.data[node.HUB_KEY] = json.dumps({"version": "v1"})
+    state = a.tick()
+    assert state["capabilities"]["tts"] == ["fr_FR-mls-medium#3698", "fr_FR-mls-medium#123", "fr_FR-siwis-medium"]
+    assert [v["speaker_id"] for v in state["voices"] if "speaker" in v] == [1, 2]
+    note = state["units"]["tts"]["note"]
+    assert "no speaker nobody" in note and "not installed here: fr_FR-tom-medium" in note
+    a.redis.lists["tts"] = ["job"]
+    a.tick()
+    (label, queues, env), = a.backend.started
+    assert queues == ["tts"] and json.loads(env["JARVIS_PIPER_SPEAKERS"])["fr_FR-mls-medium"] == ["3698", "123", "nobody"]

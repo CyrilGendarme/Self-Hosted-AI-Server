@@ -629,9 +629,15 @@ Edit `~/.jarvis-node/jarvis_node.toml`, `[capabilities]` (examples in `fleet/exa
 [capabilities]
 llm = { max = 2, models = ["qwen3:14b"] }   # or "auto": every model its Ollama has
 comfy = { max = 1, templates = "auto" }     # one GPU: one job at a time; raw = true for raw workflows
-tts = 1
+tts = 1                                     # every installed Piper voice, every speaker
+# tts = { max = 1, voices = { "fr_FR-mls-medium" = ["1840", "3698"] } }   # only those speakers of that voice
 stt = { max = 1, memory = "4g" }
 ```
+
+Each server publishes the Piper voices it offers (one per speaker of a multi-speaker voice,
+`<voice>#<speaker>`); in fleet mode `GET /api/v1/audio/voices` lists those, with the servers that
+have each one, and a job asking for a voice no server offers is refused (503). The desktop window
+(`scripts/fleet-gui.*`, Models tab) downloads voices, plays their samples and chooses the speakers.
 
 | Command (`python3 fleet/jarvis_node.py ...`) | |
 |---|---|

@@ -227,14 +227,19 @@ def test_voice_catalog_from_index(voices):
         fake_voice("pt_PT-tug\u00e3o-medium", "Portuguese", "Portugal"),
         fake_voice("de_DE-thorsten-high", "German", "Germany"),
         fake_voice("ca_ES-upc_ona-x_low", "Catalan", "Spain"),
-        fake_voice("it_IT-paola-medium", "Italian", "Italy"))}
+        fake_voice("it_IT-paola-medium", "Italian", "Italy"),
+        {**fake_voice("fr_FR-upmc-medium", "French", "France"), "speaker_id_map": {"pierre": 1, "jessica": 0}})}
     (voices.state_dir / "voices.json").write_text(json.dumps(index), encoding="utf-8")
     catalog = voices.voice_catalog()
     names = [v["name"] for v in catalog]
-    assert names[:4] == ["fr_FR-siwis-medium", "fr_FR-tom-medium", "fr_FR-gilles-low", "fr_FR-mls_1840-x_low"]
+    assert names[:5] == ["fr_FR-siwis-medium", "fr_FR-tom-medium", "fr_FR-upmc-medium", "fr_FR-gilles-low",
+                         "fr_FR-mls_1840-x_low"]
+    upmc = next(v for v in catalog if v["name"] == "fr_FR-upmc-medium")
+    assert list(upmc["speakers"].items()) == [("jessica", 0), ("pierre", 1)]  # by id
+    assert next(v for v in catalog if v["name"] == "fr_FR-tom-medium")["speakers"] == {}
     langs = voices.voice_languages(catalog)
     assert [code for code, _, _ in langs] == ["fr_FR", "en_US", "en_GB", "ca_ES", "de_DE", "it_IT", "pt_PT"]
-    assert langs[0] == ("fr_FR", "French (France)", 4)
+    assert langs[0] == ("fr_FR", "French (France)", 5)
     pt = next(v for v in catalog if v["language"] == "pt_PT")
     assert pt["language_name"] == "Portuguese (Portugal)" and pt["size"] == 60_000_000 and not pt["pinned"]
     # gilles is pinned but missing from this index: its language's name from the others
@@ -260,3 +265,17 @@ def test_voice_download_goes_to_agent_models(gui, state):
     assert c.voices_dir() == c.config().models_dir / "piper"
     cmd = c.download_script("voice", "fr_FR-tom-medium")
     assert cmd[-2:] == ["fr_FR-tom-medium", str(c.voices_dir())]
+
+
+def test_speaker_samples_and_offered_speakers_saved(gui, state, voices):
+    assert voices.voice_sample_urls("fr_FR-mls-medium", 5)[0].endswith("/fr/fr_FR/mls/medium/samples/speaker_5.mp3")
+    cached = voices.state_dir / "voice-samples" / "fr_FR-mls-medium_speaker5.mp3"
+    cached.parent.mkdir(exist_ok=True)
+    cached.write_bytes(b"ID3")
+    assert voices.voice_sample("fr_FR-mls-medium", 5) == cached
+    # what the Speakers window saves: the agent's own Config reads it back
+    c = gui.Controller(str(state))
+    raw = c.raw_config()
+    raw["capabilities"]["tts"] = {"max": 1, "voices": {"fr_FR-mls-medium": ["1840", "3698"], "x.y-z": "all"}}
+    c.save_raw_config(raw)
+    assert c.config().capabilities["tts"]["voices"]["fr_FR-mls-medium"] == ["1840", "3698"]

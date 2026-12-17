@@ -73,7 +73,7 @@ def create_job(db: Session, key: ApiKey, kind: JobKind, params: dict, job_id: st
 
     job = new_job(key, kind, params, profile, job_id)
     try:  # Fleet: refuse what no server offers, rather than a job waiting forever
-        fleet.check_offered(fleet.queue_for(kind, job.params))
+        fleet.check_job(kind, job.params)
     except fleet.Unavailable as e:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e)) from e
     job.lease_token, job.attempts = str(uuid.uuid4()), 1

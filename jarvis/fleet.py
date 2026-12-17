@@ -90,8 +90,59 @@ def offered() -> dict[str, list[str]]:
     return out
 
 
+def tts_voices() -> list[dict]:
+    """The Piper voices of the servers offering tts (one per model or per speaker), each once, with the
+    servers that have it."""
+    out: dict[str, dict] = {}
+    for node in nodes():
+        if node.get("version_ok") is False or "tts" not in (node.get("queues") or []):
+            continue
+        for voice in node.get("voices") or []:
+            if isinstance(voice, dict) and voice.get("id"):
+                entry = out.setdefault(voice["id"], {**voice, "servers": []})
+                entry["servers"].append(node["name"])
+    return sorted(out.values(), key=lambda v: (v.get("model") or v["id"], v.get("speaker_id") or 0))
+
+
+def requested_voices(params: dict) -> list[str]:
+    """The voices a text-to-speech job asks for (None: the default voice)."""
+    if params.get("lines"):
+        return [line.get("voice") for line in params["lines"]]
+    if params.get("voices"):
+        return list(params["voices"])
+    return [params.get("voice")]
+
+
+def check_voices(params: dict) -> None:
+    """Fleet: refuse a Piper voice no server offers (servers publish theirs; older agents publish none,
+    and then nothing is checked)."""
+    published = {v["id"] for v in tts_voices()}
+    if not published:
+        return
+    default = get_settings().piper_default_voice
+    for voice in requested_voices(params):
+        voice = voice or default
+        if voice.startswith("kokoro:"):
+            continue
+        if voice not in published:
+            raise Unavailable(f"No server of the fleet offers the voice {voice!r}; see GET /api/v1/audio/voices")
+
+
 class Unavailable(Exception):
     """No server of the fleet offers this queue."""
+
+
+def check_job(kind: JobKind, params: dict) -> None:
+    """Fleet mode: refuse a job no server can run (its queue, and for speech its voices)."""
+    queue = queue_for(kind, params)
+    check_offered(queue)
+    if get_settings().fleet and kind == JobKind.audio_synthesize and queue == "tts":
+        try:
+            check_voices(params)
+        except Unavailable:
+            raise
+        except Exception as e:
+            raise Unavailable(f"Fleet state unavailable (Redis): {e}") from e
 
 
 def check_offered(queue: str) -> None:

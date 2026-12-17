@@ -402,8 +402,16 @@ class Controller:
             if lang.get("name_english"):
                 label = lang["name_english"] + (f" ({lang['country_english']})" if lang.get("country_english") else "")
             size = sum(f.get("size_bytes", 0) for path, f in (info.get("files") or {}).items() if path.endswith(".onnx"))
+            speakers = info.get("speaker_id_map") or {}
+            if not speakers and name in installed:  # not in the index: the installed model's own config
+                try:
+                    cfg = json.loads((self.voices_dir() / f"{name}.onnx.json").read_text(encoding="utf-8"))
+                    speakers = cfg.get("speaker_id_map") or {}
+                except (OSError, ValueError):
+                    pass
             out.append({"name": name, "language": language, "language_name": label, "quality": quality,
-                        "size": size, "installed": name in installed, "pinned": name in pinned})
+                        "size": size, "installed": name in installed, "pinned": name in pinned,
+                        "speakers": dict(sorted(speakers.items(), key=lambda kv: kv[1])) if len(speakers) > 1 else {}})
         names = {v["language"]: v["language_name"] for v in out if v["language_name"] != v["language"]}
         for v in out:  # a voice missing from the index: its language's name from another voice
             v["language_name"] = names.get(v["language"], v["language_name"])
@@ -424,23 +432,25 @@ class Controller:
             out[v["language"]] = (code, label, count + 1)
         return list(out.values())
 
-    def voice_sample_urls(self, name: str) -> list[str]:
-        """The voice's sample sentence (MP3): next to the model at the pinned revision, else the samples site."""
+    def voice_sample_urls(self, name: str, speaker_id: int = 0) -> list[str]:
+        """A sample sentence (MP3) of the voice, or of one of its speakers: next to the model at the pinned
+        revision, else the samples site."""
         match = VOICE_NAME.match(name)
         if not match:
             return []
         locale, family, speaker, quality = match.groups()
         path = "/".join(urllib.parse.quote(p) for p in (family, locale, speaker, quality))
-        return [f"{VOICES_REPO}/{self.voices_revision()}/{path}/samples/speaker_0.mp3",
-                f"{VOICE_SAMPLES_SITE}/{path}/speaker_0.mp3"]
+        return [f"{VOICES_REPO}/{self.voices_revision()}/{path}/samples/speaker_{int(speaker_id)}.mp3",
+                f"{VOICE_SAMPLES_SITE}/{path}/speaker_{int(speaker_id)}.mp3"]
 
-    def voice_sample(self, name: str) -> Path:
+    def voice_sample(self, name: str, speaker_id: int = 0) -> Path:
         """The sample's MP3, downloaded once into the state folder (voice-samples/)."""
-        target = self.state_dir / "voice-samples" / f"{name}.mp3"
+        suffix = f"_speaker{int(speaker_id)}" if speaker_id else ""
+        target = self.state_dir / "voice-samples" / f"{name}{suffix}.mp3"
         if target.is_file() and target.stat().st_size > 0:
             return target
         errors = []
-        for url in self.voice_sample_urls(name):
+        for url in self.voice_sample_urls(name, speaker_id):
             try:
                 with urllib.request.urlopen(url, timeout=30) as response:
                     data = response.read()
@@ -880,9 +890,9 @@ class App:
         self.voice_language_codes = {}  # dropdown text -> language code ("" for all)
         box = ttk.Frame(right)
         box.pack(fill="y", pady=4)
-        self.voices_view = ttk.Treeview(box, columns=("listen", "quality", "size", "here"), height=6)
-        for col, text, width in (("#0", "Voice", 190), ("listen", "\U0001F50A", 34), ("quality", "Quality", 58),
-                                 ("size", "Size", 58), ("here", "Installed", 60)):
+        self.voices_view = ttk.Treeview(box, columns=("listen", "quality", "speakers", "size", "here"), height=6)
+        for col, text, width in (("#0", "Voice", 175), ("listen", "\U0001F50A", 34), ("quality", "Quality", 56),
+                                 ("speakers", "Speakers", 62), ("size", "Size", 58), ("here", "Installed", 58)):
             self.voices_view.heading(col, text=text)
             self.voices_view.column(col, width=width, stretch=col == "#0", anchor="center" if col == "listen" else "w")
         scroll = ttk.Scrollbar(box, orient="vertical", command=self.voices_view.yview)
@@ -890,19 +900,22 @@ class App:
         self.voices_view.pack(side="left", fill="y")
         scroll.pack(side="left", fill="y")
         self.voices_view.bind("<ButtonRelease-1>", self.voice_clicked)
+        self.voices_view.bind("<Double-1>", lambda e: self.open_speakers())
         self.voice_rows = []
         vrow = ttk.Frame(right)
         vrow.pack(fill="x")
         ttk.Button(vrow, text="\U0001F50A Listen", command=self.listen_selected_voice).pack(side="left")
         ttk.Button(vrow, text="Download selected", command=self.download_selected_voices).pack(side="left", padx=4)
+        ttk.Button(vrow, text="Speakers\u2026", command=self.open_speakers).pack(side="left")
         ttk.Label(vrow, text="or:").pack(side="left", padx=(6, 4))
         self.voice_name = tk.StringVar()
         entry = ttk.Entry(vrow, textvariable=self.voice_name, width=18)
         entry.pack(side="left")
         entry.bind("<Return>", lambda e: self.download_voice())
         ttk.Button(vrow, text="Download", command=self.download_voice).pack(side="left", padx=4)
-        ttk.Label(right, text="Click \U0001F50A to hear a voice. Every installed voice is offered when "
-                  "Text to speech is on.", foreground="#666").pack(anchor="w")
+        ttk.Label(right, text="Click \U0001F50A to hear a voice; several speakers: double-click to hear and choose "
+                  "them. Installed voices are offered when Text to speech is on.", foreground="#666",
+                  wraplength=470, justify="left").pack(anchor="w")
 
     def llm_spec(self) -> dict | None:
         spec = (self.raw.get("capabilities") or {}).get("llm")
@@ -971,7 +984,7 @@ class App:
         for v in self.voice_rows:
             if language in ("", v["language"]):
                 self.voices_view.insert("", "end", iid=v["name"], text=v["name"], values=(
-                    "\U0001F50A", v["quality"], human_size(v["size"]) if v["size"] else "",
+                    "\U0001F50A", v["quality"], self.speakers_text(v), human_size(v["size"]) if v["size"] else "",
                     "yes" if v["installed"] else "no"))
         keep = [name for name in selected if self.voices_view.exists(name)]
         if keep:
@@ -1119,18 +1132,129 @@ class App:
             return
         self.listen(selected[0])
 
-    def listen(self, voice: str):
+    def offered_speakers(self) -> dict:
+        """capabilities.tts.voices as saved: {model: "all" | [speaker names]} ("auto": {})."""
+        spec = (self.raw.get("capabilities") or {}).get("tts")
+        voices = spec.get("voices", "auto") if isinstance(spec, dict) else "auto"
+        return voices if isinstance(voices, dict) else {}
+
+    def speakers_text(self, v: dict) -> str:
+        if not v["speakers"]:
+            return "1"
+        chosen = self.offered_speakers().get(v["name"], "all")
+        total = len(v["speakers"])
+        return str(total) if chosen == "all" else f"{len([s for s in chosen if s in v['speakers']])}/{total}"
+
+    def open_speakers(self):
+        """The speakers of a multi-speaker voice: hear each one, choose which ones this server offers."""
+        selected = self.voices_view.selection()
+        voice = next((v for v in self.voice_rows if selected and v["name"] == selected[0]), None)
+        if voice is None:
+            self.say("Select a voice first")
+            return
+        if not voice["speakers"]:
+            self.say(f"{voice['name']} has a single speaker")
+            return
+        ttk, tk = self.ttk, self.tk
+        speakers = voice["speakers"]
+        chosen = self.offered_speakers().get(voice["name"], "all")
+        offered = set(speakers) if chosen == "all" else set(chosen) & set(speakers)
+        win = tk.Toplevel(self.root)
+        win.title(f"Speakers of {voice['name']}")
+        win.geometry("460x480")
+        ttk.Label(win, padding=8, wraplength=440, justify="left", text=(
+            f"{len(speakers)} speakers. Click \U0001F50A to hear one; double-click (or Space) to offer it or not. "
+            "Clients ask for a speaker as the voice " + voice["name"] + "#<speaker>.")).pack(anchor="w")
+        box = ttk.Frame(win, padding=(8, 0))
+        box.pack(fill="both", expand=True)
+        view = ttk.Treeview(box, columns=("listen", "id", "offered"), selectmode="extended")
+        for col, text, width in (("#0", "Speaker", 170), ("listen", "\U0001F50A", 40), ("id", "Id", 60),
+                                 ("offered", "Offered", 80)):
+            view.heading(col, text=text)
+            view.column(col, width=width, stretch=col == "#0", anchor="center" if col == "listen" else "w")
+        scroll = ttk.Scrollbar(box, orient="vertical", command=view.yview)
+        view.configure(yscrollcommand=scroll.set)
+        view.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="left", fill="y")
+        for name, sid in speakers.items():
+            view.insert("", "end", iid=name, text=name, values=("\U0001F50A", sid, "yes" if name in offered else "no"))
+
+        def toggle(names=None):
+            for name in names or view.selection():
+                offered.symmetric_difference_update({name})
+                view.set(name, "offered", "yes" if name in offered else "no")
+
+        def clicked(event):
+            row = view.identify_row(event.y)
+            if row and view.identify_region(event.x, event.y) == "cell" and view.identify_column(event.x) == "#1":
+                self.listen(voice["name"], speakers[row], label=f"{voice['name']}#{row}")
+
+        def set_all(on: bool):
+            offered.clear()
+            if on:
+                offered.update(speakers)
+            for name in speakers:
+                view.set(name, "offered", "yes" if on else "no")
+
+        def save():
+            from tkinter import messagebox
+            try:
+                raw = self.c.raw_config()
+            except Exception as e:
+                messagebox.showerror("Speakers", str(e), parent=win)
+                return
+            caps = raw.setdefault("capabilities", {})
+            if "tts" not in caps:
+                messagebox.showerror("Speakers", "Text to speech is off on this server: turn it on in the "
+                                     "Capabilities tab first.", parent=win)
+                return
+            spec = caps["tts"]
+            spec = {"max": spec} if isinstance(spec, int) else dict(spec)
+            voices = spec.get("voices", "auto")
+            voices = dict(voices) if isinstance(voices, dict) else {}
+            if offered == set(speakers):
+                voices.pop(voice["name"], None)
+            else:
+                voices[voice["name"]] = [name for name in speakers if name in offered]
+            if voices:
+                spec["voices"] = voices
+            else:
+                spec.pop("voices", None)
+            caps["tts"] = spec
+            try:
+                self.c.save_raw_config(raw)
+            except Exception as e:
+                messagebox.showerror("Speakers", f"Not saved: {e}", parent=win)
+                return
+            self.raw = raw
+            self.say(f"{voice['name']}: {len(offered)} of {len(speakers)} speakers offered "
+                     "(the agent picks it up within a few seconds)")
+            self.show_voices()
+            win.destroy()
+
+        view.bind("<ButtonRelease-1>", clicked)
+        view.bind("<Double-1>", lambda e: toggle([view.identify_row(e.y)]) if view.identify_row(e.y) else None)
+        view.bind("<space>", lambda e: toggle())
+        row = ttk.Frame(win, padding=8)
+        row.pack(fill="x")
+        ttk.Button(row, text="Offer all", command=lambda: set_all(True)).pack(side="left")
+        ttk.Button(row, text="Offer none", command=lambda: set_all(False)).pack(side="left", padx=4)
+        ttk.Button(row, text="Save", command=save).pack(side="right")
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right", padx=4)
+
+    def listen(self, voice: str, speaker_id: int = 0, label: str = ""):
         """Downloads the voice's sample sentence once, then plays it (in the background)."""
+        label = label or voice
         if "listen" in self.busy:
             self.say("A sample is already playing")
             return
-        self.status_bar.config(text=f"Playing a sample of {voice}\u2026")
+        self.status_bar.config(text=f"Playing a sample of {label}\u2026")
 
         def work():
-            play_audio(self.c.voice_sample(voice))
+            play_audio(self.c.voice_sample(voice, speaker_id))
 
         def done(result):
-            self.say(f"Sample of {voice}: {result}" if isinstance(result, Exception) else f"Played a sample of {voice}")
+            self.say(f"Sample of {label}: {result}" if isinstance(result, Exception) else f"Played a sample of {label}")
 
         self.background("listen", work, done)
 

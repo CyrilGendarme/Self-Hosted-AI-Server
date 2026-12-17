@@ -25,9 +25,24 @@ def matches(tag: str, wanted: str) -> bool:
     return tag == wanted or tag.startswith(wanted + "-")
 
 
+def piper_voices() -> list[dict]:
+    """Fleet: the Piper voices the servers offering tts publish; else (or agents too old to publish
+    them) the ones installed beside this API."""
+    if get_settings().fleet:
+        from jarvis import fleet
+
+        try:
+            published = fleet.tts_voices()
+        except Exception:  # Redis down: create_job reports it
+            published = []
+        if published:
+            return published
+    return piper.voice_details()
+
+
 def all_voices(language: str | None = None) -> list[dict]:
     """Piper first (installed, offline), then Kokoro, optionally only one language."""
-    voices = piper.voice_details() + kokoro.voice_details()
+    voices = [dict(v) for v in piper_voices()] + kokoro.voice_details()
     for v in voices:
         v["language_name"] = language_name(v["language"])
     return [v for v in voices if not language or matches(v["language"], language)]

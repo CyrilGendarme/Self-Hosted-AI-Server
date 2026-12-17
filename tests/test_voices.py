@@ -198,3 +198,35 @@ def test_speaker_voice_reaches_piper_with_its_id(client, auth, voice_dir, monkey
     job = client.get(r.json()["status_url"], headers=auth).json()
     assert job["status"] == "succeeded", job
     assert used == [1, 2]
+
+
+def test_speakers_kept_to_the_offered_ones(client, auth, voice_dir, monkeypatch):
+    """JARVIS_PIPER_SPEAKERS (set by the agent from capabilities.tts.voices): only those speakers."""
+    from jarvis.config import get_settings
+    from jarvis.engines import piper
+
+    monkeypatch.setattr(get_settings(), "piper_speakers", '{"fr_FR-mls-medium": ["3698"]}')
+    ids = [v["id"] for v in piper.voice_details()]
+    assert [i for i in ids if "#" in i] == ["fr_FR-mls-medium#3698"]
+    assert piper._split("fr_FR-mls-medium#3698", None) == ("fr_FR-mls-medium", 1)
+    with pytest.raises(Exception, match="not offered"):
+        piper._split("fr_FR-mls-medium#123", None)
+    with pytest.raises(Exception, match="not offered"):
+        piper._split("fr_FR-mls-medium", 2)        # the same speaker by its id
+    assert piper._split("fr_FR-siwis-medium", None) == ("fr_FR-siwis-medium", None)
+
+    used = []
+
+    class FakeVoice:
+        def synthesize(self, text, wav, speaker_id=None):
+            used.append(speaker_id)
+            wav.setnchannels(1), wav.setsampwidth(2), wav.setframerate(22050)
+            wav.writeframes(b"\0\0" * 10)
+
+    monkeypatch.setattr(piper, "_voice", lambda name: FakeVoice())
+    r = client.post("/api/v1/audio/synthesize", headers=auth, json={"text": "Salut", "voice": "fr_FR-mls-medium#123"})
+    job = client.get(r.json()["status_url"], headers=auth).json()
+    assert job["status"] == "failed" and "not offered" in job["error"]
+    r = client.post("/api/v1/audio/synthesize", headers=auth, json={"text": "Salut", "voice": "fr_FR-mls-medium#3698"})
+    assert client.get(r.json()["status_url"], headers=auth).json()["status"] == "succeeded"
+    assert used == [1]

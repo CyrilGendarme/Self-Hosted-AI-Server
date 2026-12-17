@@ -268,6 +268,8 @@ class Config:
                 if value is not None and value != "auto" and not (
                         isinstance(value, list) and all(isinstance(v, str) for v in value)):
                     raise ValueError(f"capabilities.{capability}.{key}: \"auto\" or a list of names")
+            if capability == "tts":
+                spec["voices"] = check_tts_voices(spec.get("voices", "auto"))
             self.capabilities[capability] = spec
         if not self.capabilities:
             raise ValueError("No [capabilities]: what this server offers (llm, comfy, tts, stt)")
@@ -364,6 +366,54 @@ def redis_from_url(url: str, host: str | None = None, port: int | None = None) -
 def http_json(url: str, timeout: float = 10):
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return json.loads(r.read().decode())
+
+
+def check_tts_voices(value):
+    """capabilities.tts.voices: "auto" (every installed Piper voice, every speaker) or
+    {model: "all" | [speaker names]}: a multi-speaker model offers only those speakers; a model
+    absent from it offers all of them."""
+    if value == "auto":
+        return value
+    if not isinstance(value, dict):
+        raise ValueError('capabilities.tts.voices: "auto" or {voice = "all" or a list of speaker names}')
+    for model, speakers in value.items():
+        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_.\-]+", model):
+            raise ValueError(f"capabilities.tts.voices: {model!r} is not a voice name")
+        if speakers != "all" and not (isinstance(speakers, list) and all(isinstance(x, str) for x in speakers)):
+            raise ValueError(f'capabilities.tts.voices.{model}: "all" or a list of speaker names')
+    return value
+
+
+def piper_voices(folder: Path, wanted="auto") -> tuple[list[dict], str]:
+    """The Piper voices this server offers: one per model, or one per speaker of a multi-speaker model
+    (<model>#<speaker>, as the API names them), restricted by capabilities.tts.voices; and a note."""
+    out, notes = [], []
+    restricted = wanted if isinstance(wanted, dict) else {}
+    for model in sorted(p.name[:-5] for p in folder.glob("*.onnx")) if folder.is_dir() else []:
+        try:
+            cfg = json.loads((folder / f"{model}.onnx.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # no config: the engine cannot load it either
+        code = (cfg.get("language") or {}).get("code") or model.split("-", 1)[0]
+        quality = model.rsplit("-", 1)[-1]
+        base = {"engine": "piper", "language": code.replace("_", "-"), "quality": quality}
+        speakers = cfg.get("speaker_id_map") or {}
+        if cfg.get("num_speakers", 1) > 1 and speakers:
+            chosen = restricted.get(model, "all")
+            names = sorted(speakers, key=speakers.get)
+            if chosen != "all":
+                missing = [x for x in chosen if x not in speakers]
+                if missing:
+                    notes.append(f"{model} has no speaker {', '.join(missing[:3])}")
+                names = [x for x in names if x in chosen]
+            out += [{"id": f"{model}#{x}", "model": model, "speaker": x, "speaker_id": speakers[x], **base}
+                    for x in names]
+        else:
+            out.append({"id": model, **base})
+    absent = [m for m in restricted if not (folder / f"{m}.onnx").exists()]
+    if absent:
+        notes.append(f"not installed here: {', '.join(absent)}")
+    return out, "; ".join(notes)
 
 
 def ollama_models(url: str) -> list[str]:
@@ -992,6 +1042,7 @@ class Agent:
         self.snapshot_checked = 0.0
         self.detected_at = 0.0
         self.engines = {}
+        self.voices: list[dict] = []  # Piper voices offered (tts)
         self.last_activity = {}
         self.pending_since = {}
         self.update_note = ""
@@ -1110,6 +1161,12 @@ class Agent:
                         unit.note = "; ".join(f"{t}: {', '.join(m[:2])}" for t, m in sorted(lacking.items()))
                     unit.offer = wanted
                     unit.queues = [f"comfy.{slug(t)}" for t in wanted] + (["comfy.raw"] if spec.get("raw") else [])
+                elif unit.capability == "tts":
+                    self.voices, unit.note = piper_voices(self.config.models_dir / "piper", spec["voices"])
+                    unit.offer = [v["id"] for v in self.voices]
+                    if not self.voices:
+                        unit.note = unit.note or "no Piper voice installed here (Kokoro voices only)"
+                    unit.queues = ["tts"]
                 else:
                     unit.offer = [unit.capability]
                     unit.queues = [unit.capability]
@@ -1124,8 +1181,17 @@ class Agent:
     # -- Versions
 
     def unit_version(self, unit: Unit) -> str:
-        """Code + queues: a model pulled or a template added restarts the worker with them."""
-        return hashlib.sha256(f"{self.snapshot['version']}|{','.join(unit.queues)}".encode()).hexdigest()[:16]
+        """Code + queues: a model pulled or a template added restarts the worker with them
+        (tts: and the speakers it may use)."""
+        extra = json.dumps(unit.spec.get("voices"), sort_keys=True) if unit.capability == "tts" else ""
+        return hashlib.sha256(f"{self.snapshot['version']}|{','.join(unit.queues)}{extra}".encode()).hexdigest()[:16]
+
+    def unit_env(self, unit: Unit) -> dict:
+        """What one capability's worker gets on top of the hub's env."""
+        voices = unit.spec.get("voices")
+        if unit.capability == "tts" and isinstance(voices, dict):
+            return {"JARVIS_PIPER_SPEAKERS": json.dumps(voices, sort_keys=True)}
+        return {}
 
     def refresh_code(self, hub: dict) -> None:
         behind = bool(self.snapshot and hub and hub.get("version") != self.snapshot["version"])
@@ -1208,7 +1274,8 @@ class Agent:
                     why = "replacing an outdated one" if former else f"{pending} job(s) waiting"
                     log(f"{label}: starting its worker {tag} ({why})")
                     try:
-                        env = {**self.worker_env_base(), "JARVIS_NODE_NAME": unit.node(self.config.name, tag)}
+                        env = {**self.worker_env_base(), **self.unit_env(unit),
+                               "JARVIS_NODE_NAME": unit.node(self.config.name, tag)}
                         self.backend.start(unit, snapshot, version, env, self.env_hash, tag)
                         self.last_activity[label] = now
                         started = True
@@ -1256,6 +1323,8 @@ class Agent:
             "update": self.update_note or None,
             "queues": sorted({q for u in offered for q in u.queues}) if version_ok and not self.stopping else [],
             "capabilities": {u.capability: u.offer for u in offered},
+            # Piper voices of the tts capability, with their language (the hub lists them)
+            "voices": self.voices if any(u.capability == "tts" for u in offered) else [],
             "engines": self.engines,
             "units": units_state,
             "workers": [{k: w.get(k) for k in ("id", "unit", "node", "since", "stopping_since")} for w in workers],
@@ -1534,6 +1603,10 @@ def command_join_code(args) -> int:
     return 0
 
 
+def toml_key(key) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", str(key)) else json.dumps(str(key))
+
+
 def toml_value(value) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -1542,7 +1615,7 @@ def toml_value(value) -> str:
     if isinstance(value, list):
         return "[" + ", ".join(toml_value(v) for v in value) + "]"
     if isinstance(value, dict):
-        return "{ " + ", ".join(f"{k} = {toml_value(v)}" for k, v in value.items()) + " }"
+        return "{ " + ", ".join(f"{toml_key(k)} = {toml_value(v)}" for k, v in value.items()) + " }"
     return json.dumps(str(value))
 
 
@@ -1552,7 +1625,7 @@ def write_config(path: Path, config: dict, header: str) -> None:
         return
     lines = [f"# {line}" for line in header.splitlines()]
     for section, values in config.items():
-        lines += ["", f"[{section}]"] + [f"{k} = {toml_value(v)}" for k, v in values.items()]
+        lines += ["", f"[{section}]"] + [f"{toml_key(k)} = {toml_value(v)}" for k, v in values.items()]
     path.write_text("\n".join(lines) + "\n")
 
 

@@ -48,6 +48,23 @@ def config(name: str) -> dict:
     return _config(name, path.stat().st_mtime if path.exists() else 0.0)
 
 
+def offered_speakers() -> dict:
+    """{model: [speaker names]} this server keeps to (JARVIS_PIPER_SPEAKERS); "all" or absent: every one."""
+    raw = get_settings().piper_speakers
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    return {m: s for m, s in value.items() if isinstance(s, list)} if isinstance(value, dict) else {}
+
+
+def speaker_offered(model: str, speaker: str) -> bool:
+    chosen = offered_speakers().get(model)
+    return chosen is None or speaker in chosen
+
+
 def voice_details() -> list[dict]:
     """Installed voices with their language. A multi-speaker model gives one voice per speaker:
     <model>#<speaker>, e.g. en_GB-vctk-medium#p225."""
@@ -61,7 +78,9 @@ def voice_details() -> list[dict]:
         speakers = cfg.get("speaker_id_map") or {}
         if cfg.get("num_speakers", 1) > 1 and speakers:
             for speaker in sorted(speakers, key=speakers.get):
-                out.append({"id": f"{name}#{speaker}", "model": name, "speaker": speaker, **base})
+                if speaker_offered(name, speaker):
+                    out.append({"id": f"{name}#{speaker}", "model": name, "speaker": speaker,
+                                "speaker_id": speakers[speaker], **base})
         else:
             out.append({"id": name, **base})
     return out
@@ -70,6 +89,10 @@ def voice_details() -> list[dict]:
 def _split(voice: str, speaker_id: int | None) -> tuple[str, int | None]:
     """"model#speaker" -> (model, speaker id); a plain model keeps the speaker_id given."""
     if "#" not in voice:
+        if speaker_id is not None and voice in offered_speakers():
+            names = {i: n for n, i in (config(voice).get("speaker_id_map") or {}).items()}
+            if not speaker_offered(voice, names.get(speaker_id, "")):
+                raise EngineError(f"Speaker {speaker_id} of {voice!r} is not offered by this server")
         return voice, speaker_id
     model, speaker = voice.split("#", 1)
     if not (voices_dir() / f"{model}.onnx").exists():
@@ -77,6 +100,8 @@ def _split(voice: str, speaker_id: int | None) -> tuple[str, int | None]:
     speakers = config(model).get("speaker_id_map") or {}
     if speaker not in speakers:
         raise EngineError(f"Voice {model!r} has no speaker {speaker!r}")
+    if not speaker_offered(model, speaker):
+        raise EngineError(f"Speaker {speaker!r} of {model!r} is not offered by this server")
     return model, speakers[speaker]
 
 
