@@ -5,8 +5,9 @@ are checksum-verified.
 Voices: https://huggingface.co/rhasspy/piper-voices  (samples: https://rhasspy.github.io/piper-samples/)
   .\scripts\download-piper-voice.ps1 en_US-lessac-medium
   .\scripts\download-piper-voice.ps1 fr_FR-siwis-medium
+  .\scripts\download-piper-voice.ps1 fr_FR-siwis-medium C:\path\models\piper   (another folder)
 #>
-param([Parameter(Mandatory)][string]$Voice)
+param([Parameter(Mandatory)][string]$Voice, [string]$Dest)
 . (Join-Path $PSScriptRoot "lib.ps1")
 if ($Voice -notmatch "^(([a-z]{2,3})_[A-Z]{2})-([A-Za-z0-9_]+)-(x_low|low|medium|high)$") {
     throw "Voice name like en_US-lessac-medium expected"
@@ -14,7 +15,7 @@ if ($Voice -notmatch "^(([a-z]{2,3})_[A-Z]{2})-([A-Za-z0-9_]+)-(x_low|low|medium
 $locale, $lang, $name, $quality = $Matches[1], $Matches[2], $Matches[3], $Matches[4]
 $base = "https://huggingface.co/rhasspy/piper-voices/resolve/$($V.PIPER_VOICES_REVISION)/$lang/$locale/$name/$quality/$Voice"
 $key = "PIPER_SHA256_" + ($Voice -replace "-", "_")
-$dest = Join-Path $Root "models\piper"
+$dest = if ($Dest) { $Dest } else { Join-Path $Root "models\piper" }
 $sumOnnx, $sumJson = $V["${key}_onnx"], $V["${key}_onnx_json"]
 $lock = Join-Path $Root "requirements\piper-voices.lock"
 if (-not $sumOnnx -and (Test-Path $lock)) {
@@ -23,4 +24,4 @@ if (-not $sumOnnx -and (Test-Path $lock)) {
 }
 Get-PinnedFile "$base.onnx" "$dest\$Voice.onnx" $sumOnnx
 Get-PinnedFile "$base.onnx.json" "$dest\$Voice.onnx.json" $sumJson
-Info "Done: models/piper/$Voice.onnx"
+Info "Done: $dest\$Voice.onnx"
