@@ -2,3 +2,6 @@
 *.sh text eol=lf
 Dockerfile text eol=lf
 *.ps1 text eol=crlf
+# Hashed into the code version (jarvis/code_version.py): the same bytes on Windows as on the hub
+*.py text eol=lf
+*.json text eol=lf

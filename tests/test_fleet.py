@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import time
 import uuid
 from datetime import timedelta
@@ -265,8 +266,8 @@ def test_worker_env_from_the_hub(node):
 def test_tunnel_rewrites_hosts_and_forwards_s3(node, tmp_path):
     config = tmp_path / "c.toml"
     config.write_text((ROOT / "fleet" / "examples" / "gpu-server.toml").read_text()
-                      .replace("~/.jarvis-node", str(tmp_path)).replace('mode = "auto"', 'mode = "process"')
-                      .replace("~/jarvis-node/repo", str(ROOT)))
+                      .replace("~/.jarvis-node", tmp_path.as_posix()).replace('mode = "auto"', 'mode = "process"')
+                      .replace("~/jarvis-node/repo", ROOT.as_posix()))
     (tmp_path / "worker.env").write_text("JARVIS_DATABASE_URL=postgresql+psycopg://jarvis_worker:p@db:5432/jarvis\n"
                                          "JARVIS_REDIS_URL=redis://worker:r@redis:6379/0\n"
                                          "JARVIS_S3_ENDPOINT_URL=http://r2s-garage:3900\n")
@@ -320,8 +321,9 @@ def test_join_code_round_trip(node, tmp_path, capsys, monkeypatch):
     assert out["name"] == "gpu-1" and out["hub"] == "hub.example.com"
     assert (state / "known_hosts").read_text().splitlines()[0] == "[hub.example.com]:2222 ssh-ed25519 AAAAed"
     assert "PRIVATE KEY" in (state / "tunnel_key").read_text()
-    assert oct((state / "tunnel_key").stat().st_mode & 0o777) == "0o600"
-    assert oct((state / "worker.env").stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":  # Windows: no modes, the profile's ACL protects it
+        assert oct((state / "tunnel_key").stat().st_mode & 0o777) == "0o600"
+        assert oct((state / "worker.env").stat().st_mode & 0o777) == "0o600"
     config = node.Config(Path(out["config"]))
     assert config.name == "gpu-1" and set(config.capabilities) == {"llm", "comfy", "tts"}
     assert config.capabilities["llm"]["models"] == ["qwen3:14b"] and config.capabilities["llm"]["max"] == 2
@@ -426,7 +428,7 @@ class FakeBackend:
 @pytest.fixture
 def agent(node, tmp_path, monkeypatch):
     config = tmp_path / "c.toml"
-    config.write_text(f'[node]\nname = "gpu-1"\nmode = "process"\nstate_dir = "{tmp_path}"\nrepository = "{ROOT}"\n'
+    config.write_text(f'[node]\nname = "gpu-1"\nmode = "process"\nstate_dir = "{tmp_path.as_posix()}"\nrepository = "{ROOT.as_posix()}"\n'
                       'idle_stop_s = 0.2\n[connection]\nredis_host = "127.0.0.1"\n'
                       '[capabilities]\nllm = { max = 2, models = "auto" }\ncomfy = { templates = ["qwen21", "nope"] }\n')
     monkeypatch.setattr(node, "ollama_models", lambda url: ["qwen3:14b", "qwen3:4b-instruct"])
@@ -509,3 +511,39 @@ def test_join_tunnel_ports_avoid_a_local_hub(node, tmp_path, capsys, monkeypatch
     assert "127.0.0.1:26379:127.0.0.1:16379" in cmd and "127.0.0.1:25432:127.0.0.1:15432" in cmd
     env = node.Agent(config).worker_env_base()
     assert "@127.0.0.1:25432/" in env["JARVIS_DATABASE_URL"] and "@127.0.0.1:26379/" in env["JARVIS_REDIS_URL"]
+
+
+def test_windows_process_workers(node, tmp_path, monkeypatch):
+    """Windows: thread pool instead of prefork autoscaling, locks without Linux-only packages."""
+    lock = tmp_path / "api.lock"
+    lock.write_text("anyio==4.0 \\\n    --hash=sha256:aa\n    # via x\nuvloop==0.24.0 \\\n    --hash=sha256:bb\n"
+                    "    # via uvicorn\nvine==5.1.0 \\\n    --hash=sha256:cc\n")
+    config = tmp_path / "c.toml"
+    config.write_text(f'[node]\nname = "w"\nmode = "process"\nstate_dir = "{tmp_path.as_posix()}"\n'
+                      f'repository = "{ROOT.as_posix()}"\n[capabilities]\nstt = 2\n')
+    backend = node.ProcessBackend(node.Config(config))
+    unit = node.Config(config).units()["stt"]
+    unit.queues = ["stt"]
+    assert "--autoscale" in backend.celery_args(unit, "t")
+    args = backend.celery_args(unit, "t", windows=True)
+    assert args[args.index("--pool") + 1] == "threads" and args[args.index("--concurrency") + 1] == "2"
+    monkeypatch.setattr(node, "WINDOWS", True)
+    text = backend._installable(lock).read_text()
+    assert "uvloop" not in text and "sha256:bb" not in text and "anyio==4.0" in text and "vine==5.1.0" in text
+    monkeypatch.setattr(node, "WINDOWS", False)
+    assert backend._installable(lock) == lock
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows processes")
+def test_windows_pid_alive_does_not_kill(node):
+    import sys as _sys
+    import subprocess as _sp
+    p = _sp.Popen([_sys.executable, "-c", "import time; time.sleep(30)  # marker-xyz"])
+    try:
+        assert node.pid_alive(p.pid, "marker-xyz") and node.pid_alive(p.pid, "marker-xyz")
+        assert not node.pid_alive(p.pid, "another")
+        assert p.poll() is None   # os.kill(pid, 0) there would have terminated it
+    finally:
+        p.kill()
+        p.wait()
+    assert not node.pid_alive(p.pid, "marker-xyz")
