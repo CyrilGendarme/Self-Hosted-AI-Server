@@ -27,7 +27,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -43,9 +45,12 @@ COMFY_PACKS = {  # scripts/download-comfy-models.*: name -> (versions.env file k
     "qwen21": (None, "Qwen-Image 2.1 Turbo, ~17 GB: storyboards (qwen21, qwen21_edit)"),
 }
 
-VOICE_NAME = re.compile(r"^([a-z]{2,3}_[A-Z]{2})-[A-Za-z0-9_]+-(x_low|low|medium|high)$")
+VOICE_NAME = re.compile(r"^(([a-z]{2,3})_[A-Z]{2})-([^-/\\\s]+)-(x_low|low|medium|high)$")  # locale, family, speaker, quality
 VOICE_LANGUAGES = ("fr_FR", "en_US", "en_GB")  # listed first, in this order; the others after
 VOICE_QUALITIES = ("high", "medium", "low", "x_low")
+VOICES_REPO = "https://huggingface.co/rhasspy/piper-voices/resolve"
+VOICE_SAMPLES_SITE = "https://rhasspy.github.io/piper-samples/samples"
+VOICES_INDEX_MAX_AGE_S = 7 * 24 * 3600
 
 
 def load_agent_module():
@@ -345,30 +350,108 @@ class Controller:
         folder = self.voices_dir()
         return sorted(p.name[:-5] for p in folder.glob("*.onnx")) if folder.is_dir() else []
 
-    def voice_catalog(self) -> list[dict]:
-        """The voices pinned in requirements/piper-voices.lock (checksum-verified downloads) and those
-        installed here: {name, language, quality, installed}; French first, then US and UK English,
-        then the other languages, each from the best quality down."""
-        installed = set(self.voices())
-        names = set(installed)
+    def voices_revision(self) -> str:
+        path = ROOT / "versions.env"
+        return (jn.read_env_file(path).get("PIPER_VOICES_REVISION") or "main") if path.exists() else "main"
+
+    def voices_index(self) -> dict | None:
+        """Piper's voices.json at the pinned revision (every voice, every language): cached in the state
+        folder and fetched again after 7 days; offline, the cache however old; None without either."""
+        cache = self.state_dir / "voices.json"
+        try:
+            fresh = time.time() - cache.stat().st_mtime < VOICES_INDEX_MAX_AGE_S
+        except OSError:
+            fresh = False
+        if not fresh:
+            try:
+                url = f"{VOICES_REPO}/{self.voices_revision()}/voices.json"
+                with urllib.request.urlopen(url, timeout=15) as response:
+                    data = response.read()
+                json.loads(data)  # only a valid index replaces the cache
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_bytes(data)
+            except Exception:
+                pass
+        try:
+            return json.loads(cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def pinned_voices(self) -> set[str]:
+        """requirements/piper-voices.lock: the voices whose download is checksum-verified."""
         lock = ROOT / "requirements" / "piper-voices.lock"
-        if lock.is_file():
-            for line in lock.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    names.add(line.split()[0])
+        if not lock.is_file():
+            return set()
+        return {line.split()[0] for line in lock.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.lstrip().startswith("#")}
+
+    def voice_catalog(self) -> list[dict]:
+        """Every Piper voice (voices.json), else the pinned ones, plus those installed here:
+        {name, language (fr_FR), language_name (French (France)), quality, size, installed, pinned};
+        French first, then US and UK English, then the other languages by name, best quality first."""
+        installed = set(self.voices())
+        pinned = self.pinned_voices()
+        index = self.voices_index() or {}
         out = []
-        for name in names:
+        for name in set(index) | pinned | installed:
             match = VOICE_NAME.match(name)
-            language, quality = (match.group(1), match.group(2)) if match else ("?", "?")
-            out.append({"name": name, "language": language, "quality": quality, "installed": name in installed})
+            language, quality = (match.group(1), match.group(4)) if match else ("?", "?")
+            info = index.get(name) or {}
+            lang = info.get("language") or {}
+            label = language
+            if lang.get("name_english"):
+                label = lang["name_english"] + (f" ({lang['country_english']})" if lang.get("country_english") else "")
+            size = sum(f.get("size_bytes", 0) for path, f in (info.get("files") or {}).items() if path.endswith(".onnx"))
+            out.append({"name": name, "language": language, "language_name": label, "quality": quality,
+                        "size": size, "installed": name in installed, "pinned": name in pinned})
+        names = {v["language"]: v["language_name"] for v in out if v["language_name"] != v["language"]}
+        for v in out:  # a voice missing from the index: its language's name from another voice
+            v["language_name"] = names.get(v["language"], v["language_name"])
 
         def order(v):
-            lang = VOICE_LANGUAGES.index(v["language"]) if v["language"] in VOICE_LANGUAGES else len(VOICE_LANGUAGES)
+            first = VOICE_LANGUAGES.index(v["language"]) if v["language"] in VOICE_LANGUAGES else len(VOICE_LANGUAGES)
             quality = VOICE_QUALITIES.index(v["quality"]) if v["quality"] in VOICE_QUALITIES else len(VOICE_QUALITIES)
-            return lang, v["language"], quality, v["name"]
+            return first, v["language_name"].casefold(), v["language"], quality, v["name"]
 
         return sorted(out, key=order)
+
+    @staticmethod
+    def voice_languages(catalog: list[dict]) -> list[tuple[str, str, int]]:
+        """(code, readable name, number of voices) for each language, in the catalog's order."""
+        out = {}
+        for v in catalog:
+            code, label, count = out.get(v["language"], (v["language"], v["language_name"], 0))
+            out[v["language"]] = (code, label, count + 1)
+        return list(out.values())
+
+    def voice_sample_urls(self, name: str) -> list[str]:
+        """The voice's sample sentence (MP3): next to the model at the pinned revision, else the samples site."""
+        match = VOICE_NAME.match(name)
+        if not match:
+            return []
+        locale, family, speaker, quality = match.groups()
+        path = "/".join(urllib.parse.quote(p) for p in (family, locale, speaker, quality))
+        return [f"{VOICES_REPO}/{self.voices_revision()}/{path}/samples/speaker_0.mp3",
+                f"{VOICE_SAMPLES_SITE}/{path}/speaker_0.mp3"]
+
+    def voice_sample(self, name: str) -> Path:
+        """The sample's MP3, downloaded once into the state folder (voice-samples/)."""
+        target = self.state_dir / "voice-samples" / f"{name}.mp3"
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+        errors = []
+        for url in self.voice_sample_urls(name):
+            try:
+                with urllib.request.urlopen(url, timeout=30) as response:
+                    data = response.read()
+                if not data:
+                    raise ValueError("empty file")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                return target
+            except Exception as e:
+                errors.append(f"{url}: {e}")
+        raise RuntimeError(f"No sample for {name}: " + "; ".join(errors) if errors else f"{name}: not a voice name")
 
     def download_script(self, kind: str, *args) -> list:
         name = {"comfy": "download-comfy-models", "voice": "download-piper-voice"}[kind]
@@ -391,6 +474,35 @@ class Controller:
 
 
 # endregion
+
+def play_audio(path: Path) -> None:
+    """Plays a sound file to the end, with what the system has (no extra Python package):
+    Windows' MCI (plays MP3), else ffplay, mpv, paplay or the desktop's default player."""
+    if WINDOWS:
+        import ctypes
+        mci = ctypes.windll.winmm.mciSendStringW
+        alias = f"jarvis{threading.get_ident()}"
+        error = mci(f'open "{path}" type mpegvideo alias {alias}', None, 0, None)
+        if error:
+            raise RuntimeError(f"Windows could not open the sound (MCI error {error})")
+        try:
+            error = mci(f"play {alias} wait", None, 0, None)
+            if error:
+                raise RuntimeError(f"Windows could not play the sound (MCI error {error})")
+        finally:
+            mci(f"close {alias}", None, 0, None)
+        return
+    for cmd in (["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"], ["mpv", "--no-video", "--really-quiet"],
+                ["paplay"]):
+        if shutil.which(cmd[0]):
+            if subprocess.run([*cmd, str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0:
+                return
+    if shutil.which("xdg-open"):
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    raise RuntimeError("No audio player found: install ffmpeg (ffplay) or mpv")
+
 
 # region Window
 
@@ -752,7 +864,7 @@ class App:
         self.packs_view.heading("state", text="Here")
         self.packs_view.column("state", width=100, stretch=False)
         self.packs_view.heading("what", text="What for")
-        self.packs_view.column("what", width=380)
+        self.packs_view.column("what", width=300)
         self.packs_view.pack(fill="x", pady=4)
         ttk.Button(left, text="Download selected pack", command=self.download_pack).pack(anchor="w")
 
@@ -761,30 +873,36 @@ class App:
         head = ttk.Frame(right)
         head.pack(fill="x")
         ttk.Label(head, text="Voices (Piper)", style="Big.TLabel").pack(side="left")
-        self.voice_language = tk.StringVar(value="All")
-        self.voice_filter = ttk.Combobox(head, textvariable=self.voice_language, values=["All"],
-                                         state="readonly", width=8)
+        self.voice_language = tk.StringVar()
+        self.voice_filter = ttk.Combobox(head, textvariable=self.voice_language, values=[], state="readonly", width=26)
         self.voice_filter.pack(side="right")
         self.voice_filter.bind("<<ComboboxSelected>>", lambda e: self.show_voices())
-        ttk.Label(head, text="Language").pack(side="right", padx=4)
-        self.voices_view = ttk.Treeview(right, columns=("language", "quality", "here"), height=6)
-        for col, text, width in (("#0", "Voice", 190), ("language", "Language", 70),
-                                 ("quality", "Quality", 60), ("here", "Installed", 60)):
+        self.voice_language_codes = {}  # dropdown text -> language code ("" for all)
+        box = ttk.Frame(right)
+        box.pack(fill="y", pady=4)
+        self.voices_view = ttk.Treeview(box, columns=("listen", "quality", "size", "here"), height=6)
+        for col, text, width in (("#0", "Voice", 190), ("listen", "\U0001F50A", 34), ("quality", "Quality", 58),
+                                 ("size", "Size", 58), ("here", "Installed", 60)):
             self.voices_view.heading(col, text=text)
-            self.voices_view.column(col, width=width, stretch=col == "#0")
-        self.voices_view.pack(fill="y", pady=4)
+            self.voices_view.column(col, width=width, stretch=col == "#0", anchor="center" if col == "listen" else "w")
+        scroll = ttk.Scrollbar(box, orient="vertical", command=self.voices_view.yview)
+        self.voices_view.configure(yscrollcommand=scroll.set)
+        self.voices_view.pack(side="left", fill="y")
+        scroll.pack(side="left", fill="y")
+        self.voices_view.bind("<ButtonRelease-1>", self.voice_clicked)
         self.voice_rows = []
         vrow = ttk.Frame(right)
         vrow.pack(fill="x")
-        ttk.Button(vrow, text="Download selected", command=self.download_selected_voices).pack(side="left")
-        ttk.Label(vrow, text="or another:").pack(side="left", padx=(10, 4))
+        ttk.Button(vrow, text="\U0001F50A Listen", command=self.listen_selected_voice).pack(side="left")
+        ttk.Button(vrow, text="Download selected", command=self.download_selected_voices).pack(side="left", padx=4)
+        ttk.Label(vrow, text="or:").pack(side="left", padx=(6, 4))
         self.voice_name = tk.StringVar()
-        entry = ttk.Entry(vrow, textvariable=self.voice_name, width=20)
+        entry = ttk.Entry(vrow, textvariable=self.voice_name, width=18)
         entry.pack(side="left")
         entry.bind("<Return>", lambda e: self.download_voice())
         ttk.Button(vrow, text="Download", command=self.download_voice).pack(side="left", padx=4)
-        ttk.Label(right, text="Every installed voice is offered when Text to speech is on. "
-                  "Samples: rhasspy.github.io/piper-samples", foreground="#666").pack(anchor="w")
+        ttk.Label(right, text="Click \U0001F50A to hear a voice. Every installed voice is offered when "
+                  "Text to speech is on.", foreground="#666").pack(anchor="w")
 
     def llm_spec(self) -> dict | None:
         spec = (self.raw.get("capabilities") or {}).get("llm")
@@ -836,20 +954,25 @@ class App:
             state = "no ComfyUI" if not comfy else {True: "yes", False: "no", None: "?"}[p["installed"]]
             self.packs_view.insert("", "end", iid=p["name"], text=p["name"], values=(state, p["what"]))
         self.voice_rows = voices
-        languages = ["All", *dict.fromkeys(v["language"] for v in voices)]
-        self.voice_filter.config(values=languages)
-        if self.voice_language.get() not in languages:
-            self.voice_language.set("All")
+        languages = self.c.voice_languages(voices)
+        current = self.voice_language_codes.get(self.voice_language.get(), "fr_FR")
+        self.voice_language_codes = {f"All languages ({len(languages)}, {len(voices)} voices)": ""}
+        for code, label, count in languages:
+            self.voice_language_codes[f"{label} \u2013 {count}"] = code
+        self.voice_filter.config(values=list(self.voice_language_codes))
+        by_code = {code: text for text, code in self.voice_language_codes.items()}
+        self.voice_language.set(by_code.get(current) or next(iter(self.voice_language_codes)))
         self.show_voices()
 
     def show_voices(self):
         selected = set(self.voices_view.selection())
-        language = self.voice_language.get()
+        language = self.voice_language_codes.get(self.voice_language.get(), "")
         self.voices_view.delete(*self.voices_view.get_children())
         for v in self.voice_rows:
-            if language in ("All", v["language"]):
+            if language in ("", v["language"]):
                 self.voices_view.insert("", "end", iid=v["name"], text=v["name"], values=(
-                    v["language"], v["quality"], "yes" if v["installed"] else "no"))
+                    "\U0001F50A", v["quality"], human_size(v["size"]) if v["size"] else "",
+                    "yes" if v["installed"] else "no"))
         keep = [name for name in selected if self.voices_view.exists(name)]
         if keep:
             self.voices_view.selection_set(keep)
@@ -980,6 +1103,36 @@ class App:
         voice = self.voice_name.get().strip()
         if voice:
             self.download_voices([voice])
+
+    def voice_clicked(self, event):
+        if self.voices_view.identify_region(event.x, event.y) != "cell":
+            return
+        if self.voices_view.identify_column(event.x) == "#1":  # the speaker column
+            row = self.voices_view.identify_row(event.y)
+            if row:
+                self.listen(row)
+
+    def listen_selected_voice(self):
+        selected = self.voices_view.selection()
+        if not selected:
+            self.say("Select a voice to hear it")
+            return
+        self.listen(selected[0])
+
+    def listen(self, voice: str):
+        """Downloads the voice's sample sentence once, then plays it (in the background)."""
+        if "listen" in self.busy:
+            self.say("A sample is already playing")
+            return
+        self.status_bar.config(text=f"Playing a sample of {voice}\u2026")
+
+        def work():
+            play_audio(self.c.voice_sample(voice))
+
+        def done(result):
+            self.say(f"Sample of {voice}: {result}" if isinstance(result, Exception) else f"Played a sample of {voice}")
+
+        self.background("listen", work, done)
 
     def download_selected_voices(self):
         installed = {v["name"] for v in self.voice_rows if v["installed"]}
