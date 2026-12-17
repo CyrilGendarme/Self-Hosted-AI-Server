@@ -7,6 +7,8 @@ on the servers that have it, and every server offering a queue shares its load:
     comfy.<template>   images, edits, videos, storyboards (comfy.qwen21, comfy.txt2img_sd15)
     comfy.raw          raw ComfyUI workflows (admin keys), on the servers that allow it
     tts, stt           text to speech, speech to text
+    tts.clone          voice cloning (Chatterbox) with a reference clip given or registered on the hub
+    tts.clone.<voice>  voice cloning with a reference voice kept on a server (clone:<voice>)
 
 A jarvis-node agent on each AI server (fleet/jarvis_node.py) publishes what it offers
 (jarvis:fleet:node:<name>, expiring) and starts the workers of its queues when jobs wait.
@@ -41,6 +43,16 @@ def comfy_queue(template: str | None) -> str:
     return f"comfy.{slug(template)}" if template else "comfy.raw"
 
 
+def clone_queue(params: dict) -> str | None:
+    """A speech job in cloned voices: tts.clone when every reference travels with the job, else the
+    queue of the one server-held voice it uses (the servers that keep it)."""
+    clones = [v for v in requested_voices(params) if v and v.startswith("clone:")]
+    if not clones:
+        return None
+    held = sorted({v for v in clones if v not in (params.get("references") or {})})
+    return f"tts.clone.{slug(held[0][6:])}" if held else "tts.clone"
+
+
 def queue_for(kind: JobKind, params: dict) -> str:
     """The Celery queue of a job."""
     if not get_settings().fleet:
@@ -48,7 +60,7 @@ def queue_for(kind: JobKind, params: dict) -> str:
     if kind == JobKind.chat:
         return llm_queue(params.get("model") or get_settings().ollama_default_model)
     if kind == JobKind.audio_synthesize:
-        return "tts"
+        return clone_queue(params) or "tts"
     if kind == JobKind.audio_transcribe:
         return "stt"
     return comfy_queue(None if params.get("workflow") else params.get("template"))
@@ -95,10 +107,14 @@ def tts_voices() -> list[dict]:
     servers that have it."""
     out: dict[str, dict] = {}
     for node in nodes():
-        if node.get("version_ok") is False or "tts" not in (node.get("queues") or []):
+        queues = node.get("queues") or []
+        if node.get("version_ok") is False:
             continue
         for voice in node.get("voices") or []:
-            if isinstance(voice, dict) and voice.get("id"):
+            if not isinstance(voice, dict) or not voice.get("id"):
+                continue
+            clone = voice.get("engine") == "chatterbox"
+            if (f"tts.clone.{slug(voice['id'][6:])}" in queues) if clone else ("tts" in queues):
                 entry = out.setdefault(voice["id"], {**voice, "servers": []})
                 entry["servers"].append(node["name"])
     return sorted(out.values(), key=lambda v: (v.get("model") or v["id"], v.get("speaker_id") or 0))
@@ -122,7 +138,7 @@ def check_voices(params: dict) -> None:
     default = get_settings().piper_default_voice
     for voice in requested_voices(params):
         voice = voice or default
-        if voice.startswith("kokoro:"):
+        if voice.startswith(("kokoro:", "clone:")):
             continue
         if voice not in published:
             raise Unavailable(f"No server of the fleet offers the voice {voice!r}; see GET /api/v1/audio/voices")
@@ -155,6 +171,8 @@ def check_offered(queue: str) -> None:
         raise Unavailable(f"Fleet state unavailable (Redis): {e}") from e
     if not servers:
         what = (f"model {queue[4:]!r}" if queue.startswith("llm.") else
+                "voice cloning" if queue == "tts.clone" else
+                f"the cloned voice {queue[10:]!r}" if queue.startswith("tts.clone.") else
                 "raw workflows" if queue == "comfy.raw" else
                 f"template {queue[6:]!r}" if queue.startswith("comfy.") else queue)
         raise Unavailable(f"No server of the fleet offers {what} (queue {queue}); see GET /api/v1/fleet")

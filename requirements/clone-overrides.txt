@@ -1,0 +1,4 @@
+# Left out of requirements/clone.lock: the web demo (gradio) and Chinese word segmentation
+# (spacy-pkuseg, imported only if present: Chinese is still spoken, less well segmented).
+gradio ; python_version < "0"
+spacy-pkuseg ; python_version < "0"

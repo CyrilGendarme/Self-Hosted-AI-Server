@@ -248,6 +248,8 @@ class Controller:
             args.append("--tts")
         if "stt" in caps:
             args.append("--stt")
+        if "clone" in caps:
+            args.append("--clone")
         if not caps:
             args.append("--tts")
         python = (raw.get("process") or {}).get("python")
@@ -463,6 +465,55 @@ class Controller:
                 errors.append(f"{url}: {e}")
         raise RuntimeError(f"No sample for {name}: " + "; ".join(errors) if errors else f"{name}: not a voice name")
 
+    # -- Cloned voices (Chatterbox): reference clips kept on this server, offered as clone:<name>
+
+    def clone_dir(self) -> Path:
+        try:
+            return self.config().models_dir / "chatterbox-voices"
+        except Exception:
+            return ROOT / "models" / "chatterbox-voices"
+
+    def clone_voices(self) -> list[dict]:
+        out = []
+        folder = self.clone_dir()
+        for path in sorted(folder.glob("*.wav")) if folder.is_dir() else []:
+            language, seconds = None, None
+            try:
+                language = json.loads(path.with_suffix(".json").read_text(encoding="utf-8")).get("language")
+            except (OSError, ValueError, AttributeError):
+                pass
+            try:
+                seconds = wav_seconds(path.read_bytes())
+            except ValueError:
+                pass
+            out.append({"name": path.stem, "language": language, "seconds": seconds, "path": path})
+        return out
+
+    def add_clone_voice(self, source: Path, name: str, language: str | None) -> Path:
+        """A copy of a WAV clip (3 to 30 s, one person speaking) as a reference voice of this server."""
+        if not CLONE_NAME.match(name):
+            raise ValueError("Name: letters, digits, '_', '.', '-' (up to 64), starting with a letter or digit")
+        data = Path(source).read_bytes()
+        seconds = wav_seconds(data)
+        if not 3 <= seconds <= 30:
+            raise ValueError(f"The clip lasts {seconds:.1f} s: choose 3 to 30 seconds of one person speaking")
+        folder = self.clone_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{name}.wav"
+        target.write_bytes(data)
+        meta = target.with_suffix(".json")
+        if language:
+            meta.write_text(json.dumps({"language": language}), encoding="utf-8")
+        else:
+            meta.unlink(missing_ok=True)
+        return target
+
+    def delete_clone_voice(self, name: str) -> None:
+        if not CLONE_NAME.match(name):
+            raise ValueError(f"Not a voice name: {name!r}")
+        for ext in (".wav", ".json"):
+            (self.clone_dir() / f"{name}{ext}").unlink(missing_ok=True)
+
     def download_script(self, kind: str, *args) -> list:
         name = {"comfy": "download-comfy-models", "voice": "download-piper-voice"}[kind]
         if kind == "voice":
@@ -484,6 +535,21 @@ class Controller:
 
 
 # endregion
+
+CLONE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+CLONE_LANGUAGES = ("fr", "en", "de", "es", "it", "pt", "nl", "pl", "ru", "tr", "sv", "da", "no", "fi", "el",
+                   "ar", "he", "hi", "ja", "ko", "ms", "sw", "zh")  # Chatterbox Multilingual
+
+
+def wav_seconds(data: bytes) -> float:
+    import io
+    import wave
+    try:
+        with wave.open(io.BytesIO(data), "rb") as w:
+            return w.getnframes() / float(w.getframerate() or 1)
+    except (wave.Error, EOFError) as e:
+        raise ValueError(f"Not a WAV file ({e}): convert it first, e.g. ffmpeg -i clip.mp3 clip.wav") from e
+
 
 def play_audio(path: Path) -> None:
     """Plays a sound file to the end, with what the system has (no extra Python package):
@@ -827,7 +893,7 @@ class App:
         ttk.Label(top, text="Chat models (Ollama)", style="Big.TLabel").pack(anchor="w")
         self.ollama_note = ttk.Label(top, text="")
         self.ollama_note.pack(anchor="w")
-        self.models_view = ttk.Treeview(top, columns=("offered", "size", "params"), height=7)
+        self.models_view = ttk.Treeview(top, columns=("offered", "size", "params"), height=5)
         self.models_view.heading("#0", text="Model")
         self.models_view.column("#0", width=300)
         for col, width, title in (("offered", 150, "Offered to the hub"), ("size", 100, "Size"),
@@ -877,6 +943,21 @@ class App:
         self.packs_view.column("what", width=300)
         self.packs_view.pack(fill="x", pady=4)
         ttk.Button(left, text="Download selected pack", command=self.download_pack).pack(anchor="w")
+
+        ttk.Label(left, text="Cloned voices (Chatterbox)", style="Big.TLabel").pack(anchor="w", pady=(10, 0))
+        self.clone_view = ttk.Treeview(left, columns=("listen", "language", "length"), height=3)
+        for col, text, width in (("#0", "Reference voice (clone:<name>)", 220), ("listen", "\U0001F50A", 34),
+                                 ("language", "Language", 80), ("length", "Length", 70)):
+            self.clone_view.heading(col, text=text)
+            self.clone_view.column(col, width=width, stretch=col == "#0", anchor="center" if col == "listen" else "w")
+        self.clone_view.pack(fill="x", pady=4)
+        self.clone_view.bind("<ButtonRelease-1>", self.clone_clicked)
+        crow = ttk.Frame(left)
+        crow.pack(fill="x")
+        ttk.Button(crow, text="Add from a WAV file\u2026", command=self.add_clone_voice).pack(side="left")
+        ttk.Button(crow, text="Delete", command=self.delete_clone_voice).pack(side="left", padx=4)
+        self.clone_note = ttk.Label(crow, text="", foreground="#666")
+        self.clone_note.pack(side="left", padx=6)
 
         right = ttk.Frame(bottom, padding=(16, 0, 0, 0))
         right.pack(side="left", fill="y")
@@ -929,7 +1010,8 @@ class App:
                 models, error = self.c.ollama_list(), None
             except Exception as e:
                 models, error = [], e
-            return models, error, self.c.comfy_packs(), self.c.comfy_installed(), self.c.voice_catalog()
+            return (models, error, self.c.comfy_packs(), self.c.comfy_installed(), self.c.voice_catalog(),
+                    self.c.clone_voices())
 
         self.background("models", work, self.show_models)
 
@@ -937,7 +1019,7 @@ class App:
         if isinstance(result, Exception):
             self.say(f"models: {result}")
             return
-        models, error, packs, comfy, voices = result
+        models, error, packs, comfy, voices, clones = result
         self.installed_models = [m["name"] for m in models]
         try:
             self.raw = self.c.raw_config()
@@ -966,6 +1048,7 @@ class App:
         for p in packs:
             state = "no ComfyUI" if not comfy else {True: "yes", False: "no", None: "?"}[p["installed"]]
             self.packs_view.insert("", "end", iid=p["name"], text=p["name"], values=(state, p["what"]))
+        self.show_clone_voices(clones)
         self.voice_rows = voices
         languages = self.c.voice_languages(voices)
         current = self.voice_language_codes.get(self.voice_language.get(), "fr_FR")
@@ -1132,6 +1215,72 @@ class App:
             return
         self.listen(selected[0])
 
+    def show_clone_voices(self, clones: list[dict]):
+        self.clone_view.delete(*self.clone_view.get_children())
+        for v in clones:
+            self.clone_view.insert("", "end", iid=v["name"], text=v["name"], values=(
+                "\U0001F50A", v["language"] or "any", f"{v['seconds']:.1f} s" if v["seconds"] else "?"))
+        on = "clone" in (self.raw.get("capabilities") or {})
+        self.clone_note.config(text=("offered to the hub" if on else
+                                     "Voice cloning is off (Capabilities tab)") if clones else
+                               "A clip of 5 to 30 s of one person speaking, with their permission")
+
+    def clone_clicked(self, event):
+        row = self.clone_view.identify_row(event.y)
+        if row and self.clone_view.identify_region(event.x, event.y) == "cell" and \
+                self.clone_view.identify_column(event.x) == "#1":
+            self.play_file(self.c.clone_dir() / f"{row}.wav", f"clone:{row}")
+
+    def play_file(self, path: Path, label: str):
+        if "listen" in self.busy:
+            self.say("A sample is already playing")
+            return
+        self.status_bar.config(text=f"Playing {label}\u2026")
+        self.background("listen", lambda: play_audio(path), lambda result: self.say(
+            f"{label}: {result}" if isinstance(result, Exception) else f"Played {label}"))
+
+    def add_clone_voice(self):
+        from tkinter import filedialog, messagebox, simpledialog
+        source = filedialog.askopenfilename(parent=self.root, title="A WAV clip of the voice to clone (3 to 30 s)",
+                                            filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")])
+        if not source:
+            return
+        if not messagebox.askyesno("Voice cloning", "Do you have this person's permission to clone their voice? "
+                                   "Anyone using the hub could then speak with it.", parent=self.root):
+            return
+        default = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(source).stem)[:64].lstrip("_.-") or "voice"
+        name = simpledialog.askstring("Voice cloning", "Name (clients ask for the voice clone:<name>):",
+                                      initialvalue=default, parent=self.root)
+        if not name:
+            return
+        language = simpledialog.askstring(
+            "Voice cloning", f"Language of the clip ({', '.join(CLONE_LANGUAGES)}), or empty:",
+            initialvalue="fr", parent=self.root)
+        language = (language or "").strip().lower() or None
+        if language and language not in CLONE_LANGUAGES:
+            messagebox.showerror("Voice cloning", f"Chatterbox does not speak {language!r}", parent=self.root)
+            return
+        try:
+            self.c.add_clone_voice(Path(source), name.strip(), language)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Voice cloning", str(e), parent=self.root)
+            return
+        self.say(f"Reference voice clone:{name} added (the agent offers it within a minute)")
+        self.refresh_models()
+
+    def delete_clone_voice(self):
+        from tkinter import messagebox
+        selected = self.clone_view.selection()
+        if not selected:
+            self.say("Select a reference voice first")
+            return
+        if not messagebox.askyesno("Voice cloning", f"Delete {', '.join(selected)} from this server?",
+                                   parent=self.root):
+            return
+        for name in selected:
+            self.c.delete_clone_voice(name)
+        self.refresh_models()
+
     def offered_speakers(self) -> dict:
         """capabilities.tts.voices as saved: {model: "all" | [speaker names]} ("auto": {})."""
         spec = (self.raw.get("capabilities") or {}).get("tts")
@@ -1294,7 +1443,7 @@ class App:
         for col, title in enumerate(("Capability", "On", "Jobs at once", "Always on", "")):
             ttk.Label(grid, text=title, font=("TkDefaultFont", 10, "bold")).grid(row=0, column=col, sticky="w", padx=6)
         labels = {"llm": "Chat (Ollama)", "comfy": "Images / video (ComfyUI)",
-                  "tts": "Text to speech", "stt": "Speech to text"}
+                  "tts": "Text to speech", "stt": "Speech to text", "clone": "Voice cloning (Chatterbox)"}
         for row, cap in enumerate(jn.CAPABILITIES, start=1):
             v = {"on": tk.BooleanVar(), "max": tk.IntVar(value=1), "always_on": tk.BooleanVar()}
             ttk.Label(grid, text=labels[cap]).grid(row=row, column=0, sticky="w", padx=6, pady=3)
@@ -1305,8 +1454,12 @@ class App:
             self.cap_vars[cap] = v
             for var in v.values():
                 var.trace_add("write", lambda *_: self.mark_dirty())
-        hint = {"llm": "models: Models tab"}
-        ttk.Label(grid, text=hint["llm"], foreground="#666").grid(row=1, column=4, sticky="w")
+        hints = {"llm": "models: Models tab",
+                 "clone": "heavy: ~3.2 GB of models + PyTorch (~1 GB) on first job, slow on CPU, "
+                          "~8 GB of RAM; reference voices: Models tab"}
+        for row, cap in enumerate(jn.CAPABILITIES, start=1):
+            if cap in hints:
+                ttk.Label(grid, text=hints[cap], foreground="#666").grid(row=row, column=4, sticky="w")
 
         ttk.Label(tab, text="ComfyUI templates", style="Big.TLabel").pack(anchor="w", pady=(14, 2))
         opts = ttk.Frame(tab)
@@ -1421,6 +1574,8 @@ class App:
                     return
             if cap in ("tts", "stt"):
                 spec.setdefault("memory", "4g")
+            if cap == "clone":
+                spec.setdefault("memory", "10g")
             caps[cap] = spec
         if not caps:
             messagebox.showerror("Save", "Nothing offered. To stop working for the hub, use Disconnect instead.")

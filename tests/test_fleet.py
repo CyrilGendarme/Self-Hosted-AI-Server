@@ -576,3 +576,30 @@ def test_agent_offers_its_piper_voices_and_speakers(node, tmp_path, monkeypatch)
     a.tick()
     (label, queues, env), = a.backend.started
     assert queues == ["tts"] and json.loads(env["JARVIS_PIPER_SPEAKERS"])["fr_FR-mls-medium"] == ["3698", "123", "nobody"]
+
+
+def test_agent_offers_voice_cloning_with_its_own_venv(node, tmp_path):
+    voices = tmp_path / "models" / "chatterbox-voices"
+    voices.mkdir(parents=True)
+    (voices / "marie.wav").write_bytes(b"RIFF")
+    (voices / "marie.json").write_text('{"language": "fr"}')
+    config = tmp_path / "c.toml"
+    config.write_text(f'[node]\nname = "laptop"\nmode = "process"\nstate_dir = "{tmp_path.as_posix()}"\n'
+                      f'repository = "{ROOT.as_posix()}"\nmodels_dir = "{(tmp_path / "models").as_posix()}"\n'
+                      '[connection]\nredis_host = "127.0.0.1"\n[capabilities]\nclone = { max = 1 }\n')
+    a = node.Agent(node.Config(config))
+    a.backend, a.redis = FakeBackend(), AgentRedis()
+    a.snapshots.refresh = lambda: {"version": "v1", "path": ROOT}
+    a.redis.data[node.HUB_KEY] = json.dumps({"version": "v1"})
+    state = a.tick()
+    assert state["queues"] == ["tts.clone", "tts.clone.marie"]
+    assert state["voices"] == [{"id": "clone:marie", "name": "marie", "engine": "chatterbox", "language": "fr"}]
+
+    backend = node.ProcessBackend(node.Config(config))
+    unit = node.Config(config).units()["clone"]
+    snapshot = {"path": ROOT, "version": "v1"}
+    assert [p.name for p in backend._locks(unit, snapshot)][0] == "clone.lock"
+    assert backend.venv_of(unit).name == "venv-clone"
+    assert backend.model_paths()["JARVIS_CHATTERBOX_VOICES_DIR"].endswith("chatterbox-voices")
+    tts = node.Unit("tts", {"max": 1, "min": 1, "always_on": False}, 0)
+    assert backend.venv_of(tts).name == "venv" and "clone.lock" not in [p.name for p in backend._locks(tts, snapshot)]

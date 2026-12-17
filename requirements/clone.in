@@ -1,0 +1,4 @@
+# Voice cloning (fleet capability "clone"): Chatterbox Multilingual, MIT license (Resemble AI)
+chatterbox-tts==0.1.7
+# resemble-perth (its watermark) imports pkg_resources, gone from setuptools 81
+setuptools<81

@@ -279,3 +279,35 @@ def test_speaker_samples_and_offered_speakers_saved(gui, state, voices):
     raw["capabilities"]["tts"] = {"max": 1, "voices": {"fr_FR-mls-medium": ["1840", "3698"], "x.y-z": "all"}}
     c.save_raw_config(raw)
     assert c.config().capabilities["tts"]["voices"]["fr_FR-mls-medium"] == ["1840", "3698"]
+
+
+def test_clone_voices_added_checked_and_deleted(gui, state, tmp_path):
+    import io
+    import wave
+
+    def clip(seconds):
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+            w.writeframes(b"\0\0" * int(16000 * seconds))
+        return out.getvalue()
+
+    c = gui.Controller(str(state))
+    assert c.clone_dir() == c.config().models_dir / "chatterbox-voices"
+    folder = tmp_path / "chatterbox-voices"
+    c.clone_dir = lambda: folder
+    good, short = tmp_path / "good.wav", tmp_path / "short.wav"
+    good.write_bytes(clip(6))
+    short.write_bytes(clip(1))
+    c.add_clone_voice(good, "marie", "fr")
+    with pytest.raises(ValueError, match="1.0 s"):
+        c.add_clone_voice(short, "paul", None)
+    with pytest.raises(ValueError, match="Name"):
+        c.add_clone_voice(good, "../x", None)
+    (tmp_path / "song.mp3").write_bytes(b"ID3")
+    with pytest.raises(ValueError, match="WAV"):
+        c.add_clone_voice(tmp_path / "song.mp3", "song", None)
+    voices = c.clone_voices()
+    assert [(v["name"], v["language"], round(v["seconds"])) for v in voices] == [("marie", "fr", 6)]
+    c.delete_clone_voice("marie")
+    assert c.clone_voices() == [] and not list(folder.iterdir())

@@ -122,8 +122,14 @@ docker run --rm -e "DML=$TORCH_DIRECTML_VERSION" -v "$ROOT:/src:ro" -v "$T:/t" -
   $C --no-annotate --no-emit-index-url --extra-index-url https://download.pytorch.org/whl/cpu -o /t/comfyui.txt comfyui.in
   echo "torch-directml==$DML" >> comfyui.in
   uv pip compile -q --python-platform x86_64-pc-windows-msvc --python-version 3.12 --no-header --no-annotate comfyui.in -o /t/directml.txt
+  cp /src/requirements/clone.in /src/requirements/clone-overrides.txt .
+  uv pip compile -q --python-version 3.12 --generate-hashes --no-header --emit-index-url \
+    --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+    --index-strategy unsafe-best-match --override clone-overrides.txt pyproject.toml clone.in -o /t/clone.lock
   chown -R '"$(id -u):$(id -g)"' /t'
 cp "$T/api.lock" "$T/audio.lock" "$ROOT/requirements/"
+{ sed -n '1,4p' "$ROOT/requirements/clone.lock"; cat "$T/clone.lock"; } > "$T/clone.with-header" \
+  && mv "$T/clone.with-header" "$ROOT/requirements/clone.lock"
 { echo "# ComfyUI $COMFYUI_VERSION + VideoHelperSuite dependencies, resolved for Python 3.12 (scripts/update-pins.sh)."
   echo "# Used as pip constraints (-c): versions only, so the same file works on Linux and Windows."
   echo "# torch / torchvision / torchaudio are not here: TORCH_VERSION in versions.env and the GPU index decide them."

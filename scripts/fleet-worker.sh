@@ -23,6 +23,8 @@
 #       --voice NAME             one more Piper voice (repeatable)
 #       --voice-languages en,fr  every pinned Piper voice of these languages
 #       --stt                    speech to text (the hub's Whisper model, downloaded on first use)
+#       --clone                  voice cloning (Chatterbox, 23 languages): heavy, ~3 GB of models
+#                                and PyTorch, slow on CPU; reference voices in models/chatterbox-voices
 #     Other:
 #       --mode auto|docker|process  how workers run (default auto: Docker when usable)
 #       --yes                    no questions
@@ -51,7 +53,7 @@ cron_remove() { command -v crontab >/dev/null && (crontab -l 2>/dev/null | grep 
 
 cmd_install() {
   local code="" code_file="" llm="" llm_max=1 ollama=native images="" video=0 storyboard=0 gpu="" comfy_max=1
-  local raw=0 tts=0 stt=0 voices=() voice_langs="" mode=auto
+  local raw=0 tts=0 stt=0 clone=0 voices=() voice_langs="" mode=auto
   while [ $# -gt 0 ]; do case "$1" in
     --join) code="${2:?--join CODE}"; shift 2 ;;
     --join-file) code_file="${2:?--join-file FILE}"; shift 2 ;;
@@ -68,6 +70,7 @@ cmd_install() {
     --voice) tts=1; voices+=("${2:?}"); shift 2 ;;
     --voice-languages) tts=1; voice_langs="${2//,/ }"; shift 2 ;;
     --stt) stt=1; shift ;;
+    --clone) clone=1; shift ;;
     --mode) mode="${2:?}"; shift 2 ;;
     --yes|-y) export ASSUME_YES=1; shift ;;
     -h|--help) usage ;;
@@ -89,8 +92,8 @@ cmd_install() {
   [ "$video" = 0 ] || { models+=(sd15 animatediff); templates+=(animatediff_txt2vid animatediff_txt2vid_1080p); }
   [ "$storyboard" = 0 ] || { models+=(qwen21); templates+=(qwen21 qwen21_edit); }
   local comfy=0; [ "${#templates[@]}" = 0 ] || comfy=1
-  [ -n "$llm" ] || [ "$comfy" = 1 ] || [ "$tts" = 1 ] || [ "$stt" = 1 ] \
-    || die "Offers nothing: choose --llm, --images, --video, --storyboard, --tts and/or --stt"
+  [ -n "$llm" ] || [ "$comfy" = 1 ] || [ "$tts" = 1 ] || [ "$stt" = 1 ] || [ "$clone" = 1 ] \
+    || die "Offers nothing: choose --llm, --images, --video, --storyboard, --tts, --stt and/or --clone"
 
   step 1 "Prerequisites"
   command -v python3 >/dev/null || die "python3 required (3.10+)"
@@ -130,6 +133,7 @@ print(j.decode_join(os.environ["JOIN_CODE"])["worker_env"].get("JARVIS_OLLAMA_DE
   fi
   [ "$tts" = 0 ] || args+=(--tts)
   [ "$stt" = 0 ] || args+=(--stt)
+  [ "$clone" = 0 ] || args+=(--clone)
   joined="$(python3 "$AGENT" "${args[@]}")" || die "Join code refused (above)"
   local name hub config
   name="$(json_get name <<<"$joined")"; hub="$(json_get hub <<<"$joined")"; config="$(json_get config <<<"$joined")"
@@ -181,7 +185,8 @@ print(j.decode_join(os.environ["JOIN_CODE"])["worker_env"].get("JARVIS_OLLAMA_DE
     info "Kokoro voices: downloaded by the first Kokoro job (models/kokoro)"
   fi
   [ "$stt" = 0 ] || info "Whisper $(json_get worker_env JARVIS_WHISPER_MODEL <<<"$joined" | grep . || echo small): downloaded by the first transcription (models/whisper)"
-  [ "$tts$stt" != 00 ] || info "Skipped"
+  [ "$clone" = 0 ] || info "Voice cloning: its models (~3.2 GB, models/chatterbox) and packages (PyTorch) come with its first job"
+  [ "$tts$stt$clone" != 000 ] || info "Skipped"
 
   step 6 "Start"
   python3 "$AGENT" check -c "$config" || warn "Check failed (above): the agent keeps retrying; logs in $STATE/logs"

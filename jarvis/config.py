@@ -58,6 +58,12 @@ class Settings(BaseSettings):
     # {"fr_FR-mls-medium": ["1840", "3698"], ...}; a model not named offers all its speakers
     piper_speakers: str = ""
 
+    # Voice cloning (Chatterbox Multilingual): the clone workers only
+    chatterbox_dir: Path = Path("/models/chatterbox")
+    chatterbox_voices_dir: Path = Path("/models/chatterbox-voices")  # this server's reference voices
+    chatterbox_revision: str = "5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18"  # ResembleAI/chatterbox
+    chatterbox_device: str = "auto"  # auto (cuda if there is one), cpu, cuda
+
     # Storage of generated files: "local" (a folder) or "s3" (R2-storage / Garage, any S3)
     storage_backend: str = "local"
     storage_local_root: Path = Path("/data/outputs")

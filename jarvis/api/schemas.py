@@ -103,6 +103,10 @@ class SynthesizeRequest(BaseModel):
     pause_ms: int = Field(300, ge=0, le=5000, description="Silence between lines")
     length_scale: float | None = Field(None, gt=0.1, lt=5, description=">1 slower, <1 faster")
     speaker_id: int | None = None
+    exaggeration: float | None = Field(None, ge=0.25, le=2.0,
+                                       description="Cloned voices (clone:<name>): expressiveness, default 0.5")
+    cfg_weight: float | None = Field(None, ge=0.0, le=1.0,
+                                     description="Cloned voices: how closely the pace follows the reference, default 0.5")
     profile: str | None = PROFILE_FIELD
 
     @model_validator(mode="after")

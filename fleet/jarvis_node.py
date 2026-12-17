@@ -6,7 +6,8 @@ JARVIS fleet agent: one per AI server (the hub machine included), joining and le
 any time. Adapted from django-celery-batch-runner's workers_fleet_orchestration/agent/fleet_agent.py.
 
 It offers this server's capabilities to the hub and runs their Celery workers on demand:
-  - capabilities: llm (Ollama models), comfy (ComfyUI workflow templates), tts, stt; each one a
+  - capabilities: llm (Ollama models), comfy (ComfyUI workflow templates), tts, stt, clone (voice
+    cloning: Chatterbox, heavy: several GB, slow on CPU); each one a
     worker subscribed to one queue per model / template (llm.qwen3_4b-instruct, comfy.qwen21...)
   - "auto": the Ollama models this server has, the templates whose nodes and model files its
     ComfyUI has; an engine down offers nothing (the hub refuses those jobs: 503, not a wait)
@@ -65,8 +66,9 @@ DEFAULT_REPOSITORY = AGENT_DIR.parent
 NODE_KEY = "jarvis:fleet:node:{name}"
 HUB_KEY = "jarvis:fleet:hub"
 BUSY_KEY = "jarvis:fleet:busy:{node}"
-CAPABILITIES = ("llm", "comfy", "tts", "stt")
-TARGET = {"llm": "api", "comfy": "api", "tts": "audio", "stt": "audio"}  # Dockerfile targets
+CAPABILITIES = ("llm", "comfy", "tts", "stt", "clone")
+# Dockerfile targets; process mode: "clone" has a virtualenv of its own (its PyTorch differs)
+TARGET = {"llm": "api", "comfy": "api", "tts": "audio", "stt": "audio", "clone": "clone"}
 SNAPSHOT_ITEMS = ("jarvis", "workflows", "requirements", "Dockerfile")
 SNAPSHOT_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "static")
 # ComfyUI nodes whose file choices are inputs, not installed models (checked by the job itself)
@@ -272,7 +274,7 @@ class Config:
                 spec["voices"] = check_tts_voices(spec.get("voices", "auto"))
             self.capabilities[capability] = spec
         if not self.capabilities:
-            raise ValueError("No [capabilities]: what this server offers (llm, comfy, tts, stt)")
+            raise ValueError("No [capabilities]: what this server offers (llm, comfy, tts, stt, clone)")
 
         self.connection = raw.get("connection", {})
         self.tunnel = raw.get("tunnel") or None
@@ -414,6 +416,22 @@ def piper_voices(folder: Path, wanted="auto") -> tuple[list[dict], str]:
     if absent:
         notes.append(f"not installed here: {', '.join(absent)}")
     return out, "; ".join(notes)
+
+
+def clone_voices(folder: Path) -> list[dict]:
+    """The reference voices kept on this server for voice cloning: <name>.wav (+ <name>.json with its
+    language), offered as clone:<name> (what jarvis/engines/chatterbox.py local_voices finds)."""
+    out = []
+    for path in sorted(folder.glob("*.wav")) if folder.is_dir() else []:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", path.stem):
+            continue
+        language = None
+        try:
+            language = json.loads(path.with_suffix(".json").read_text(encoding="utf-8")).get("language")
+        except (OSError, ValueError, AttributeError):
+            pass
+        out.append({"id": f"clone:{path.stem}", "name": path.stem, "engine": "chatterbox", "language": language})
+    return out
 
 
 def ollama_models(url: str) -> list[str]:
@@ -775,18 +793,26 @@ class ProcessBackend(Backend):
 
     def __init__(self, config: Config):
         super().__init__(config)
-        self.venv = config.state_dir / "venv"
+        self.venv = config.state_dir / "venv"  # api / audio targets; clone: venv-clone
         self.run_dir = config.state_dir / "run" / "workers"
         self.python = config.process.get("python") or sys.executable
-        self.bin = self.venv / ("Scripts" if WINDOWS else "bin")
+
+    def venv_of(self, unit: Unit) -> Path:
+        return self.venv.with_name("venv-clone") if unit.target == "clone" else self.venv
+
+    def bin_of(self, unit: Unit) -> Path:
+        return self.venv_of(unit) / ("Scripts" if WINDOWS else "bin")
 
     def _locks(self, unit: Unit, snapshot: dict) -> list[Path]:
-        names = ["api.lock"] + (["audio.lock"] if unit.target == "audio" else [])
+        if unit.target == "clone":  # a complete environment of its own (api packages included)
+            names = ["clone.lock"]
+        else:
+            names = ["api.lock"] + (["audio.lock"] if unit.target == "audio" else [])
         if WINDOWS and (snapshot["path"] / "requirements" / "windows-extra.lock").exists():
             names.append("windows-extra.lock")
         return [snapshot["path"] / "requirements" / n for n in names]
 
-    def _installable(self, lock: Path) -> Path:
+    def _installable(self, lock: Path, venv: Path | None = None) -> Path:
         """The lock as pip installs it here: Windows, without its packages that don't exist there."""
         if not WINDOWS:
             return lock
@@ -799,7 +825,7 @@ class ProcessBackend(Backend):
                 skip = False
             if not skip:
                 kept.append(line)
-        filtered = self.venv / "locks" / lock.name
+        filtered = (venv or self.venv) / "locks" / lock.name
         filtered.parent.mkdir(parents=True, exist_ok=True)
         filtered.write_text("".join(kept), encoding="utf-8")
         return filtered
@@ -808,30 +834,35 @@ class ProcessBackend(Backend):
         return "venv:" + ",".join(files_hash(p) for p in self._locks(unit, snapshot))
 
     def is_built(self, unit, snapshot):
-        marker = self.venv / ".python"
+        venv = self.venv_of(unit)
+        marker = venv / ".python"
         if not marker.exists() or marker.read_text().strip() != self.python:
             return False
-        return all((self.venv / f".{p.name}").exists() and (self.venv / f".{p.name}").read_text() == files_hash(p)
+        return all((venv / f".{p.name}").exists() and (venv / f".{p.name}").read_text() == files_hash(p)
                    for p in self._locks(unit, snapshot))
 
     def build(self, unit, snapshot):
-        marker = self.venv / ".python"
+        venv = self.venv_of(unit)
+        marker = venv / ".python"
         if not marker.exists() or marker.read_text().strip() != self.python:
-            log(f"virtualenv ({self.python})")
-            shutil.rmtree(self.venv, ignore_errors=True)
-            created = run([self.python, "-m", "venv", str(self.venv)], 600)
+            log(f"virtualenv {venv.name} ({self.python})")
+            shutil.rmtree(venv, ignore_errors=True)
+            created = run([self.python, "-m", "venv", str(venv)], 600)
             if created.returncode != 0:
                 raise RuntimeError(f"virtualenv not created: {created.stderr.strip()[-300:]}")
             marker.write_text(self.python)
         for lock in self._locks(unit, snapshot):
-            stamp = self.venv / f".{lock.name}"
+            stamp = venv / f".{lock.name}"
             if stamp.exists() and stamp.read_text() == files_hash(lock):
                 continue
             log(f"dependencies: {lock.name} (in the background)")
             # Windows: its extra lock along with each lock (what that lock's packages need there)
             extra = [f for f in self._locks(unit, snapshot) if f.name == "windows-extra.lock" and f != lock]
-            installed = run([str(self.bin / "python"), "-m", "pip", "install", "--quiet", "--require-hashes",
-                             *(a for f in [lock, *extra] for a in ("-r", str(self._installable(f))))], 3600)
+            # clone.lock is complete but leaves out what chatterbox-tts declares and never needs (gradio)
+            no_deps = ["--no-deps"] if lock.name == "clone.lock" else []
+            installed = run([str(self.bin_of(unit) / "python"), "-m", "pip", "install", "--quiet", "--require-hashes",
+                             *no_deps, *(a for f in [lock, *extra] for a in ("-r", str(self._installable(f, venv))))],
+                            3600)
             if installed.returncode != 0:
                 raise RuntimeError("dependencies not installable here: " + installed.stderr.strip()[-300:])
             stamp.write_text(files_hash(lock))
@@ -851,17 +882,19 @@ class ProcessBackend(Backend):
     def model_paths(self):
         m = self.config.models_dir
         return {"JARVIS_PIPER_VOICES_DIR": str(m / "piper"), "JARVIS_WHISPER_DOWNLOAD_ROOT": str(m / "whisper"),
-                "HF_HOME": str(m / "kokoro" / "huggingface")}
+                "HF_HOME": str(m / "kokoro" / "huggingface"), "JARVIS_CHATTERBOX_DIR": str(m / "chatterbox"),
+                "JARVIS_CHATTERBOX_VOICES_DIR": str(m / "chatterbox-voices")}
 
     def start(self, unit, snapshot, version, env, env_hash, tag):
         node = unit.node(self.config.name, tag)
         system = {k: os.environ[k] for k in WINDOWS_ENV if WINDOWS and k in os.environ}
         env = {**system, **env, "PYTHONPATH": str(snapshot["path"]), "HOME": os.environ.get("HOME", str(Path.home())),
-               "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+               "PATH": f"{self.bin_of(unit)}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
                "JARVIS_WORKFLOWS_DIR": str(snapshot["path"] / "workflows"),
                "JARVIS_STORAGE_LOCAL_ROOT": env.get("JARVIS_STORAGE_LOCAL_ROOT") or str(self.config.repository / "data" / "outputs")}
         worker_id = f"{unit.label}-{tag}"
-        command = [str(self.bin / "python"), "-c", CELERY_WINDOWS] if WINDOWS else [str(self.bin / "celery")]
+        command = ([str(self.bin_of(unit) / "python"), "-c", CELERY_WINDOWS] if WINDOWS
+                   else [str(self.bin_of(unit) / "celery")])
         pid = start_detached([*command, *self.celery_args(unit, tag, windows=WINDOWS)],
                              self.config.state_dir / "logs" / f"{unit.label}.log", env=env, cwd=str(snapshot["path"]))
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -955,7 +988,8 @@ class DockerBackend(Backend):
 
     def model_paths(self):
         return {"JARVIS_PIPER_VOICES_DIR": "/models/piper", "JARVIS_WHISPER_DOWNLOAD_ROOT": "/models/whisper",
-                "HF_HOME": "/models/kokoro/huggingface"}
+                "HF_HOME": "/models/kokoro/huggingface", "JARVIS_CHATTERBOX_DIR": "/models/chatterbox",
+                "JARVIS_CHATTERBOX_VOICES_DIR": "/models/chatterbox-voices"}
 
     def start(self, unit, snapshot, version, env, env_hash, tag):
         image = self._image(unit, snapshot)
@@ -982,6 +1016,12 @@ class DockerBackend(Backend):
                 (models / sub).mkdir(parents=True, exist_ok=True)
             args += ["-v", f"{models / 'piper'}:/models/piper:ro", "-v", f"{models / 'whisper'}:/models/whisper",
                      "-v", f"{models / 'kokoro'}:/models/kokoro"]
+        if unit.target == "clone":
+            models = self.config.models_dir
+            for sub in ("chatterbox", "chatterbox-voices"):
+                (models / sub).mkdir(parents=True, exist_ok=True)
+            args += ["-v", f"{models / 'chatterbox'}:/models/chatterbox",
+                     "-v", f"{models / 'chatterbox-voices'}:/models/chatterbox-voices:ro"]
         for volume in self.config.docker.get("volumes") or []:
             args += ["-v", os.path.expanduser(volume)]
         if unit.spec.get("cpus"):
@@ -1043,6 +1083,7 @@ class Agent:
         self.detected_at = 0.0
         self.engines = {}
         self.voices: list[dict] = []  # Piper voices offered (tts)
+        self.clone_voices: list[dict] = []  # reference voices kept here (clone)
         self.last_activity = {}
         self.pending_since = {}
         self.update_note = ""
@@ -1161,6 +1202,10 @@ class Agent:
                         unit.note = "; ".join(f"{t}: {', '.join(m[:2])}" for t, m in sorted(lacking.items()))
                     unit.offer = wanted
                     unit.queues = [f"comfy.{slug(t)}" for t in wanted] + (["comfy.raw"] if spec.get("raw") else [])
+                elif unit.capability == "clone":
+                    self.clone_voices = clone_voices(self.config.models_dir / "chatterbox-voices")
+                    unit.offer = ["clone"] + [v["id"] for v in self.clone_voices]
+                    unit.queues = ["tts.clone"] + [f"tts.clone.{slug(v['name'])}" for v in self.clone_voices]
                 elif unit.capability == "tts":
                     self.voices, unit.note = piper_voices(self.config.models_dir / "piper", spec["voices"])
                     unit.offer = [v["id"] for v in self.voices]
@@ -1324,7 +1369,8 @@ class Agent:
             "queues": sorted({q for u in offered for q in u.queues}) if version_ok and not self.stopping else [],
             "capabilities": {u.capability: u.offer for u in offered},
             # Piper voices of the tts capability, with their language (the hub lists them)
-            "voices": self.voices if any(u.capability == "tts" for u in offered) else [],
+            "voices": (self.voices if any(u.capability == "tts" for u in offered) else [])
+                      + (self.clone_voices if any(u.capability == "clone" for u in offered) else []),
             "engines": self.engines,
             "units": units_state,
             "workers": [{k: w.get(k) for k in ("id", "unit", "node", "since", "stopping_since")} for w in workers],
@@ -1652,8 +1698,10 @@ def command_join(args) -> int:
         capabilities["tts"] = {"max": 1, "memory": "4g"}
     if args.stt:
         capabilities["stt"] = {"max": 1, "memory": "4g"}
+    if getattr(args, "clone", False):
+        capabilities["clone"] = {"max": 1, "memory": "10g"}
     if not capabilities:
-        print("join: nothing offered (--llm, --comfy-templates, --tts, --stt)", file=sys.stderr)
+        print("join: nothing offered (--llm, --comfy-templates, --tts, --stt, --clone)", file=sys.stderr)
         return 1
     state = Path(os.path.expanduser(args.state_dir))
     for folder in (state, state / "run", state / "logs"):
@@ -1728,6 +1776,8 @@ def main() -> int:
     parser.add_argument("--comfy-max", type=int, default=1, help="join: ComfyUI jobs at once")
     parser.add_argument("--raw", action="store_true", help="join: also raw ComfyUI workflows (admin keys)")
     parser.add_argument("--tts", action="store_true", help="join: offer text to speech")
+    parser.add_argument("--clone", action="store_true",
+                        help="join: offer voice cloning (Chatterbox: ~3 GB of models, PyTorch; slow on CPU)")
     parser.add_argument("--stt", action="store_true", help="join: offer speech to text")
     parser.add_argument("--python", help="join: the Python of process-mode workers' virtualenv (default: this one)")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434", help="join: this server's Ollama")
