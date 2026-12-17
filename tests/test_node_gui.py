@@ -163,3 +163,41 @@ def test_platform_commands(gui, state):
     script = "fleet-worker.ps1" if gui.WINDOWS else "fleet-worker.sh"
     assert connect[-2].endswith(script) and connect[-1] == "start"
     assert leave[-1] == "leave"
+
+
+def test_voice_catalog_order_and_installed(gui, state, tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    (root / "requirements").mkdir(parents=True)
+    (root / "requirements" / "piper-voices.lock").write_text(
+        "# voice  sha256(.onnx)  sha256(.onnx.json)\n"
+        "de_DE-thorsten-high a b\n"
+        "en_GB-alan-medium a b\n"
+        "en_US-amy-low a b\n"
+        "en_US-lessac-high a b\n"
+        "fr_FR-gilles-low a b\n"
+        "fr_FR-siwis-medium a b\n"
+        "fr_FR-mls_1840-x_low a b\n")
+    monkeypatch.setattr(gui, "ROOT", root)
+    c = gui.Controller(str(state))
+    voices = tmp_path / "models" / "piper"
+    voices.mkdir(parents=True)
+    (voices / "fr_FR-siwis-medium.onnx").write_bytes(b"")
+    (voices / "it_IT-paola-medium.onnx").write_bytes(b"")  # installed, not in the lock
+    monkeypatch.setattr(c, "voices_dir", lambda: voices)
+    catalog = c.voice_catalog()
+    assert [v["name"] for v in catalog] == [
+        "fr_FR-siwis-medium", "fr_FR-gilles-low", "fr_FR-mls_1840-x_low",
+        "en_US-lessac-high", "en_US-amy-low", "en_GB-alan-medium",
+        "de_DE-thorsten-high", "it_IT-paola-medium"]
+    assert {v["name"] for v in catalog if v["installed"]} == {"fr_FR-siwis-medium", "it_IT-paola-medium"}
+    assert catalog[0]["language"] == "fr_FR" and catalog[0]["quality"] == "medium"
+    # No lock: only what is installed here
+    (root / "requirements" / "piper-voices.lock").unlink()
+    assert [v["name"] for v in c.voice_catalog()] == ["fr_FR-siwis-medium", "it_IT-paola-medium"]
+
+
+def test_voice_download_goes_to_agent_models(gui, state):
+    c = gui.Controller(str(state))
+    assert c.voices_dir() == c.config().models_dir / "piper"
+    cmd = c.download_script("voice", "fr_FR-tom-medium")
+    assert cmd[-2:] == ["fr_FR-tom-medium", str(c.voices_dir())]

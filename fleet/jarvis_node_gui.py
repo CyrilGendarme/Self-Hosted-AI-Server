@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -41,6 +42,10 @@ COMFY_PACKS = {  # scripts/download-comfy-models.*: name -> (versions.env file k
     "animatediff": ("ANIMATEDIFF_FILE", "AnimateDiff, ~1.8 GB + SD 1.5: video (animatediff_*)"),
     "qwen21": (None, "Qwen-Image 2.1 Turbo, ~17 GB: storyboards (qwen21, qwen21_edit)"),
 }
+
+VOICE_NAME = re.compile(r"^([a-z]{2,3}_[A-Z]{2})-[A-Za-z0-9_]+-(x_low|low|medium|high)$")
+VOICE_LANGUAGES = ("fr_FR", "en_US", "en_GB")  # listed first, in this order; the others after
+VOICE_QUALITIES = ("high", "medium", "low", "x_low")
 
 
 def load_agent_module():
@@ -329,12 +334,46 @@ class Controller:
             return [{"name": n, "runnable": None, "missing": ""} for n in names]
         return [{"name": n, "runnable": n in runnable, "missing": ", ".join(lacking.get(n, [])[:3])} for n in names]
 
+    def voices_dir(self) -> Path:
+        """Where the agent reads Piper voices: the configured models_dir (default: its repository's models)."""
+        try:
+            return self.config().models_dir / "piper"
+        except Exception:
+            return ROOT / "models" / "piper"
+
     def voices(self) -> list[str]:
-        folder = ROOT / "models" / "piper"
+        folder = self.voices_dir()
         return sorted(p.name[:-5] for p in folder.glob("*.onnx")) if folder.is_dir() else []
+
+    def voice_catalog(self) -> list[dict]:
+        """The voices pinned in requirements/piper-voices.lock (checksum-verified downloads) and those
+        installed here: {name, language, quality, installed}; French first, then US and UK English,
+        then the other languages, each from the best quality down."""
+        installed = set(self.voices())
+        names = set(installed)
+        lock = ROOT / "requirements" / "piper-voices.lock"
+        if lock.is_file():
+            for line in lock.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    names.add(line.split()[0])
+        out = []
+        for name in names:
+            match = VOICE_NAME.match(name)
+            language, quality = (match.group(1), match.group(2)) if match else ("?", "?")
+            out.append({"name": name, "language": language, "quality": quality, "installed": name in installed})
+
+        def order(v):
+            lang = VOICE_LANGUAGES.index(v["language"]) if v["language"] in VOICE_LANGUAGES else len(VOICE_LANGUAGES)
+            quality = VOICE_QUALITIES.index(v["quality"]) if v["quality"] in VOICE_QUALITIES else len(VOICE_QUALITIES)
+            return lang, v["language"], quality, v["name"]
+
+        return sorted(out, key=order)
 
     def download_script(self, kind: str, *args) -> list:
         name = {"comfy": "download-comfy-models", "voice": "download-piper-voice"}[kind]
+        if kind == "voice":
+            args = (*args, str(self.voices_dir()))  # into the agent's models folder, not this clone's
         if WINDOWS:
             return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                     str(ROOT / "scripts" / f"{name}.ps1"), *args]
@@ -719,15 +758,33 @@ class App:
 
         right = ttk.Frame(bottom, padding=(16, 0, 0, 0))
         right.pack(side="left", fill="y")
-        ttk.Label(right, text="Voices (Piper)", style="Big.TLabel").pack(anchor="w")
-        self.voices_list = tk.Listbox(right, height=5, width=32)
-        self.voices_list.pack(fill="y", pady=4)
+        head = ttk.Frame(right)
+        head.pack(fill="x")
+        ttk.Label(head, text="Voices (Piper)", style="Big.TLabel").pack(side="left")
+        self.voice_language = tk.StringVar(value="All")
+        self.voice_filter = ttk.Combobox(head, textvariable=self.voice_language, values=["All"],
+                                         state="readonly", width=8)
+        self.voice_filter.pack(side="right")
+        self.voice_filter.bind("<<ComboboxSelected>>", lambda e: self.show_voices())
+        ttk.Label(head, text="Language").pack(side="right", padx=4)
+        self.voices_view = ttk.Treeview(right, columns=("language", "quality", "here"), height=6)
+        for col, text, width in (("#0", "Voice", 190), ("language", "Language", 70),
+                                 ("quality", "Quality", 60), ("here", "Installed", 60)):
+            self.voices_view.heading(col, text=text)
+            self.voices_view.column(col, width=width, stretch=col == "#0")
+        self.voices_view.pack(fill="y", pady=4)
+        self.voice_rows = []
         vrow = ttk.Frame(right)
         vrow.pack(fill="x")
+        ttk.Button(vrow, text="Download selected", command=self.download_selected_voices).pack(side="left")
+        ttk.Label(vrow, text="or another:").pack(side="left", padx=(10, 4))
         self.voice_name = tk.StringVar()
-        ttk.Entry(vrow, textvariable=self.voice_name, width=22).pack(side="left")
+        entry = ttk.Entry(vrow, textvariable=self.voice_name, width=20)
+        entry.pack(side="left")
+        entry.bind("<Return>", lambda e: self.download_voice())
         ttk.Button(vrow, text="Download", command=self.download_voice).pack(side="left", padx=4)
-        ttk.Label(right, text="e.g. fr_FR-siwis-medium", foreground="#666").pack(anchor="w")
+        ttk.Label(right, text="Every installed voice is offered when Text to speech is on. "
+                  "Samples: rhasspy.github.io/piper-samples", foreground="#666").pack(anchor="w")
 
     def llm_spec(self) -> dict | None:
         spec = (self.raw.get("capabilities") or {}).get("llm")
@@ -741,7 +798,7 @@ class App:
                 models, error = self.c.ollama_list(), None
             except Exception as e:
                 models, error = [], e
-            return models, error, self.c.comfy_packs(), self.c.comfy_installed(), self.c.voices()
+            return models, error, self.c.comfy_packs(), self.c.comfy_installed(), self.c.voice_catalog()
 
         self.background("models", work, self.show_models)
 
@@ -778,9 +835,24 @@ class App:
         for p in packs:
             state = "no ComfyUI" if not comfy else {True: "yes", False: "no", None: "?"}[p["installed"]]
             self.packs_view.insert("", "end", iid=p["name"], text=p["name"], values=(state, p["what"]))
-        self.voices_list.delete(0, "end")
-        for v in voices:
-            self.voices_list.insert("end", v)
+        self.voice_rows = voices
+        languages = ["All", *dict.fromkeys(v["language"] for v in voices)]
+        self.voice_filter.config(values=languages)
+        if self.voice_language.get() not in languages:
+            self.voice_language.set("All")
+        self.show_voices()
+
+    def show_voices(self):
+        selected = set(self.voices_view.selection())
+        language = self.voice_language.get()
+        self.voices_view.delete(*self.voices_view.get_children())
+        for v in self.voice_rows:
+            if language in ("All", v["language"]):
+                self.voices_view.insert("", "end", iid=v["name"], text=v["name"], values=(
+                    v["language"], v["quality"], "yes" if v["installed"] else "no"))
+        keep = [name for name in selected if self.voices_view.exists(name)]
+        if keep:
+            self.voices_view.selection_set(keep)
 
     def save_llm_models(self, models):
         """models: a list or "auto"; written to capabilities.llm.models (chat turned on if off)."""
@@ -907,8 +979,27 @@ class App:
     def download_voice(self):
         voice = self.voice_name.get().strip()
         if voice:
-            self.run_command("voice", self.c.download_script("voice", voice),
-                             lambda code: self.refresh_models(), title=f"Download voice {voice}")
+            self.download_voices([voice])
+
+    def download_selected_voices(self):
+        installed = {v["name"] for v in self.voice_rows if v["installed"]}
+        wanted = [name for name in self.voices_view.selection() if name not in installed]
+        if not wanted:
+            self.say("Select one or more voices not installed yet (Ctrl or Shift + click for several)")
+            return
+        self.download_voices(wanted)
+
+    def download_voices(self, voices: list[str]):
+        """One after another; the list is refreshed after each one."""
+        voice, rest = voices[0], voices[1:]
+
+        def then(code):
+            self.refresh_models()
+            if rest and code == 0:
+                self.download_voices(rest)
+
+        self.run_command("voice", self.c.download_script("voice", voice), then,
+                         title=f"Download voice {voice}" + (f" ({len(rest)} more after)" if rest else ""))
 
     # -- Capabilities tab
 
