@@ -585,6 +585,14 @@ agent (process mode) sharing `qwen3:4b-instruct`:
   `~/.jarvis-node` (key, known_hosts, worker.env, `jarvis_node.toml` with the capabilities
   chosen; `JARVIS_NODE_STATE` for another folder) with `fleet/jarvis_node.py join`, runs
   `check`, adds `ensure` to cron and starts the agent. A code of another hub moves the server.
+- `fleet-gui.sh` / `fleet-gui.ps1` open `fleet/jarvis_node_gui.py` (Tk, standard library): the
+  server's state as published (`jarvis:fleet:node:<name>`), Connect / Disconnect (`fleet-worker`
+  `start` / `leave`), a join code (`join` with the current capabilities, then those restored
+  as they were), Ollama models (`/api/tags`, `/api/pull`, `/api/delete`; offered ones in
+  `capabilities.llm.models`), `download-comfy-models` packs and `download-piper-voice`, and the
+  capabilities. A save is checked by the agent's own `Config` before it replaces
+  `jarvis_node.toml` (`.bak` kept); the agent restarts itself on the change. `JARVIS_NODE_STATE`
+  or `--state-dir` for another folder.
 
 ### The hub
 

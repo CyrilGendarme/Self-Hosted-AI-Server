@@ -178,6 +178,22 @@ manager to move it there. The server's name comes with the code.
 | `scripts/fleet-worker.sh status`, `check` | the server's state; tunnel, hub version, engines |
 | `scripts/fleet-worker.sh stop`, `start`, `leave` | leave the fleet for now, join again, leave for good |
 
+**Desktop window** (Linux and Windows): once a server is set up, manage it without a terminal.
+
+```bash
+scripts/fleet-gui.sh               # --shortcut: add it to the applications menu
+```
+```powershell
+.\scripts\fleet-gui.ps1           # -Shortcut: add it to the desktop and the Start menu
+```
+
+It shows whether the server is connected and what it does, with **Connect** / **Disconnect**
+(the same as `start` / `leave`) and a join code field to move it to another hub; lists, pulls
+and deletes Ollama models and chooses which ones are offered; downloads ComfyUI model packs and
+Piper voices; and turns capabilities on or off (jobs at once, always on, ComfyUI templates).
+Saving writes `~/.jarvis-node/jarvis_node.toml` (previous one kept as `.bak`); the running agent
+reloads it by itself. Linux needs Tk: `sudo apt install python3-tk` (the script offers it).
+
 AI servers need the same version of the code as the manager: they `git pull` when the manager is
 ahead. Linux servers; on Windows, run them in WSL. Details:
 [Fleet](docs/reference.md#fleet-several-ai-servers).
