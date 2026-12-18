@@ -165,7 +165,18 @@ def test_platform_commands(gui, state):
     assert leave[-1] == "leave"
 
 
-def test_voice_catalog_order_and_installed(gui, state, tmp_path, monkeypatch):
+def fake_voice(name, language, country, size=60_000_000):
+    locale, speaker, quality = name.split("-")
+    family = locale.split("_")[0]
+    base = f"{family}/{locale}/{speaker}/{quality}/{name}"
+    return {"key": name, "quality": quality,
+            "language": {"code": locale, "name_english": language, "country_english": country},
+            "files": {f"{base}.onnx": {"size_bytes": size}, f"{base}.onnx.json": {"size_bytes": 5000}}}
+
+
+@pytest.fixture
+def voices(gui, state, tmp_path, monkeypatch):
+    """A repository with a voices lock, a voices folder, and no network (voices.json from the cache)."""
     root = tmp_path / "repo"
     (root / "requirements").mkdir(parents=True)
     (root / "requirements" / "piper-voices.lock").write_text(
@@ -177,23 +188,76 @@ def test_voice_catalog_order_and_installed(gui, state, tmp_path, monkeypatch):
         "fr_FR-gilles-low a b\n"
         "fr_FR-siwis-medium a b\n"
         "fr_FR-mls_1840-x_low a b\n")
+    (root / "versions.env").write_text("PIPER_VOICES_REVISION=abc123\n")
     monkeypatch.setattr(gui, "ROOT", root)
+
+    def offline(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(gui.urllib.request, "urlopen", offline)
     c = gui.Controller(str(state))
-    voices = tmp_path / "models" / "piper"
-    voices.mkdir(parents=True)
-    (voices / "fr_FR-siwis-medium.onnx").write_bytes(b"")
-    (voices / "it_IT-paola-medium.onnx").write_bytes(b"")  # installed, not in the lock
-    monkeypatch.setattr(c, "voices_dir", lambda: voices)
-    catalog = c.voice_catalog()
+    folder = tmp_path / "models" / "piper"
+    folder.mkdir(parents=True)
+    (folder / "fr_FR-siwis-medium.onnx").write_bytes(b"")
+    (folder / "it_IT-paola-medium.onnx").write_bytes(b"")  # installed, not in the lock
+    monkeypatch.setattr(c, "voices_dir", lambda: folder)
+    return c
+
+
+def test_voice_catalog_pinned_only(gui, voices):
+    """No voices.json (offline, no cache): the pinned voices and the installed ones."""
+    catalog = voices.voice_catalog()
     assert [v["name"] for v in catalog] == [
         "fr_FR-siwis-medium", "fr_FR-gilles-low", "fr_FR-mls_1840-x_low",
         "en_US-lessac-high", "en_US-amy-low", "en_GB-alan-medium",
         "de_DE-thorsten-high", "it_IT-paola-medium"]
     assert {v["name"] for v in catalog if v["installed"]} == {"fr_FR-siwis-medium", "it_IT-paola-medium"}
+    assert all(v["pinned"] for v in catalog if v["name"] != "it_IT-paola-medium")
     assert catalog[0]["language"] == "fr_FR" and catalog[0]["quality"] == "medium"
-    # No lock: only what is installed here
-    (root / "requirements" / "piper-voices.lock").unlink()
-    assert [v["name"] for v in c.voice_catalog()] == ["fr_FR-siwis-medium", "it_IT-paola-medium"]
+    (gui.ROOT / "requirements" / "piper-voices.lock").unlink()
+    assert [v["name"] for v in voices.voice_catalog()] == ["fr_FR-siwis-medium", "it_IT-paola-medium"]
+
+
+def test_voice_catalog_from_index(voices):
+    """voices.json (here from the cache): every language, by readable name after fr/en."""
+    index = {v["key"]: v for v in (
+        fake_voice("fr_FR-siwis-medium", "French", "France"),
+        fake_voice("fr_FR-tom-medium", "French", "France"),
+        fake_voice("en_US-lessac-high", "English", "United States"),
+        fake_voice("pt_PT-tug\u00e3o-medium", "Portuguese", "Portugal"),
+        fake_voice("de_DE-thorsten-high", "German", "Germany"),
+        fake_voice("ca_ES-upc_ona-x_low", "Catalan", "Spain"),
+        fake_voice("it_IT-paola-medium", "Italian", "Italy"),
+        {**fake_voice("fr_FR-upmc-medium", "French", "France"), "speaker_id_map": {"pierre": 1, "jessica": 0}})}
+    (voices.state_dir / "voices.json").write_text(json.dumps(index), encoding="utf-8")
+    catalog = voices.voice_catalog()
+    names = [v["name"] for v in catalog]
+    assert names[:5] == ["fr_FR-siwis-medium", "fr_FR-tom-medium", "fr_FR-upmc-medium", "fr_FR-gilles-low",
+                         "fr_FR-mls_1840-x_low"]
+    upmc = next(v for v in catalog if v["name"] == "fr_FR-upmc-medium")
+    assert list(upmc["speakers"].items()) == [("jessica", 0), ("pierre", 1)]  # by id
+    assert next(v for v in catalog if v["name"] == "fr_FR-tom-medium")["speakers"] == {}
+    langs = voices.voice_languages(catalog)
+    assert [code for code, _, _ in langs] == ["fr_FR", "en_US", "en_GB", "ca_ES", "de_DE", "it_IT", "pt_PT"]
+    assert langs[0] == ("fr_FR", "French (France)", 5)
+    pt = next(v for v in catalog if v["language"] == "pt_PT")
+    assert pt["language_name"] == "Portuguese (Portugal)" and pt["size"] == 60_000_000 and not pt["pinned"]
+    # gilles is pinned but missing from this index: its language's name from the others
+    assert next(v for v in catalog if v["name"] == "fr_FR-gilles-low")["language_name"] == "French (France)"
+
+
+def test_voice_sample_urls(voices):
+    urls = voices.voice_sample_urls("pt_PT-tug\u00e3o-medium")
+    assert urls == [
+        "https://huggingface.co/rhasspy/piper-voices/resolve/abc123/pt/pt_PT/tug%C3%A3o/medium/samples/speaker_0.mp3",
+        "https://rhasspy.github.io/piper-samples/samples/pt/pt_PT/tug%C3%A3o/medium/speaker_0.mp3"]
+    assert voices.voice_sample_urls("not a voice") == []
+    with pytest.raises(RuntimeError):
+        voices.voice_sample("fr_FR-siwis-medium")  # offline, nothing cached
+    cached = voices.state_dir / "voice-samples" / "fr_FR-siwis-medium.mp3"
+    cached.parent.mkdir()
+    cached.write_bytes(b"ID3")
+    assert voices.voice_sample("fr_FR-siwis-medium") == cached
 
 
 def test_voice_download_goes_to_agent_models(gui, state):
@@ -201,3 +265,49 @@ def test_voice_download_goes_to_agent_models(gui, state):
     assert c.voices_dir() == c.config().models_dir / "piper"
     cmd = c.download_script("voice", "fr_FR-tom-medium")
     assert cmd[-2:] == ["fr_FR-tom-medium", str(c.voices_dir())]
+
+
+def test_speaker_samples_and_offered_speakers_saved(gui, state, voices):
+    assert voices.voice_sample_urls("fr_FR-mls-medium", 5)[0].endswith("/fr/fr_FR/mls/medium/samples/speaker_5.mp3")
+    cached = voices.state_dir / "voice-samples" / "fr_FR-mls-medium_speaker5.mp3"
+    cached.parent.mkdir(exist_ok=True)
+    cached.write_bytes(b"ID3")
+    assert voices.voice_sample("fr_FR-mls-medium", 5) == cached
+    # what the Speakers window saves: the agent's own Config reads it back
+    c = gui.Controller(str(state))
+    raw = c.raw_config()
+    raw["capabilities"]["tts"] = {"max": 1, "voices": {"fr_FR-mls-medium": ["1840", "3698"], "x.y-z": "all"}}
+    c.save_raw_config(raw)
+    assert c.config().capabilities["tts"]["voices"]["fr_FR-mls-medium"] == ["1840", "3698"]
+
+
+def test_clone_voices_added_checked_and_deleted(gui, state, tmp_path):
+    import io
+    import wave
+
+    def clip(seconds):
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+            w.writeframes(b"\0\0" * int(16000 * seconds))
+        return out.getvalue()
+
+    c = gui.Controller(str(state))
+    assert c.clone_dir() == c.config().models_dir / "chatterbox-voices"
+    folder = tmp_path / "chatterbox-voices"
+    c.clone_dir = lambda: folder
+    good, short = tmp_path / "good.wav", tmp_path / "short.wav"
+    good.write_bytes(clip(6))
+    short.write_bytes(clip(1))
+    c.add_clone_voice(good, "marie", "fr")
+    with pytest.raises(ValueError, match="1.0 s"):
+        c.add_clone_voice(short, "paul", None)
+    with pytest.raises(ValueError, match="Name"):
+        c.add_clone_voice(good, "../x", None)
+    (tmp_path / "song.mp3").write_bytes(b"ID3")
+    with pytest.raises(ValueError, match="WAV"):
+        c.add_clone_voice(tmp_path / "song.mp3", "song", None)
+    voices = c.clone_voices()
+    assert [(v["name"], v["language"], round(v["seconds"])) for v in voices] == [("marie", "fr", 6)]
+    c.delete_clone_voice("marie")
+    assert c.clone_voices() == [] and not list(folder.iterdir())

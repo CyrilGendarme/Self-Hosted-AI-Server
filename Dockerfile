@@ -1,6 +1,7 @@
 # One image per role, from the same code:
 #   api    FastAPI gateway + the llm / comfy workers (only HTTP clients to the engines)
 #   audio  the audio worker: faster-whisper, Piper, and Kokoro run inside it (CPU)
+#   clone  the voice-cloning worker (Chatterbox Multilingual): an environment of its own (clone.lock)
 # Reproducible: base image pinned by digest, Python packages installed from hash-locked files
 # (requirements/*.lock; regenerate with scripts/update-pins.sh).
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS base
@@ -28,3 +29,17 @@ RUN pip install --require-hashes -r requirements/audio.lock
 COPY jarvis ./jarvis
 USER jarvis
 CMD ["celery", "-A", "jarvis.worker", "worker", "-Q", "audio", "-c", "1", "-n", "audio@%h", "--loglevel=INFO"]
+
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS clone
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/app
+WORKDIR /app
+RUN useradd --create-home --uid 1000 jarvis \
+ && mkdir -p /data/outputs /models/chatterbox /models/chatterbox-voices /workflows \
+ && chown -R jarvis /data /models /workflows
+COPY requirements/clone.lock requirements/
+# --no-deps: the lock is complete, but leaves out what chatterbox-tts declares and never needs (gradio)
+RUN pip install --require-hashes --no-deps -r requirements/clone.lock
+COPY jarvis ./jarvis
+USER jarvis
+CMD ["celery", "-A", "jarvis.worker", "worker", "-Q", "tts.clone", "-c", "1", "-n", "clone@%h", "--loglevel=INFO"]

@@ -73,7 +73,7 @@ def create_job(db: Session, key: ApiKey, kind: JobKind, params: dict, job_id: st
 
     job = new_job(key, kind, params, profile, job_id)
     try:  # Fleet: refuse what no server offers, rather than a job waiting forever
-        fleet.check_offered(fleet.queue_for(kind, job.params))
+        fleet.check_job(kind, job.params)
     except fleet.Unavailable as e:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e)) from e
     job.lease_token, job.attempts = str(uuid.uuid4()), 1
@@ -392,16 +392,156 @@ def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_k
     if req.lines:
         params["lines"] = [{"text": line.text, "voice": line.voice or voice} for line in req.lines]
         params["pause_ms"] = req.pause_ms
+    clones = [v for v in fleet.requested_voices(params) if v and v.startswith("clone:")]
+    if clones:
+        _clone_params(key, params, clones, language, req.exaggeration, req.cfg_weight)
     return job_out(create_job(db, key, JobKind.audio_synthesize, params, profile=prof))
+
+
+def _clone_params(key: ApiKey, params: dict, clones: list[str], language: str | None,
+                  exaggeration: float | None, cfg_weight: float | None) -> None:
+    """Cloned voices: the caller's registered ones travel with the job (any clone server can speak
+    them); the others are kept by servers (one per request: the job goes to the servers that have it)."""
+    from jarvis.engines import chatterbox
+
+    if len(clones) != len(fleet.requested_voices(params)):
+        raise HTTPException(422, "Cloned voices (clone:...) cannot be mixed with other voices in one request")
+    if params.get("speaker_id") is not None or params.get("length_scale") is not None:
+        raise HTTPException(422, "speaker_id and length_scale are for Piper voices, not cloned ones")
+    registered = {v["name"]: v for v in _clone_index(key)}
+    references, held = {}, set()
+    for voice in set(clones):
+        name = voice[6:]
+        if name in registered:
+            references[voice] = {"key": _clone_key(key, name, "wav"), "language": registered[name].get("language")}
+        else:
+            held.add(name)
+    if len(held) > 1:
+        raise HTTPException(422, "Several cloned voices kept on servers in one request: one at a time "
+                                 f"({', '.join(sorted(held))})")
+    lang = chatterbox.language_of(language) if language else None
+    if language and not lang:
+        raise HTTPException(422, f"Voice cloning speaks {', '.join(sorted(chatterbox.LANGUAGES))}; not {language!r}")
+    params.update(references=references, language=lang, exaggeration=exaggeration, cfg_weight=cfg_weight)
+
+
+@router.post("/audio/synthesize/clone", response_model=JobOut, status_code=202, tags=["audio"])
+async def audio_synthesize_clone(
+    file: UploadFile = File(..., description="WAV, 3 to 30 seconds of the voice to clone, one person speaking"),
+    text: str = Form(..., min_length=1, max_length=20000),
+    language: str = Form(..., description="fr, en, de... (Chatterbox Multilingual: 23 languages)"),
+    exaggeration: float | None = Form(None, ge=0.25, le=2.0, description="Expressiveness, default 0.5"),
+    cfg_weight: float | None = Form(None, ge=0.0, le=1.0, description="Default 0.5"),
+    consent: bool = Form(..., description="true: you have the speaker's permission to clone this voice"),
+    key: ApiKey = Depends(require_api_key),
+    db: Session = Depends(get_db),
+):
+    """Text spoken in the voice of the clip sent along (voice cloning, Chatterbox). Returns a job."""
+    from jarvis.engines import chatterbox
+
+    if not consent:
+        raise HTTPException(422, "Voice cloning needs the speaker's permission: send consent=true")
+    lang = chatterbox.language_of(language)
+    if not lang:
+        raise HTTPException(422, f"Voice cloning speaks {', '.join(sorted(chatterbox.LANGUAGES))}; not {language!r}")
+    data = await file.read()
+    try:
+        chatterbox.check_reference(data)
+    except EngineError as e:
+        raise HTTPException(422, str(e)) from e
+    job_id = str(uuid.uuid4())
+    ref = get_storage().put_bytes(f"jobs/{job_id}/input/reference.wav", data, "audio/wav")
+    params = {"text": text, "voice": "clone:reference", "language": lang, "exaggeration": exaggeration,
+              "cfg_weight": cfg_weight, "references": {"clone:reference": {"key": ref}}}
+    return job_out(create_job(db, key, JobKind.audio_synthesize, params, job_id))
+
+
+# Reference voices registered for one API key: clone-voices/<key id>/<name>.wav, and index.json
+def _clone_key(key: ApiKey, name: str, ext: str) -> str:
+    return f"clone-voices/{key.id}/{name}.{ext}"
+
+
+def _clone_index(key: ApiKey) -> list[dict]:
+    storage = get_storage()
+    index = f"clone-voices/{key.id}/index.json"
+    if not storage.exists(index):
+        return []
+    try:
+        return json.loads(storage.get_bytes(index))
+    except ValueError:
+        return []
+
+
+def _save_clone_index(key: ApiKey, voices: list[dict]) -> None:
+    get_storage().put_bytes(f"clone-voices/{key.id}/index.json",
+                            json.dumps(sorted(voices, key=lambda v: v["name"])).encode(), "application/json")
+
+
+@router.post("/audio/clone-voices", status_code=201, tags=["audio"])
+async def add_clone_voice(
+    name: str = Form(..., description="Letters, digits, _ . - ; same name = replaced. Used as clone:<name>"),
+    file: UploadFile = File(..., description="WAV, 3 to 30 seconds of one person speaking"),
+    language: str | None = Form(None, description="The clip's language (fr, en...): the default when speaking"),
+    consent: bool = Form(..., description="true: you have the speaker's permission to clone this voice"),
+    key: ApiKey = Depends(require_api_key),
+):
+    """Registers a reference voice for this API key: then any request can speak with voice clone:<name>."""
+    from jarvis.engines import chatterbox
+
+    if not consent:
+        raise HTTPException(422, "Voice cloning needs the speaker's permission: send consent=true")
+    if not chatterbox.NAME.match(name):
+        raise HTTPException(422, "name: letters, digits, '_', '.', '-' (up to 64)")
+    lang = chatterbox.language_of(language) if language else None
+    if language and not lang:
+        raise HTTPException(422, f"Voice cloning speaks {', '.join(sorted(chatterbox.LANGUAGES))}; not {language!r}")
+    data = await file.read()
+    try:
+        seconds = chatterbox.check_reference(data)
+    except EngineError as e:
+        raise HTTPException(422, str(e)) from e
+    get_storage().put_bytes(_clone_key(key, name, "wav"), data, "audio/wav")
+    entry = {"name": name, "voice": f"clone:{name}", "language": lang, "seconds": round(seconds, 1),
+             "created_at": utcnow().isoformat()}
+    _save_clone_index(key, [v for v in _clone_index(key) if v["name"] != name] + [entry])
+    return entry
+
+
+@router.get("/audio/clone-voices", tags=["audio"])
+def list_clone_voices(key: ApiKey = Depends(require_api_key)):
+    """This API key's reference voices, and the ones kept on the servers (anyone can use those)."""
+    from jarvis.engines import voices
+
+    return {"registered": _clone_index(key),
+            "servers": [v for v in voices.clone_voices() if not v.get("registered")]}
+
+
+@router.get("/audio/clone-voices/{name}", tags=["audio"])
+def get_clone_voice(name: str, key: ApiKey = Depends(require_api_key)):
+    """The reference clip (WAV)."""
+    if name not in {v["name"] for v in _clone_index(key)}:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Reference voice not found")
+    return Response(get_storage().get_bytes(_clone_key(key, name, "wav")), media_type="audio/wav")
+
+
+@router.delete("/audio/clone-voices/{name}", status_code=204, tags=["audio"])
+def delete_clone_voice(name: str, key: ApiKey = Depends(require_api_key)):
+    index = _clone_index(key)
+    if name not in {v["name"] for v in index}:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Reference voice not found")
+    get_storage().delete(_clone_key(key, name, "wav"))
+    _save_clone_index(key, [v for v in index if v["name"] != name])
+    return Response(status_code=204)
 
 
 @router.get("/audio/voices", tags=["audio"])
 def audio_voices(language: str | None = Query(None, description="Only this language: fr, en-GB..."),
                  key: ApiKey = Depends(require_api_key)):
-    """Installed Piper voices and supported Kokoro voices, with their language; every language in languages."""
+    """Installed Piper voices, supported Kokoro voices and cloned voices (clone:<name>), with their
+    language; every language in languages."""
     from jarvis.engines import voices
 
-    found = voices.all_voices(language)
+    found = voices.all_voices(language, _clone_index(key))
     return {
         "voices": [v["id"] for v in found],
         "details": found,

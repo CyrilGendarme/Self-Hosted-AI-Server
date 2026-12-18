@@ -24,6 +24,8 @@ of a Python 3.12 virtualenv; Python 3.12 is installed with winget when missing).
       -Voice NAME[,NAME]       more Piper voices
       -VoiceLanguages en,fr    every pinned Piper voice of these languages
       -Stt                     speech to text (the hub's Whisper model, downloaded on first use)
+      -Clone                   voice cloning (Chatterbox, 23 languages): heavy, ~3 GB of models and
+                               PyTorch, slow on CPU; reference voices in models\chatterbox-voices
     Other:
       -Mode auto|docker|process  how workers run (default auto: Docker when usable)
       -Yes                     no questions
@@ -41,7 +43,7 @@ param(
     [string]$Llm = "", [int]$LlmMax = 1, [ValidateSet("native", "docker")][string]$Ollama = "native",
     [string]$Images = "", [switch]$Video, [switch]$Storyboard,
     [ValidateSet("", "cpu", "nvidia", "directml", "amd", "intel")][string]$Gpu = "", [int]$ComfyMax = 1, [switch]$Raw,
-    [switch]$Tts, [string[]]$Voice = @(), [string]$VoiceLanguages = "", [switch]$Stt,
+    [switch]$Tts, [string[]]$Voice = @(), [string]$VoiceLanguages = "", [switch]$Stt, [switch]$Clone,
     [ValidateSet("auto", "docker", "process")][string]$Mode = "auto",
     [switch]$Yes
 )
@@ -119,8 +121,8 @@ function Invoke-Install {
     $comfy = $templates.Count -gt 0
     $voices = @($Voice | ForEach-Object { $_ -split "," } | Where-Object { $_ })
     $tts = $Tts -or $voices.Count -or $VoiceLanguages
-    if (-not $Llm -and -not $comfy -and -not $tts -and -not $Stt) {
-        throw "Offers nothing: choose -Llm, -Images, -Video, -Storyboard, -Tts and/or -Stt"
+    if (-not $Llm -and -not $comfy -and -not $tts -and -not $Stt -and -not $Clone) {
+        throw "Offers nothing: choose -Llm, -Images, -Video, -Storyboard, -Tts, -Stt and/or -Clone"
     }
 
     Step 1 "Prerequisites"
@@ -164,6 +166,7 @@ function Invoke-Install {
     }
     if ($tts) { $joinArgs += "--tts" }
     if ($Stt) { $joinArgs += "--stt" }
+    if ($Clone) { $joinArgs += "--clone" }
     $joinedText = & $python $Agent @joinArgs
     Check "Join code refused (above)"
     $joined = $joinedText | ConvertFrom-Json
@@ -222,7 +225,8 @@ function Invoke-Install {
         $w = $joined.worker_env.JARVIS_WHISPER_MODEL; if (-not $w) { $w = "small" }
         Info "Whisper $w`: downloaded by the first transcription (models\whisper)"
     }
-    if (-not $tts -and -not $Stt) { Info "Skipped" }
+    if ($Clone) { Info "Voice cloning: its models (~3.2 GB, models\chatterbox) and packages (PyTorch) come with its first job" }
+    if (-not $tts -and -not $Stt -and -not $Clone) { Info "Skipped" }
 
     Step 6 "Start"
     & $python $Agent check -c $joined.config

@@ -381,7 +381,9 @@ Every generation request takes an optional `profile` (see [Profiles and feedback
 | `GET /api/v1/workflows` | ComfyUI templates and their parameters |
 | `POST /api/v1/audio/transcribe` | multipart: `file` (+ `language`, `task`=transcribe/translate, `model` such as `large-v3`, `word_timestamps`) → job: text, segments, `.txt`, `.srt` |
 | `POST /api/v1/audio/synthesize` | `{"text", "voice", "length_scale"}` → job: WAV; select `kokoro:af_heart` for Kokoro. `"voices": [...]` (up to 10): one WAV per voice. `"language": "fr"` without a voice: that language's default voice. `"lines": [{"voice", "text"}, ...]` (up to 200) + `pause_ms`: a dialogue in one WAV, with each line's start and end in seconds |
-| `GET /api/v1/audio/voices` | Installed Piper voices and supported Kokoro voices, with language and gender; `?language=fr` filters; `languages` lists them all |
+| `GET /api/v1/audio/voices` | Installed Piper voices and supported Kokoro voices, with language and gender; `?language=fr` filters; `languages` lists them all; cloned voices (`clone:<name>`) too |
+| `POST /api/v1/audio/synthesize/clone` | multipart `file` (WAV, 3 to 30 s, one person) + `text`, `language`, `consent=true`, optional `exaggeration` (0.25-2), `cfg_weight` → job: the text in that voice (Chatterbox Multilingual, 23 languages) |
+| `POST /api/v1/audio/clone-voices` | multipart `name`, `file` (WAV, 3 to 30 s), `language`, `consent=true`: a reference voice of this API key; then `"voice": "clone:<name>"` in `/audio/synthesize` (with `exaggeration`, `cfg_weight`). `GET` lists yours and those kept on the servers, `GET /{name}` the clip, `DELETE /{name}` |
 | `GET /api/v1/jobs/{id}` · `GET /api/v1/jobs` · `DELETE /api/v1/jobs/{id}` | status / list / cancel |
 | `GET /api/v1/files/{key}` | download an output (only the job's own key, or an admin) |
 | `GET /api/v1/engines` | engines online, worker queues |
@@ -637,9 +639,24 @@ Edit `~/.jarvis-node/jarvis_node.toml`, `[capabilities]` (examples in `fleet/exa
 [capabilities]
 llm = { max = 2, models = ["qwen3:14b"] }   # or "auto": every model its Ollama has
 comfy = { max = 1, templates = "auto" }     # one GPU: one job at a time; raw = true for raw workflows
-tts = 1
+tts = 1                                     # every installed Piper voice, every speaker
+clone = { max = 1, memory = "10g" }         # voice cloning (Chatterbox): ~3 GB of models + PyTorch, slow on CPU
+# tts = { max = 1, voices = { "fr_FR-mls-medium" = ["1840", "3698"] } }   # only those speakers of that voice
 stt = { max = 1, memory = "4g" }
 ```
+
+Each server publishes the Piper voices it offers (one per speaker of a multi-speaker voice,
+`<voice>#<speaker>`); in fleet mode `GET /api/v1/audio/voices` lists those, with the servers that
+have each one, and a job asking for a voice no server offers is refused (503). The desktop window
+(`scripts/fleet-gui.*`, Models tab) downloads voices, plays their samples and chooses the speakers.
+
+`clone` (voice cloning) runs in a virtualenv (or Docker image) of its own, `requirements/clone.lock`:
+Chatterbox pins a PyTorch the audio worker's Kokoro cannot share. Its first job downloads the
+packages (~1 GB) and the model (~3.2 GB, `models/chatterbox`, at the revision of `chatterbox_revision` in `jarvis/config.py`). Reference
+voices kept on a server, `models/chatterbox-voices/<name>.wav` (+ `<name>.json`: `{"language": "fr"}`),
+are offered as `clone:<name>` (queue `tts.clone.<name>`: jobs go to the servers that have them);
+clips sent with a request, or registered through the API, go to any server offering `clone`
+(queue `tts.clone`). Only clone voices whose speaker agreed to it.
 
 | Command (`python3 fleet/jarvis_node.py ...`) | |
 |---|---|

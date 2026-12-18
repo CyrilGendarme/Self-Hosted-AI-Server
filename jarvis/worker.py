@@ -255,8 +255,30 @@ def _transcribe(ctx: JobContext, p: dict) -> dict:
     return out
 
 
+def _clone(text: str, voice: str, p: dict) -> bytes:
+    """A cloned voice: its reference travels with the job (a stored file) or is kept on this server."""
+    from jarvis.engines import chatterbox
+
+    ref = (p.get("references") or {}).get(voice)
+    language = p.get("language") or (ref or {}).get("language")
+    with tempfile.TemporaryDirectory() as tmp:
+        if ref:
+            path = Path(tmp) / "reference.wav"
+            path.write_bytes(get_storage().get_bytes(ref["key"]))
+        else:
+            path = chatterbox.local_reference(voice.removeprefix("clone:"))
+            language = language or next((v["language"] for v in chatterbox.local_voices()
+                                         if v["id"] == voice), None)
+        if not language:
+            raise EngineError(f"{voice}: say which language to speak (language: fr, en...)")
+        return chatterbox.synthesize(text, language, path, exaggeration=p.get("exaggeration") or 0.5,
+                                     cfg_weight=0.5 if p.get("cfg_weight") is None else p["cfg_weight"])
+
+
 def _speak(text: str, voice: str | None, p: dict, strict: bool = True) -> tuple[bytes, str]:
     """One clip in one voice. speaker_id only exists for Piper: with several voices it is skipped for Kokoro."""
+    if voice and voice.startswith("clone:"):
+        return _clone(text, voice, p), voice
     if voice and voice.startswith("kokoro:"):
         if strict and p.get("speaker_id") is not None:
             raise EngineError("speaker_id is only supported by Piper voices")

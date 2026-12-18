@@ -35,7 +35,8 @@ def image_version(root: str | Path, target: str) -> str:
     """What a worker image depends on (Dockerfile + the locks of its target): 12 hex characters."""
     root = Path(root)
     digest = hashlib.sha256(target.encode())
-    for name in ("Dockerfile", "requirements/api.lock") + (("requirements/audio.lock",) if target == "audio" else ()):
+    locks = {"audio": ("requirements/audio.lock",), "clone": ("requirements/clone.lock",)}.get(target, ())
+    for name in ("Dockerfile", "requirements/api.lock") + locks:
         path = root / name
         if path.is_file():
             digest.update(path.read_bytes())

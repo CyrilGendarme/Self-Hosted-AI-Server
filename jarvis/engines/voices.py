@@ -1,7 +1,7 @@
 """All text-to-speech voices (Piper installed + Kokoro supported) and their languages."""
 
 from jarvis.config import get_settings
-from jarvis.engines import kokoro, piper
+from jarvis.engines import chatterbox, kokoro, piper
 
 LANGUAGE_NAMES = {
     "en": "English", "fr": "French", "nl": "Dutch", "de": "German", "es": "Spanish", "it": "Italian",
@@ -25,18 +25,54 @@ def matches(tag: str, wanted: str) -> bool:
     return tag == wanted or tag.startswith(wanted + "-")
 
 
-def all_voices(language: str | None = None) -> list[dict]:
-    """Piper first (installed, offline), then Kokoro, optionally only one language."""
-    voices = piper.voice_details() + kokoro.voice_details()
+def published() -> list[dict]:
+    from jarvis import fleet
+
+    try:
+        return fleet.tts_voices()
+    except Exception:  # Redis down: create_job reports it
+        return []
+
+
+def piper_voices() -> list[dict]:
+    """Fleet: the Piper voices the servers offering tts publish; else (or agents too old to publish
+    them) the ones installed beside this API."""
+    if get_settings().fleet:
+        found = [v for v in published() if v.get("engine") != "chatterbox"]
+        if found:
+            return found
+    return piper.voice_details()
+
+
+def clone_voices(registered: list[dict] | None = None) -> list[dict]:
+    """Cloned voices (clone:<name>): those kept on the servers, then the caller's registered ones."""
+    held = ([v for v in published() if v.get("engine") == "chatterbox"] if get_settings().fleet
+            else chatterbox.local_voices())
+    out = [dict(v) for v in held]
+    names = {v["id"] for v in out}
+    for v in registered or []:
+        if f"clone:{v['name']}" not in names:
+            out.append({"id": f"clone:{v['name']}", "name": v["name"], "engine": "chatterbox",
+                        "language": v.get("language"), "registered": True})
+    for v in out:  # a cloned voice speaks every language of the model: its own one is a hint
+        v["language"] = (v.get("language") or "").replace("_", "-") or None
+    return out
+
+
+def all_voices(language: str | None = None, registered: list[dict] | None = None) -> list[dict]:
+    """Piper first (installed, offline), then Kokoro, then cloned voices, optionally only one language."""
+    voices = [dict(v) for v in piper_voices()] + kokoro.voice_details()
+    voices += clone_voices(registered)
     for v in voices:
-        v["language_name"] = language_name(v["language"])
-    return [v for v in voices if not language or matches(v["language"], language)]
+        v["language_name"] = language_name(v["language"]) if v["language"] else None
+    return [v for v in voices if not language or (v["language"] and matches(v["language"], language))]
 
 
 def languages() -> list[dict]:
     counts: dict[str, int] = {}
     for v in all_voices():
-        counts[v["language"]] = counts.get(v["language"], 0) + 1
+        if v["language"]:
+            counts[v["language"]] = counts.get(v["language"], 0) + 1
     return [{"code": c, "name": language_name(c), "voices": n}
             for c, n in sorted(counts.items(), key=lambda kv: language_name(kv[0]))]
 
@@ -44,7 +80,7 @@ def languages() -> list[dict]:
 def default_voice(language: str) -> str | None:
     """The server default if it speaks that language, else the best single-speaker Piper voice that does,
     else the first Kokoro one."""
-    found = all_voices(language)
+    found = [v for v in all_voices(language) if v["engine"] != "chatterbox"]
     default = get_settings().piper_default_voice
     if any(v["id"] == default for v in found):
         return default
