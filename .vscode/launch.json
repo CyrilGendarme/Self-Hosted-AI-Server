@@ -1,26 +1,66 @@
 {
-  // The test UI of this clone (jarvis/static) in front of a JARVIS server: scripts/ui-dev.py.
-  // The server comes from .env (JARVIS_UI_SSH, JARVIS_UI_SSH_KEY; or JARVIS_UI_API), kept out of git.
-  // Linux, macOS, Windows; needs the Python extension (debugpy) and an OpenSSH client.
-  "version": "0.2.0",
-  "configurations": [
-    {
-      "name": "Test UI on the fleet server",
-      "type": "debugpy",
-      "request": "launch",
-      "program": "${workspaceFolder}/scripts/ui-dev.py",
-      "args": [],
-      "console": "integratedTerminal",
-      "justMyCode": true
-    },
-    {
-      "name": "Test UI on this machine's server",
-      "type": "debugpy",
-      "request": "launch",
-      "program": "${workspaceFolder}/scripts/ui-dev.py",
-      "args": ["--api", "http://127.0.0.1:18000"],
-      "console": "integratedTerminal",
-      "justMyCode": true
-    }
-  ]
+    // Run and Debug (F5). They use the Python interpreter selected in VS Code; needs the Python
+    // extension (debugpy).
+    // Fleet node window: needs Tk (Windows: the python.org Python 3.12; Linux: the python3-tk package).
+    // Test UI of this clone (jarvis/static) in front of a JARVIS server: scripts/ui-dev.py. The server
+    // comes from .env (JARVIS_UI_SSH, JARVIS_UI_SSH_KEY; or JARVIS_UI_API), kept out of git; needs an
+    // OpenSSH client.
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Fleet node GUI",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/fleet/jarvis_node_gui.py",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Fleet node GUI (other state dir)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/fleet/jarvis_node_gui.py",
+            "args": ["--state-dir", "${input:stateDir}"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Fleet agent: check",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/fleet/jarvis_node.py",
+            "args": ["check", "-c", "${userHome}/.jarvis-node/jarvis_node.toml"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Test UI on the fleet server",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/ui-dev.py",
+            "args": [],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Test UI on this machine's server",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/ui-dev.py",
+            "args": ["--api", "http://127.0.0.1:18000"],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        }
+    ],
+    "inputs": [
+        {
+            "id": "stateDir",
+            "type": "promptString",
+            "description": "The agent's state folder (jarvis_node.toml, worker.env, logs)",
+            "default": "~/.jarvis-node"
+        }
+    ]
 }
