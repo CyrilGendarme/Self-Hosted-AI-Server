@@ -16,6 +16,7 @@ of a Python 3.12 virtualenv; Python 3.12 is installed with winget when missing).
       -Images sd15,sdxl        image models: SD 1.5 (~2 GB; generate + edit), SDXL (~6.5 GB)
       -Video                   AnimateDiff video (SD 1.5 + ~1.8 GB)
       -Storyboard              Qwen-Image 2.1 Turbo (~17 GB; storyboards, qwen21 templates)
+      -Music                   ACE-Step 1.5 Turbo (~10 GB; background music and songs, ace15_music)
       -Gpu cpu|nvidia|directml|amd|intel  PyTorch build (default: the installed one, else cpu)
       -ComfyMax N              ComfyUI jobs at once (default 1: one GPU)
       -Raw                     also raw ComfyUI workflows (admin keys)
@@ -41,7 +42,7 @@ param(
     [Parameter(Position = 0)][ValidateSet("install", "status", "check", "stop", "start", "leave", "help")][string]$Command = "help",
     [string]$Join = "", [string]$JoinFile = "",
     [string]$Llm = "", [int]$LlmMax = 1, [ValidateSet("native", "docker")][string]$Ollama = "native",
-    [string]$Images = "", [switch]$Video, [switch]$Storyboard,
+    [string]$Images = "", [switch]$Video, [switch]$Storyboard, [switch]$Music,
     [ValidateSet("", "cpu", "nvidia", "directml", "amd", "intel")][string]$Gpu = "", [int]$ComfyMax = 1, [switch]$Raw,
     [switch]$Tts, [string[]]$Voice = @(), [string]$VoiceLanguages = "", [switch]$Stt, [switch]$Clone,
     [ValidateSet("auto", "docker", "process")][string]$Mode = "auto",
@@ -117,12 +118,13 @@ function Invoke-Install {
     }
     if ($Video) { $models.AddRange([string[]]@("sd15", "animatediff")); $templates.AddRange([string[]]@("animatediff_txt2vid", "animatediff_txt2vid_1080p")) }
     if ($Storyboard) { $models.Add("qwen21"); $templates.AddRange([string[]]@("qwen21", "qwen21_edit")) }
+    if ($Music) { $models.Add("ace15"); $templates.Add("ace15_music") }
     $models = @($models | Select-Object -Unique); $templates = @($templates | Select-Object -Unique)
     $comfy = $templates.Count -gt 0
     $voices = @($Voice | ForEach-Object { $_ -split "," } | Where-Object { $_ })
     $tts = $Tts -or $voices.Count -or $VoiceLanguages
     if (-not $Llm -and -not $comfy -and -not $tts -and -not $Stt -and -not $Clone) {
-        throw "Offers nothing: choose -Llm, -Images, -Video, -Storyboard, -Tts, -Stt and/or -Clone"
+        throw "Offers nothing: choose -Llm, -Images, -Video, -Storyboard, -Music, -Tts, -Stt and/or -Clone"
     }
 
     Step 1 "Prerequisites"

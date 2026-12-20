@@ -16,8 +16,8 @@ from sqlalchemy.orm import Session
 
 from jarvis.api.schemas import (
     SETTINGS_OF_ENGINE, ChatRequest, ChatResponse, FeedbackIn, FeedbackList, FeedbackOut, FeedbackSample,
-    ImageGenerateRequest, JobList, JobOut, ProfileCreate, ProfileList, ProfileOut, ProfileUpdate, StoryboardRequest,
-    SynthesizeRequest, VideoGenerateRequest,
+    ImageGenerateRequest, JobList, JobOut, MusicGenerateRequest, ProfileCreate, ProfileList, ProfileOut, ProfileUpdate,
+    StoryboardRequest, SynthesizeRequest, VideoGenerateRequest,
 )
 from jarvis import fleet
 from jarvis.auth import require_api_key
@@ -238,6 +238,7 @@ DEFAULT_TEMPLATE = {
     JobKind.image_edit: "img2img_sd15",
     JobKind.video_generate: "animatediff_txt2vid",
     JobKind.storyboard: "qwen21",
+    JobKind.music_generate: "ace15_music",
 }
 
 
@@ -265,7 +266,7 @@ def _reference_keys(prof: Profile | None, template: str, first: int = 1) -> dict
     return {slot: ref["key"] for slot, ref in zip(slots[first - 1:], prof.references)}
 
 
-def _comfy_job(req: ImageGenerateRequest, kind: JobKind, key: ApiKey, db: Session) -> JobOut:
+def _comfy_job(req: ImageGenerateRequest | MusicGenerateRequest, kind: JobKind, key: ApiKey, db: Session) -> JobOut:
     prof, ps = use_profile(db, key, req.profile, kind)
     if req.workflow is not None:
         if not key.is_admin:
@@ -332,6 +333,16 @@ async def images_edit(
 def videos_generate(req: VideoGenerateRequest, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
     """Text to short video (ComfyUI + AnimateDiff). Returns a job; can take many minutes."""
     return _comfy_job(req, JobKind.video_generate, key, db)
+
+
+# ---------------------------------------------------------------- music (ComfyUI + ACE-Step)
+
+
+@router.post("/music/generate", response_model=JobOut, status_code=202, tags=["music"])
+def music_generate(req: MusicGenerateRequest, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
+    """Music from a style description (ComfyUI + ACE-Step 1.5): instrumental background music by default, a song
+    with lyrics. Returns a job (an MP3); a minute of music takes seconds on a GPU, minutes on a CPU."""
+    return _comfy_job(req, JobKind.music_generate, key, db)
 
 
 @router.get("/workflows", tags=["images"])
@@ -621,7 +632,8 @@ def _settings(engine: ProfileEngine, settings: dict) -> dict:
 
 
 def _check_profile_templates(engine: ProfileEngine, settings: dict) -> None:
-    kinds = {"template": {ProfileEngine.image: JobKind.image_generate, ProfileEngine.video: JobKind.video_generate},
+    kinds = {"template": {ProfileEngine.image: JobKind.image_generate, ProfileEngine.video: JobKind.video_generate,
+                          ProfileEngine.music: JobKind.music_generate},
              "edit_template": {ProfileEngine.image: JobKind.image_edit}}
     for field, by_engine in kinds.items():
         if settings.get(field) and engine in by_engine:

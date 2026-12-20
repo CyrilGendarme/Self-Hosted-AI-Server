@@ -7,7 +7,7 @@ Linux and Windows (Tk, standard library only; Linux needs the python3-tk package
                  Connect (joins: agent + autostart) / Disconnect (leaves: running jobs finish
                  first, autostart removed); join another hub with a join code
   Models         Ollama models installed here: pull, delete, choose which ones are offered;
-                 ComfyUI model packs (sd15, sdxl, animatediff, qwen21) and Piper voices: download
+                 ComfyUI model packs (sd15, sdxl, animatediff, qwen21, ace15) and Piper voices: download
   Capabilities   llm / comfy / tts / stt: on or off, jobs at once, always on, ComfyUI templates
                  (Save writes the configuration; the running agent reloads it by itself)
   Log            the agent's log, and the output of what this window ran
@@ -43,6 +43,7 @@ COMFY_PACKS = {  # scripts/download-comfy-models.*: name -> (versions.env file k
     "sdxl": ("SDXL_FILE", "SDXL, ~6.5 GB: high-quality images (txt2img_sdxl)"),
     "animatediff": ("ANIMATEDIFF_FILE", "AnimateDiff, ~1.8 GB + SD 1.5: video (animatediff_*)"),
     "qwen21": (None, "Qwen-Image 2.1 Turbo, ~17 GB: storyboards (qwen21, qwen21_edit)"),
+    "ace15": (None, "ACE-Step 1.5 Turbo, ~10 GB: music, background tracks and songs (ace15_music)"),
 }
 
 VOICE_NAME = re.compile(r"^(([a-z]{2,3})_[A-Z]{2})-([^-/\\\s]+)-(x_low|low|medium|high)$")  # locale, family, speaker, quality
@@ -321,6 +322,9 @@ class Controller:
                                 for sub in ("checkpoints", "animatediff_models"))
             elif name == "qwen21":
                 installed = any(models.glob("**/*qwen*image*")) if models.is_dir() else False
+            elif name == "ace15":
+                unet = versions.get("ACE15_UNET_FILE", "").removeprefix("split_files/")
+                installed = bool(unet) and (models / unet).is_file()
             out.append({"name": name, "what": what, "installed": installed})
         return out
 

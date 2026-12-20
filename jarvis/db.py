@@ -35,6 +35,7 @@ class JobKind(str, enum.Enum):
     audio_transcribe = "audio_transcribe"
     audio_synthesize = "audio_synthesize"
     storyboard = "storyboard"
+    music_generate = "music_generate"
 
 
 # Celery queue of each kind: one worker pool per engine family
@@ -46,6 +47,7 @@ QUEUE_OF_KIND = {
     JobKind.audio_transcribe: "audio",
     JobKind.audio_synthesize: "audio",
     JobKind.storyboard: "comfy",
+    JobKind.music_generate: "comfy",
 }
 
 
@@ -53,6 +55,7 @@ class ProfileEngine(str, enum.Enum):
     llm = "llm"        # chat (Ollama)
     image = "image"    # image_generate, image_edit (ComfyUI)
     video = "video"    # video_generate (ComfyUI)
+    music = "music"    # music_generate (ComfyUI, ACE-Step)
     tts = "tts"        # audio_synthesize (Piper)
     stt = "stt"        # audio_transcribe (faster-whisper)
 
@@ -65,6 +68,7 @@ ENGINE_OF_KIND = {
     JobKind.audio_synthesize: ProfileEngine.tts,
     JobKind.audio_transcribe: ProfileEngine.stt,
     JobKind.storyboard: ProfileEngine.image,
+    JobKind.music_generate: ProfileEngine.music,
 }
 
 

@@ -63,9 +63,9 @@
     for (const name of names) {
       const value = data.get(name);
       if (value !== null && String(value).trim() !== "") {
-        body[name] = ["width", "height", "steps", "cfg", "frames", "fps", "denoise", "seed"].includes(name)
+        body[name] = ["width", "height", "steps", "cfg", "frames", "fps", "denoise", "seed", "duration", "bpm"].includes(name)
           ? Number(value)
-          : value;
+          : name === "audio_codes" ? value === "true" : value;
       }
     }
     return body;
@@ -192,7 +192,7 @@
   function populateWorkflows() {
     document.querySelectorAll(".workflow-select").forEach((select) => {
       const options = Object.entries(workflows)
-        .filter(([, workflow]) => !workflow.kind || workflow.kind === (select.form.id === "video-form" ? "video_generate" : "image_generate"))
+        .filter(([, workflow]) => !workflow.kind || workflow.kind === formKind(select.form))
         .map(([name]) => [name, name === "animatediff_txt2vid_1080p" ? "AnimateDiff · 1080p (upscaled)" : name]);
       fillSelect(select, options, "Server default");
       select.onchange = () => updateWorkflowPlaceholders(select);
@@ -200,13 +200,17 @@
     });
   }
 
+  function formKind(form) {
+    return { "video-form": "video_generate", "music-form": "music_generate" }[form.id] || "image_generate";
+  }
+
   function updateWorkflowPlaceholders(select) {
-    const defaultName = select.form.id === "video-form" ? "animatediff_txt2vid" : "txt2img_sd15";
+    const defaultName = { video_generate: "animatediff_txt2vid", music_generate: "ace15_music" }[formKind(select.form)] || "txt2img_sd15";
     const workflow = workflows[select.value || defaultName] || {};
     const defaults = workflow.defaults || {};
     const hint = select.form.querySelector(".workflow-hint");
     if (hint) hint.textContent = workflow.description || "";
-    for (const [name, fallback] of Object.entries({ width: "512", height: "512", steps: "20", cfg: "7", frames: "8", fps: "8" })) {
+    for (const [name, fallback] of Object.entries({ width: "512", height: "512", steps: "20", cfg: "7", frames: "8", fps: "8", duration: "60", bpm: "90", key: "C major" })) {
       const input = select.form.elements.namedItem(name);
       if (input) input.placeholder = String(defaults[name] ?? fallback);
     }
@@ -321,7 +325,7 @@
           ? `Online · version ${node.version || "?"} ≠ hub ${fleet.hub_version || "?"} (not used)`
           : `Online · ${node.mode || ""}${node.tunnel === false ? " · tunnel down" : ""}`];
         if (caps.llm?.length) lines.push(`Chat: ${caps.llm.join(", ")}`);
-        if (caps.comfy?.length) lines.push(`Images/video: ${caps.comfy.join(", ")}`);
+        if (caps.comfy?.length) lines.push(`Images/video/music: ${caps.comfy.join(", ")}`);
         const speech = ["tts", "stt"].filter((c) => caps[c] && (caps[c] === true || caps[c].length !== 0));
         if (speech.length) lines.push(`Speech: ${speech.map((c) => c === "tts" ? "text to speech" : "speech to text").join(", ")}`);
         const units = Object.entries(node.units || {});
@@ -462,6 +466,10 @@
   document.querySelector("#video-form").addEventListener("submit", (event) => {
     event.preventDefault();
     submitJson(event.currentTarget, "/api/v1/videos/generate", ["prompt", "template", "frames", "fps", "width", "height"], document.querySelector("#video-result"), "Video job");
+  });
+  document.querySelector("#music-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitJson(event.currentTarget, "/api/v1/music/generate", ["prompt", "lyrics", "template", "duration", "bpm", "key", "language", "seed", "audio_codes"], document.querySelector("#music-result"), "Music job");
   });
   function populateVoices() {
     const language = document.querySelector("#language-select").value;

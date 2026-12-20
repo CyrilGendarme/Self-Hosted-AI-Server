@@ -1,0 +1,43 @@
+{
+  "meta": {
+    "description": "ACE-Step 1.5 Turbo (8 steps): music from a style description; instrumental by default (background music), or a song when lyrics are given. MP3. Models: scripts/download-comfy-models.sh ace15 (~10 GB)",
+    "kind": "music_generate",
+    "required": ["prompt"],
+    "defaults": {
+      "unet": "acestep_v1.5_turbo.safetensors",
+      "clip_1": "qwen_0.6b_ace15.safetensors",
+      "clip_2": "qwen_1.7b_ace15.safetensors",
+      "vae": "ace_1.5_vae.safetensors",
+      "lyrics": "[Instrumental]",
+      "duration": 60,
+      "bpm": 90,
+      "time_signature": "4",
+      "language": "en",
+      "key": "C major",
+      "audio_codes": true,
+      "steps": 8,
+      "shift": 3.0,
+      "quality": "V0",
+      "seed": -1
+    }
+  },
+  "workflow": {
+    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{unet}}", "weight_dtype": "default"}},
+    "2": {"class_type": "DualCLIPLoader", "inputs": {
+      "clip_name1": "{{clip_1}}", "clip_name2": "{{clip_2}}", "type": "ace", "device": "default"}},
+    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "{{vae}}"}},
+    "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"shift": "{{shift}}", "model": ["1", 0]}},
+    "5": {"class_type": "TextEncodeAceStepAudio1.5", "inputs": {
+      "clip": ["2", 0], "tags": "{{prompt}}", "lyrics": "{{lyrics}}", "seed": "{{seed}}", "bpm": "{{bpm}}",
+      "duration": "{{duration}}", "timesignature": "{{time_signature}}", "language": "{{language}}",
+      "keyscale": "{{key}}", "generate_audio_codes": "{{audio_codes}}",
+      "cfg_scale": 2.0, "temperature": 0.85, "top_p": 0.9, "top_k": 0, "min_p": 0.0}},
+    "6": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["5", 0]}},
+    "7": {"class_type": "EmptyAceStep1.5LatentAudio", "inputs": {"seconds": "{{duration}}", "batch_size": 1}},
+    "8": {"class_type": "KSampler", "inputs": {
+      "seed": "{{seed}}", "steps": "{{steps}}", "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
+      "denoise": 1.0, "model": ["4", 0], "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0]}},
+    "9": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+    "10": {"class_type": "SaveAudioMP3", "inputs": {"audio": ["9", 0], "filename_prefix": "jarvis/music", "quality": "{{quality}}"}}
+  }
+}

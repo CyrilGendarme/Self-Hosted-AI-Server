@@ -96,6 +96,15 @@ qwen21_files() {
   done
 }
 
+# ACE-Step 1.5: URL, path under ComfyUI's models folder (split_files/ dropped), SHA-256
+ace15_files() {
+  local f
+  for f in UNET TE1 TE2 VAE; do
+    local file="ACE15_${f}_FILE" sum="ACE15_${f}_SHA256"
+    printf '%s %s %s\n' "https://huggingface.co/$ACE15_REPO/resolve/$ACE15_REVISION/${!file}" "${!file#split_files/}" "${!sum}"
+  done
+}
+
 # --- Intel GPU driver in user space (see versions.env) --------------------------------------
 INTEL_RUNTIME_DIR="$ENGINES_DIR/intel-gpu-runtime"
 

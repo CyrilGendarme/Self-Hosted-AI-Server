@@ -141,7 +141,7 @@ Two installs of the same commit get the same software, byte for byte where it ca
 | ComfyUI, AnimateDiff-Evolved, VideoHelperSuite | `versions.env`: git commits | git (commit id) |
 | PyTorch | `versions.env`: `TORCH_VERSION`, ... (exact `+cpu` / `+cu130` / ... build) | pip (exact version) |
 | ComfyUI's Python packages | `requirements/comfyui-constraints.txt` | pip (exact versions) |
-| SD 1.5, AnimateDiff model, Qwen-Image 2.1, Piper voices | `versions.env`: Hugging Face revisions + SHA-256; English and French Piper voices: `requirements/piper-voices.lock` | the scripts (SHA-256) |
+| SD 1.5, AnimateDiff model, Qwen-Image 2.1, ACE-Step 1.5, Piper voices | `versions.env`: Hugging Face revisions + SHA-256; English and French Piper voices: `requirements/piper-voices.lock` | the scripts (SHA-256) |
 | Whisper `small` | `versions.env` (revision), `.env`: `JARVIS_WHISPER_REVISION` | Hugging Face (revision) |
 | Intel GPU driver for `--gpu intel` on Linux (Level Zero, OpenCL, IGC, loader) | `versions.env`: `INTEL_*`, `LEVEL_ZERO_*` (release versions + SHA-256 of each `.deb`) | the scripts (SHA-256) |
 
@@ -248,6 +248,9 @@ power; Arc 140T integrated GPU; 62 GB RAM), through the API:
 | Video AnimateDiff, 16 frames 512x512, 20 steps (default) | not run | 141 s |
 | Image Qwen-Image 2.1 Turbo, 1024x768, 1 reference image, 8 steps | not run | 113-116 s (152 s for the first after a start) |
 | Storyboard, 6 scenes 1024x768 + MP4 | not run | 734 s |
+| Music ACE-Step 1.5, 30 s track, with planning (default) | 310 s (first run) | 30 s (first run, model loading included) |
+| Music ACE-Step 1.5, 30 s track, `"audio_codes": false` | 118 s (first run) | - |
+| Music ACE-Step 1.5, 60 s track, with planning / without | not run | 32 s / 8 s |
 | Chat `qwen3:4b-instruct`, short answer | 2-6 s; 1-3 s with 8 threads | - |
 | Text `gemma4:e4b`, 70-160 words, 6 threads | 9-17 tok/s (load 7-13 s) | - |
 | Text `gemma4:26b`, 80-180 words, 6 threads | 8-12 tok/s (load 22 s) | - |
@@ -378,6 +381,7 @@ Every generation request takes an optional `profile` (see [Profiles and feedback
 | `POST /api/v1/storyboards` | `{"profile", "scenes": [...], "seed", "width", "height", "seconds_per_scene", "fps", "background"}` → job: `scene_NN.png` + `storyboard.mp4` (see [Storyboards](#storyboards)) |
 | `POST /api/v1/profiles/{ref}/references` · `DELETE .../references/{name}` | multipart: `name` + `file` (or `from_file`: a job file key) → the profile's reference images (up to 4) |
 | `POST /api/v1/videos/generate` | text to video (AnimateDiff) → job. `frames`, `fps`, `template` (choose `animatediff_txt2vid_1080p` for an upscaled 1920x1080 file)… |
+| `POST /api/v1/music/generate` | music (ACE-Step 1.5) → job: MP3. `prompt` (style), `lyrics` (empty: instrumental), `language`, `duration` (5-600 s, default 60), `bpm`, `key` (`"A minor"`), `time_signature` (2, 3, 4, 6), `audio_codes`, `steps`, `seed` (see [Music](#music)) |
 | `GET /api/v1/workflows` | ComfyUI templates and their parameters |
 | `POST /api/v1/audio/transcribe` | multipart: `file` (+ `language`, `task`=transcribe/translate, `model` such as `large-v3`, `word_timestamps`) → job: text, segments, `.txt`, `.srt` |
 | `POST /api/v1/audio/synthesize` | `{"text", "voice", "length_scale"}` → job: WAV; select `kokoro:af_heart` for Kokoro. `"voices": [...]` (up to 10): one WAV per voice. `"language": "fr"` without a voice: that language's default voice. `"lines": [{"voice", "text"}, ...]` (up to 200) + `pause_ms`: a dialogue in one WAV, with each line's start and end in seconds |
@@ -486,10 +490,40 @@ anything else. Templates: `qwen21` (generate) and `qwen21_edit` (edit), up to 4 
 Measured on the Intel Arc 140T iGPU: about 2 min per 1024x768 scene, 6 scenes + MP4 in 12 min;
 the character kept its design, colours and proportions in all 6 scenes of the test.
 
+### Music
+
+Background music and songs with [ACE-Step 1.5](https://huggingface.co/ACE-Step/Ace-Step1.5) Turbo,
+through ComfyUI's own ACE-Step nodes (the pinned ComfyUI v0.47.5 has them). Install the
+model with `install.sh --music` (or `scripts/download-comfy-models.sh ace15`): the files repackaged by
+[Comfy-Org](https://huggingface.co/Comfy-Org/ace_step_1.5_ComfyUI_files), 10.0 GB on disk (diffusion
+model 4.8 GB, two Qwen3 text encoders 1.2 and 3.7 GB, VAE 0.3 GB). Licence: MIT. Its authors state
+that the generated music can be used commercially and that the training data was licensed,
+royalty-free or synthetic (their statement, not checked here). Template: `ace15_music`.
+
+```bash
+curl -X POST .../api/v1/music/generate -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d '{
+  "prompt": "uplifting corporate background music, acoustic guitar, light percussion, positive",
+  "duration": 60, "bpm": 100, "key": "D major"}'
+```
+
+- **Style** (`prompt`, up to 512 characters): genre, mood, instruments, production, as tags or a
+  sentence. **Lyrics**: empty gives an instrumental (`[Instrumental]`); otherwise sections in
+  brackets (`[verse]`, `[chorus]`, `[bridge]`) and `language` (`fr`, `en`... 50 languages).
+- **Planning** (`audio_codes`, default true): the 1.7B language model lays out the track before the
+  diffusion; better structure. `false` is 3 to 4 times faster (measured: 60 s of music in 8 s
+  instead of 32 s on the Arc iGPU).
+- **Same track again**: the same `seed` and settings.
+- **Ending**: the model writes an ending, and in our tests the music stopped 2 to 10 s before
+  `duration`, followed by silence. Ask for a few seconds more, or cut the file.
+- **Profiles**: `"engine": "music"`, with `prompt_template` (a fixed style around every prompt,
+  `"{prompt}, instrumental, soft, no drums"`), `template` and `params` (`duration`, `bpm`, `key`...).
+- **Memory**: 15.5 GiB of RAM on a CPU; with a GPU, the model files (10 GB) must fit in its memory
+  or ComfyUI offloads them.
+
 ### Workflow templates
 
 ComfyUI workflows in API format with `{{placeholders}}`: built-in in `jarvis/workflows`
-(`txt2img_sd15`, `txt2img_sdxl`, `img2img_sd15`, `animatediff_txt2vid`); yours in `./workflows` (same name =
+(`txt2img_sd15`, `txt2img_sdxl`, `img2img_sd15`, `animatediff_txt2vid`, `qwen21`, `ace15_music`...); yours in `./workflows` (same name =
 replaces the built-in). Build a workflow in the ComfyUI UI, "Export (API)", replace the values
 the API should fill by `"{{prompt}}"`, `"{{seed}}"`…, add a `meta` block (see the built-in ones).
 Applications then call it with `"template": "<file name>"` and `"params": {...}`.

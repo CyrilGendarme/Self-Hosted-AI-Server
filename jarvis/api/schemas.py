@@ -84,6 +84,58 @@ class VideoGenerateRequest(ImageGenerateRequest):
     height: int | None = Field(None, ge=64, le=1024)
 
 
+KEYS = [f"{root} {mode}" for mode in ("major", "minor")
+        for root in ("C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B")]
+LYRIC_LANGUAGES = ("ar", "az", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fr", "he", "hi",
+                   "hr", "ht", "hu", "id", "is", "it", "ja", "ko", "la", "lt", "ms", "ne", "nl", "no", "pa", "pl",
+                   "pt", "ro", "ru", "sa", "sk", "sr", "sv", "sw", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi",
+                   "yue", "zh", "unknown")
+
+
+class MusicGenerateRequest(BaseModel):
+    prompt: str | None = Field(None, max_length=512, description="Style: genre, mood, instruments, tempo feel, e.g. "
+                                                              "\"calm lo-fi hip hop, soft piano, vinyl crackle, warm\"")
+    lyrics: str | None = Field(None, max_length=4096,
+                               description="Empty: instrumental (background music). Sections in brackets: "
+                                           "[verse], [chorus], [bridge]...")
+    language: str | None = Field(None, description="Language of the lyrics (en, fr...); default en")
+    duration: float | None = Field(None, ge=5, le=600, description="Seconds; default 60")
+    bpm: int | None = Field(None, ge=30, le=300, description="Tempo; default 90")
+    key: str | None = Field(None, description="e.g. \"C major\", \"A minor\"; default C major")
+    time_signature: Literal[2, 3, 4, 6] | None = Field(None, description="Beats per bar; default 4")
+    audio_codes: bool | None = Field(None, description="Plan the music with the language model first: better "
+                                                       "structure, slower (default true)")
+    steps: int | None = Field(None, ge=1, le=50, description="Diffusion steps; default 8 (Turbo)")
+    seed: int | None = Field(None, description="-1 or empty: random; the same seed and settings give the same track")
+    template: str | None = Field(None, description="Workflow template (GET /api/v1/workflows); default ace15_music, "
+                                                   "or the profile's")
+    params: dict[str, Any] = Field(default_factory=dict, description="Extra template parameters")
+    workflow: dict[str, Any] | None = Field(None, description="Raw ComfyUI API workflow (admin keys only)")
+    profile: str | None = PROFILE_FIELD
+
+    @model_validator(mode="after")
+    def _normalize(self):
+        if self.key is not None:
+            parts = self.key.strip().split()
+            key = f"{parts[0][:1].upper()}{parts[0][1:]} {parts[1].lower()}" if len(parts) == 2 else self.key
+            if key not in KEYS:
+                raise ValueError(f"key: one of {', '.join(KEYS)}")
+            self.key = key
+        if self.language is not None:
+            self.language = self.language.lower()
+            if self.language not in LYRIC_LANGUAGES:
+                raise ValueError(f"language: one of {', '.join(LYRIC_LANGUAGES)}")
+        if self.lyrics is not None and not self.lyrics.strip():
+            self.lyrics = None
+        return self
+
+    def template_params(self) -> dict:
+        fixed = self.model_dump(exclude={"template", "params", "workflow", "profile"}, exclude_none=True)
+        if "time_signature" in fixed:
+            fixed["time_signature"] = str(fixed["time_signature"])  # a ComfyUI choice: "2", "3", "4", "6"
+        return {**self.params, **fixed}
+
+
 class SpeechLine(BaseModel):
     text: str = Field(..., min_length=1, max_length=5000)
     voice: str | None = Field(None, description="Empty: the request's voice, else the profile's or the server default")
@@ -177,6 +229,14 @@ class VideoSettings(_Settings):
     params: dict[str, Any] = Field(default_factory=dict, description="frames, fps, steps, negative_prompt...")
 
 
+class MusicSettings(_Settings):
+    template: str | None = None
+    prompt_template: str | None = Field(
+        None, description="Wraps every prompt, \"{prompt}\" marks where it goes: the fixed style of the profile, e.g. "
+                          "\"{prompt}, instrumental, soft, no drums\"")
+    params: dict[str, Any] = Field(default_factory=dict, description="duration, bpm, key, time_signature, steps...")
+
+
 class TtsSettings(_Settings):
     language: str | None = Field(None, pattern=r"^[A-Za-z]{2,3}([-_][A-Za-z]{2})?$",
                                  description="Used when neither the request nor the profile names a voice")
@@ -194,6 +254,7 @@ SETTINGS_OF_ENGINE: dict[ProfileEngine, type[_Settings]] = {
     ProfileEngine.llm: LlmSettings,
     ProfileEngine.image: ImageSettings,
     ProfileEngine.video: VideoSettings,
+    ProfileEngine.music: MusicSettings,
     ProfileEngine.tts: TtsSettings,
     ProfileEngine.stt: SttSettings,
 }

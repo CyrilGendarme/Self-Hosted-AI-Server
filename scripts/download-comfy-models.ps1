@@ -6,8 +6,9 @@ Hugging Face revisions of versions.env, and checks their SHA-256.
   .\scripts\download-comfy-models.ps1 animatediff   AnimateDiff motion module, ~1.8 GB (video)
   .\scripts\download-comfy-models.ps1 qwen21        Qwen-Image 2.1 Turbo, ~17 GB (storyboards: same character
                                                     from scene to scene, transparent images; ~20 GB of RAM or VRAM)
+  .\scripts\download-comfy-models.ps1 ace15         ACE-Step 1.5 Turbo, ~10 GB (music: background tracks, songs)
 #>
-param([Parameter(Mandatory)][ValidateSet("sd15", "sdxl", "animatediff", "qwen21")][string[]]$Models)
+param([Parameter(Mandatory)][ValidateSet("sd15", "sdxl", "animatediff", "qwen21", "ace15")][string[]]$Models)
 . (Join-Path $PSScriptRoot "lib.ps1")
 $m = Join-Path $Engines "ComfyUI\models"
 if (-not (Test-Path $m)) { throw "ComfyUI not installed: .\scripts\install-comfyui.ps1" }
@@ -20,6 +21,13 @@ foreach ($name in $Models) {
             foreach ($f in "UNET", "TE", "VAE") {
                 $file = $V["QWEN21_${f}_FILE"]
                 Get-PinnedFile (Hf $V.QWEN21_REPO $V.QWEN21_REVISION $file) (Join-Path $m ($file -replace "/", "\")) $V["QWEN21_${f}_SHA256"]
+            }
+        }
+        "ace15" {
+            foreach ($f in "UNET", "TE1", "TE2", "VAE") {
+                $file = $V["ACE15_${f}_FILE"]
+                $dest = Join-Path $m (($file -replace "^split_files/", "") -replace "/", "\")
+                Get-PinnedFile (Hf $V.ACE15_REPO $V.ACE15_REVISION $file) $dest $V["ACE15_${f}_SHA256"]
             }
         }
         "animatediff" { Get-PinnedFile (Hf $V.ANIMATEDIFF_REPO $V.ANIMATEDIFF_REVISION $V.ANIMATEDIFF_FILE) "$m\animatediff_models\$($V.ANIMATEDIFF_FILE)" $V.ANIMATEDIFF_SHA256 }

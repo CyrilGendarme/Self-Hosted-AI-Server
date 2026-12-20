@@ -336,6 +336,7 @@ HANDLERS = {
     JobKind.audio_transcribe: _transcribe,
     JobKind.audio_synthesize: _synthesize,
     JobKind.storyboard: _storyboard,
+    JobKind.music_generate: _comfy,
 }
 
 

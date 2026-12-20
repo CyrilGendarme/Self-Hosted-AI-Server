@@ -84,6 +84,8 @@ PY
   r="$(hf_rev "$SD15_REPO")"; pin SD15_REVISION "$r"; pin SD15_SHA256 "$(hf_sha "$SD15_REPO" "$r" "$SD15_FILE")"
   r="$(hf_rev "$QWEN21_REPO")"; pin QWEN21_REVISION "$r"
   for f in UNET TE VAE; do v="QWEN21_${f}_FILE"; pin "QWEN21_${f}_SHA256" "$(hf_sha "$QWEN21_REPO" "$r" "${!v}")"; done
+  r="$(hf_rev "$ACE15_REPO")"; pin ACE15_REVISION "$r"
+  for f in UNET TE1 TE2 VAE; do v="ACE15_${f}_FILE"; pin "ACE15_${f}_SHA256" "$(hf_sha "$ACE15_REPO" "$r" "${!v}")"; done
   r="$(hf_rev "$SDXL_REPO")"; pin SDXL_REVISION "$r"; pin SDXL_SHA256 "$(hf_sha "$SDXL_REPO" "$r" "$SDXL_FILE")"
   r="$(hf_rev "$ANIMATEDIFF_REPO")"; pin ANIMATEDIFF_REVISION "$r"; pin ANIMATEDIFF_SHA256 "$(hf_sha "$ANIMATEDIFF_REPO" "$r" "$ANIMATEDIFF_FILE")"
   r="$(hf_rev rhasspy/piper-voices)"; pin PIPER_VOICES_REVISION "$r"

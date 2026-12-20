@@ -35,8 +35,9 @@ Common options (Windows: `-ModelTier`, `-Gpu`, ...; full list: `./install.sh --h
 | `--gpu cpu\|nvidia\|amd\|intel` | GPU for ComfyUI (default: detected) |
 | `--video` | video generation (AnimateDiff) |
 | `--storyboard` | storyboards (Qwen-Image, 17.3 GB download) |
+| `--music` | music: background tracks and songs (ACE-Step 1.5, 10.0 GB download) |
 | `--voice-languages en,fr` | every English and French Piper voice (about 2.6 GB) |
-| `--no-comfyui` | no images or video |
+| `--no-comfyui` | no images, video or music |
 
 ## 3. Requirements per model
 
@@ -56,6 +57,7 @@ sizes) and Whisper `large-v3` (estimate).
 | Images (ComfyUI) | SDXL: `txt2img_sdxl` | `scripts/download-comfy-models.sh sdxl` | very high | high | high | 6.5 GB |
 | Video (ComfyUI) | AnimateDiff: `animatediff_txt2vid`, `animatediff_txt2vid_1080p` | `--video` | very high | high | high | 3.7 GB (SD 1.5 + 1.7 GB) |
 | Images, storyboards (ComfyUI) | Qwen-Image 2.1 Turbo: `qwen21`, `qwen21_edit` | `--storyboard` | very high | very high | very high | 17.3 GB |
+| Music (ComfyUI) | ACE-Step 1.5 Turbo: `ace15_music` | `--music` | high | high | medium | 10.0 GB |
 | Speech to text | Whisper `small` | default | low | low | low | 0.5 GB |
 | Speech to text | Whisper `large-v3` | first use, or `scripts/download-whisper-model.sh large-v3` | high | medium | low | about 3 GB (estimate) |
 | Text to speech | Piper, one voice | default (`en_US-lessac-medium`) | low | low | low | about 60 MB |
@@ -78,6 +80,23 @@ threads instead of 6, both Gemma models ran half as fast on that laptop. Gemma t
 introduce its answer ("Here is a proposal..."): a profile with a system prompt such as
 "Answer with the requested text only" removes it.
 
+**Music.** ACE-Step 1.5 (MIT licence; its authors state the generated music can be used
+commercially, and that it was trained on licensed, royalty-free and synthetic music) writes
+instrumental background music by default, or a song when lyrics are given (50 languages,
+French and English included). Measured on the same laptop:
+
+| Track | Intel Arc iGPU | CPU only (16 threads) |
+|---|---|---|
+| 30 s, with planning (default) | 30 s (first run, model loading included) | 5 min 10 s |
+| 30 s, `"audio_codes": false` | | 2 min (first run) |
+| 60 s, with planning | 32 s | |
+| 60 s, `"audio_codes": false` | 8 s | |
+
+It used 15.5 GiB of RAM on the CPU. Planning (a language model that lays out the track first)
+gives a better structure; without it, generation is 3 to 4 times faster. The model writes an
+ending: in our tests the music stopped 2 to 10 s before the requested duration, followed by
+silence.
+
 - **CPU:** low = seconds on any recent CPU; medium = seconds to tens of seconds, 4+ cores;
   high = minutes per result, 8+ cores; very high = too slow on a CPU alone.
 - **RAM**, while the model is loaded: low = under 2 GB; medium = 2 to 6 GB; high = 6 to 16 GB;
@@ -98,7 +117,13 @@ curl -H "X-API-Key: jv_..." -H "Content-Type: application/json" \
   http://localhost:18000/api/v1/chat -d '{"prompt": "Hello JARVIS"}'
 ```
 
-Images, video and audio return a job: poll `GET /api/v1/jobs/{id}?wait=30`.
+Images, video, music and audio return a job: poll `GET /api/v1/jobs/{id}?wait=30`.
+
+```bash
+curl -H "X-API-Key: jv_..." -H "Content-Type: application/json" \
+  http://localhost:18000/api/v1/music/generate \
+  -d '{"prompt": "calm lo-fi hip hop, soft piano, warm", "duration": 60, "bpm": 80}'
+```
 Outputs are saved in `data/outputs/jobs/<job id>/`.
 
 The API listens on 127.0.0.1 only. To open it to the LAN, see
@@ -163,7 +188,7 @@ scripts/fleet-worker.sh install --join <code> --llm qwen3:14b,qwen3:4b-instruct 
 |---|---|
 | `--llm MODELS` | Ollama models, comma-separated (`default`: the hub's default model); `--llm-max N` at once |
 | `--images sd15,sdxl` | ComfyUI with these image models (generate, edit) |
-| `--video`, `--storyboard` | AnimateDiff video; Qwen-Image 2.1 storyboards |
+| `--video`, `--storyboard`, `--music` | AnimateDiff video; Qwen-Image 2.1 storyboards; ACE-Step 1.5 music |
 | `--tts`, `--voice NAME`, `--voice-languages en,fr` | text to speech (the hub's default voice, plus these) |
 | `--stt` | speech to text |
 | `--gpu cpu\|nvidia\|amd\|intel` | PyTorch build for ComfyUI (default: detected) |

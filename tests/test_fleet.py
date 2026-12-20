@@ -239,7 +239,7 @@ def test_builtin_templates_checked_against_a_comfyui(node):
     info = {}
     for t in templates.values():
         defaults = t.get("meta", {}).get("defaults", {})
-        for k, n in t.items():
+        for k, n in t["workflow"].items():
             if isinstance(n, dict) and "class_type" in n:
                 spec = info.setdefault(n["class_type"], {"input": {"required": {}}})["input"]["required"]
                 for name, value in n["inputs"].items():
@@ -248,6 +248,8 @@ def test_builtin_templates_checked_against_a_comfyui(node):
                     if isinstance(value, str) and value.endswith((".safetensors", ".ckpt", ".pth")):
                         spec.setdefault(name, [[]])[0].append(value)
     assert all(node.template_missing(t, info) == [] for t in templates.values())
+    del info["KSampler"]   # the real files are read: a missing node is seen
+    assert "node KSampler" in node.template_missing(templates["txt2img_sd15"], info)
 
 
 def test_worker_env_from_the_hub(node):

@@ -20,6 +20,7 @@ Options:
   -Video                      also the AnimateDiff nodes and motion model (~1.8 GB)
   -Storyboard                 also Qwen-Image 2.1 Turbo (~17 GB; same character from scene to scene,
                               transparent images, /api/v1/storyboards); implies -Video
+  -Music                      also ACE-Step 1.5 Turbo (~10 GB; background music and songs, /api/v1/music)
   -NoModels                   don't download the SD 1.5 checkpoint (~2 GB)
   -NoService                  don't start ComfyUI at each logon (scheduled task)
   -Voice NAME[,NAME]          Piper voices (default en_US-lessac-medium); -NoVoice
@@ -42,6 +43,7 @@ param(
     [ValidateSet("", "cpu", "nvidia", "directml", "amd", "intel")][string]$Gpu = "",
     [switch]$Video,
     [switch]$Storyboard,
+    [switch]$Music,
     [switch]$NoModels,
     [switch]$NoService,
     [string[]]$Voice = @(),
@@ -222,6 +224,7 @@ if ($comfy) {
     if (Test-Path "$ComfyDir\custom_nodes\ComfyUI-AnimateDiff-Evolved") { $Video = [switch]$true }
     if (Test-Path (Join-Path "$ComfyDir\models" ($V.QWEN21_UNET_FILE -replace "/", "\"))) { $Storyboard = [switch]$true }  # re-run: keep it
     if ($Storyboard) { $Video = [switch]$true }
+    if (Test-Path (Join-Path "$ComfyDir\models" (($V.ACE15_UNET_FILE -replace "^split_files/", "") -replace "/", "\"))) { $Music = [switch]$true }
     $installed = (Test-Path "$ComfyDir\venv\Scripts\python.exe") -and (Test-Path $gpuFile) -and ((Get-Content $gpuFile).Trim() -eq $Gpu) -and
                  (Test-Path $commitFile) -and ((Get-Content $commitFile).Trim() -eq $V.COMFYUI_COMMIT) -and
                  (-not $Video -or (Test-Path "$ComfyDir\custom_nodes\ComfyUI-AnimateDiff-Evolved"))
@@ -229,6 +232,7 @@ if ($comfy) {
     else { & "$S\install-comfyui.ps1" -Gpu $Gpu -Video:$Video }
     if (-not $NoModels) {
         $models = @("sd15"); if ($Video) { $models += "animatediff" }; if ($Storyboard) { $models += "qwen21" }
+        if ($Music) { $models += "ace15" }
         & "$S\download-comfy-models.ps1" $models
     }
 } else { Info "Skipped" }

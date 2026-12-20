@@ -15,6 +15,7 @@
 #       --images sd15,sdxl       image models: SD 1.5 (~2 GB; generate + edit), SDXL (~6.5 GB)
 #       --video                  AnimateDiff video (SD 1.5 + ~1.8 GB)
 #       --storyboard             Qwen-Image 2.1 Turbo (~17 GB; storyboards, qwen21 templates)
+#       --music                  ACE-Step 1.5 Turbo (~10 GB; background music and songs, ace15_music)
 #       --gpu cpu|nvidia|amd|intel  PyTorch build (default: detected)
 #       --comfy-max N            ComfyUI jobs at once (default 1: one GPU)
 #       --raw                    also raw ComfyUI workflows (admin keys)
@@ -52,7 +53,7 @@ cron_set() {
 cron_remove() { command -v crontab >/dev/null && { crontab -l 2>/dev/null | grep -vF "$AGENT ensure" || true; } | crontab - || true; }
 
 cmd_install() {
-  local code="" code_file="" llm="" llm_max=1 ollama=native images="" video=0 storyboard=0 gpu="" comfy_max=1
+  local code="" code_file="" llm="" llm_max=1 ollama=native images="" video=0 storyboard=0 music=0 gpu="" comfy_max=1
   local raw=0 tts=0 stt=0 clone=0 voices=() voice_langs="" mode=auto
   while [ $# -gt 0 ]; do case "$1" in
     --join) code="${2:?--join CODE}"; shift 2 ;;
@@ -63,6 +64,7 @@ cmd_install() {
     --images) images="${2:?--images sd15,sdxl}"; shift 2 ;;
     --video) video=1; shift ;;
     --storyboard) storyboard=1; shift ;;
+    --music) music=1; shift ;;
     --gpu) gpu="${2:?}"; shift 2 ;;
     --comfy-max) comfy_max="${2:?}"; shift 2 ;;
     --raw) raw=1; shift ;;
@@ -91,9 +93,10 @@ cmd_install() {
   esac; done
   [ "$video" = 0 ] || { models+=(sd15 animatediff); templates+=(animatediff_txt2vid animatediff_txt2vid_1080p); }
   [ "$storyboard" = 0 ] || { models+=(qwen21); templates+=(qwen21 qwen21_edit); }
+  [ "$music" = 0 ] || { models+=(ace15); templates+=(ace15_music); }
   local comfy=0; [ "${#templates[@]}" = 0 ] || comfy=1
   [ -n "$llm" ] || [ "$comfy" = 1 ] || [ "$tts" = 1 ] || [ "$stt" = 1 ] || [ "$clone" = 1 ] \
-    || die "Offers nothing: choose --llm, --images, --video, --storyboard, --tts, --stt and/or --clone"
+    || die "Offers nothing: choose --llm, --images, --video, --storyboard, --music, --tts, --stt and/or --clone"
 
   step 1 "Prerequisites"
   command -v python3 >/dev/null || die "python3 required (3.10+)"
@@ -157,7 +160,7 @@ print(j.decode_join(os.environ["JOIN_CODE"])["worker_env"].get("JARVIS_OLLAMA_DE
     info "Ollama models: ${list[*]}"
   fi
 
-  step 4 "Images and video (ComfyUI)"
+  step 4 "Images, video and music (ComfyUI)"
   if [ "$comfy" = 0 ]; then info "Skipped"
   else
     local cdir="$ENGINES_DIR/ComfyUI" cargs

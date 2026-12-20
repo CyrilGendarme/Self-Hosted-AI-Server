@@ -41,6 +41,7 @@
         <button class="tab active" data-panel="chat-panel" type="button">Chat</button>
         <button class="tab" data-panel="image-panel" type="button">Images</button>
         <button class="tab" data-panel="video-panel" type="button">Video</button>
+        <button class="tab" data-panel="music-panel" type="button">Music</button>
         <button class="tab" data-panel="audio-panel" type="button">Audio</button>
         <button class="tab" data-panel="profiles-panel" type="button">Profiles</button>
         <button class="tab" data-panel="jobs-panel" type="button">Jobs</button>
@@ -111,6 +112,25 @@
         <div id="video-result" class="result" aria-live="polite"></div>
       </section>
 
+      <section id="music-panel" class="panel">
+        <div class="section-heading"><div><p class="eyebrow">COMFYUI + ACE-STEP 1.5</p><h2>Music</h2></div></div>
+        <form id="music-form" class="form-grid">
+          <label class="wide">Style<textarea name="prompt" rows="3" required placeholder="calm lo-fi hip hop, soft piano, mellow drums, warm"></textarea></label>
+          <label class="wide">Lyrics (empty: instrumental)<textarea name="lyrics" rows="4" placeholder="[verse]&#10;…&#10;[chorus]&#10;…"></textarea></label>
+          <label>Workflow<select name="template" class="workflow-select"></select></label>
+          <small class="wide workflow-hint" aria-live="polite"></small>
+          <label>Profile<select name="profile" class="profile-select" data-engine="music"></select></label>
+          <label>Duration (s)<input name="duration" type="number" min="5" max="600" placeholder="60"></label>
+          <label>BPM<input name="bpm" type="number" min="30" max="300" placeholder="90"></label>
+          <label>Key<input name="key" placeholder="C major"></label>
+          <label>Lyrics language<input name="language" placeholder="en"></label>
+          <label>Seed<input name="seed" type="number" placeholder="random"></label>
+          <label>Planning<select name="audio_codes"><option value="">Default (on)</option><option value="true">On: better structure</option><option value="false">Off: 3 to 4 times faster</option></select></label>
+          <div class="wide"><button type="submit">Generate music</button></div>
+        </form>
+        <div id="music-result" class="result" aria-live="polite"></div>
+      </section>
+
       <section id="audio-panel" class="panel">
         <div class="section-heading"><div><p class="eyebrow">WHISPER + PIPER + KOKORO</p><h2>Audio</h2></div></div>
         <div class="form-grid">
@@ -148,7 +168,7 @@
         </div>
         <form id="profile-form" class="form-grid">
           <label>Name<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}"></label>
-          <label>Engine<select name="engine"><option>llm</option><option>image</option><option>video</option><option>tts</option><option>stt</option></select></label>
+          <label>Engine<select name="engine"><option>llm</option><option>image</option><option>video</option><option>music</option><option>tts</option><option>stt</option></select></label>
           <label>Model / checkpoint / voice<input name="model" placeholder="Optional"></label>
           <label>Settings (JSON)<input name="settings" value="{}" required></label>
           <label class="check"><input name="training" type="checkbox"> Enable training feedback</label>

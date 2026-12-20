@@ -477,7 +477,8 @@ def template_missing(template: dict, object_info: dict) -> list[str]:
     """What this ComfyUI lacks to run the template: node types, model files. Empty: runnable."""
     defaults = (template.get("meta") or {}).get("defaults") or {}
     missing = []
-    for node_id, node in template.items():
+    nodes = template["workflow"] if isinstance(template.get("workflow"), dict) else template  # a template file, or its nodes
+    for node_id, node in nodes.items():
         if node_id == "meta" or not isinstance(node, dict) or "class_type" not in node:
             continue
         cls = node["class_type"]
