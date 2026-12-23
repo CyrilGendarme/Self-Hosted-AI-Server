@@ -92,3 +92,8 @@ def test_num_thread_setting(monkeypatch):
     assert _sent(route)["options"] == {"temperature": 0, "num_thread": 8}
     OllamaClient().chat([{"role": "user", "content": "hi"}], model="plain:2", options={"num_thread": 4})
     assert _sent(route)["options"] == {"num_thread": 4}  # the request wins
+    monkeypatch.setattr(get_settings(), "ollama_max_thread", 3)   # a fleet node's CPU ceiling
+    OllamaClient().chat([{"role": "user", "content": "hi"}], model="plain:2", options={"num_thread": 16})
+    assert _sent(route)["options"] == {"num_thread": 3}  # ...but never past the ceiling
+    OllamaClient().chat([{"role": "user", "content": "hi"}], model="plain:2")
+    assert _sent(route)["options"] == {"num_thread": 3}

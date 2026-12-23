@@ -449,7 +449,11 @@ def agent(node, tmp_path, monkeypatch):
     monkeypatch.setattr(node, "ollama_models", lambda url: ["qwen3:14b", "qwen3:4b-instruct"])
     monkeypatch.setattr(node, "comfy_templates", lambda url, root: (["qwen21", "txt2img_sd15"], {}))
     monkeypatch.setattr(node, "comfy_device", lambda url: "xpu:0")
+    real_ceiling = node.apply_cpu_ceiling
+    monkeypatch.setattr(node, "apply_cpu_ceiling", lambda config: {   # never re-runs the test process
+        "percent": 90, "cores": 4, "threads": 3, "hard": True, "how": "test"})
     a = node.Agent(node.Config(config))
+    a.real_apply_cpu_ceiling = real_ceiling
     a.backend = FakeBackend()
     a.redis = AgentRedis()
     a.snapshots.refresh = lambda: {"version": "v1", "path": ROOT}
@@ -849,3 +853,85 @@ def test_a_half_open_tunnel_is_restarted(agent, node, monkeypatch, tmp_path):
     assert killed == [111] and (tmp_path / "run" / "tunnel.pid").read_text() == "222"
     agent.ensure_tunnel()
     assert killed == [111] and agent.tunnel_gap_since is None      # whole again: kept
+
+
+def test_cpu_percent_never_above_90(node, monkeypatch):
+    for raw, expected in (("150", 90), ("90", 90), ("25", 25), ("oops", 90), ("0", 1)):
+        monkeypatch.setenv("JARVIS_CPU_PERCENT", raw)
+        assert node.cpu_percent() == expected, raw
+    monkeypatch.delenv("JARVIS_CPU_PERCENT")
+    assert node.cpu_percent() == 90
+    assert node.cpu_percent(type("C", (), {"cpu_percent": 120})()) == 90
+
+    monkeypatch.setattr(node.os, "cpu_count", lambda: 4)
+    assert node.cpu_threads(90) == 3 and node.cpu_threads(25) == 1 and node.cpu_threads(5) == 1
+
+
+def test_workers_threads_capped_by_the_ceiling(agent, node, monkeypatch):
+    monkeypatch.setattr(node, "physical_cores", lambda: 8)
+    agent.cpu = {"percent": 90, "cores": 16, "threads": 14, "hard": True, "how": "test"}
+    agent.ollama_threads = None
+    agent.hub_env = {**agent.hub_env, "JARVIS_OLLAMA_NUM_THREAD": "32"}
+    agent.config.env = {"OMP_NUM_THREADS": "64"}        # this server's own setting: capped all the same
+    env = agent.worker_env_base()
+    assert env["JARVIS_OLLAMA_MAX_THREAD"] == "14" and env["JARVIS_OLLAMA_NUM_THREAD"] == "14"
+    assert env["OMP_NUM_THREADS"] == "14" and env["MKL_NUM_THREADS"] == "14"
+    agent.hub_env.pop("JARVIS_OLLAMA_NUM_THREAD")
+    assert agent.worker_env_base()["JARVIS_OLLAMA_NUM_THREAD"] == "8"   # Ollama's default: physical cores
+
+
+def test_linux_agent_puts_itself_under_the_ceiling(node, agent, monkeypatch):
+    if node.WINDOWS:
+        pytest.skip("Linux")
+    monkeypatch.setattr(node.sys, "platform", "linux")
+    monkeypatch.setattr(node.os, "cpu_count", lambda: 4)
+    monkeypatch.delenv("JARVIS_CPU_SCOPE", raising=False)
+    monkeypatch.delenv("JARVIS_CPU_PERCENT", raising=False)
+    monkeypatch.setattr(node.os, "nice", lambda n: 0)
+
+    monkeypatch.setattr(node, "own_cgroup_percent", lambda: 25)        # jarvis.slice at 25 %: kept
+    got = agent.real_apply_cpu_ceiling(agent.config)
+    assert got["hard"] and got["percent"] == 25 and got["threads"] == 1
+
+    monkeypatch.setattr(node, "own_cgroup_percent", lambda: None)      # nothing: into a systemd scope
+    monkeypatch.setattr(node, "user_systemd_env", lambda: {"PATH": "/usr/bin"})
+    monkeypatch.setattr(node, "run", lambda args, timeout=None, **kw: subprocess.CompletedProcess(args, 0, "", ""))
+    execs = []
+
+    def execvpe(file, args, env):
+        execs.append((args, env))
+        raise SystemExit   # exec never returns
+
+    monkeypatch.setattr(node.os, "execvpe", execvpe)
+    with pytest.raises(SystemExit):
+        agent.real_apply_cpu_ceiling(agent.config)
+    (args, env), = execs
+    assert args[:2] == ["systemd-run", "--user"] and "CPUQuota=360%" in args and env["JARVIS_CPU_SCOPE"] == "1"
+
+    monkeypatch.setenv("JARVIS_CPU_SCOPE", "1")                         # re-run, but no quota there
+    got = agent.real_apply_cpu_ceiling(agent.config)
+    assert not got["hard"] and got["how"].startswith("soft") and got["threads"] == 3
+
+    monkeypatch.setattr(node, "user_systemd_env", lambda: None)         # no systemd at all: soft
+    monkeypatch.delenv("JARVIS_CPU_SCOPE")
+    got = agent.real_apply_cpu_ceiling(agent.config)
+    assert not got["hard"] and "no systemd" in got["how"]
+
+
+def test_docker_workers_capped_without_the_slice(node, tmp_path, monkeypatch):
+    monkeypatch.setattr(node, "jarvis_slice", lambda: None)
+    monkeypatch.setattr(node.os, "cpu_count", lambda: 8)
+    monkeypatch.delenv("JARVIS_CPU_PERCENT", raising=False)
+    config = tmp_path / "c.toml"
+    config.write_text(f'[node]\nname = "d"\nmode = "docker"\nstate_dir = "{tmp_path.as_posix()}"\n'
+                      f'repository = "{ROOT.as_posix()}"\n[capabilities]\nstt = 1\n')
+    backend = node.DockerBackend(node.Config(config))
+    unit = node.Config(config).units()["stt"]
+    unit.queues = ["stt"]
+    calls = []
+    monkeypatch.setattr(backend, "_image", lambda unit, snapshot: "jarvis-node-audio:v1")
+    monkeypatch.setattr(node, "run", lambda args, timeout=None, **kw: calls.append(args)
+                        or subprocess.CompletedProcess(args, 0, "", ""))
+    backend.start(unit, {"version": "v1", "path": ROOT}, "v1", {}, "e", "t")
+    args, = [a for a in calls if a[:2] == ["docker", "create"]]
+    assert args[args.index("--cpus") + 1] == "7.20"   # 90 % of 8 cores

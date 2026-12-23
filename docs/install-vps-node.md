@@ -30,7 +30,7 @@ install -m 600 /dev/null ~/join_code.txt && nano ~/join_code.txt   # paste the c
 scripts/fleet-worker.sh install --join-file ~/join_code.txt --llm gemma4:e4b --llm-max 1 --yes
 rm ~/join_code.txt
 
-# 4. One CPU core for everything the node runs
+# 4. One CPU core for everything the node runs (without this step: 90 % of the machine, never more)
 JARVIS_CPU_PERCENT=$(( 100 / $(nproc) )) scripts/fleet-worker.sh limit-cpu
 sudo systemctl set-property jarvis.slice AllowedCPUs=0
 ```

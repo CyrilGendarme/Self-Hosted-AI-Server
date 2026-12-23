@@ -1384,8 +1384,7 @@ class Controller:
         """A prefix for a command this window runs: at most 90 % of one core (a user scope), idle priority."""
         prefix = []
         if shutil.which("systemd-run") and os.getenv("XDG_RUNTIME_DIR"):
-            prefix += ["systemd-run", "--user", "--scope", "--quiet", "-p",
-                       f"CPUQuota={int(os.getenv('JARVIS_CPU_PERCENT') or 90)}%"]
+            prefix += ["systemd-run", "--user", "--scope", "--quiet", "-p", f"CPUQuota={jn.cpu_percent()}%"]
         if shutil.which("nice"):
             prefix += ["nice", "-n", "19"]
         if shutil.which("ionice"):
@@ -1452,6 +1451,44 @@ def play_audio(path: Path) -> None:
 # region Window
 
 
+_WINDOW_JOB = []   # Windows: the ceiling's job, opened once
+
+
+def cpu_summary(s: dict) -> tuple:
+    """The CPU ceiling as the status shows it: (text, "Good" | "Warn" | "Bad")."""
+    published = (s.get("node") or {}).get("cpu") if s.get("agent_pid") else None
+    local = s.get("cpu") or {}
+    outside = sorted(set(local.get("outside") or []) | set((published or {}).get("outside") or []))
+    if published:
+        text = (f"{published['percent']} % of {published['cores']} cores, "
+                + ("hard" if published.get("hard") else "NOT hard") + f" ({published.get('how')})"
+                + f"; at most {published.get('threads')} threads")
+        if outside:
+            text += f"; outside it: {', '.join(outside)}" + ("" if WINDOWS else " (scripts/fleet-worker.sh limit-cpu)")
+        return text, "Good" if published.get("hard") and not outside else "Warn"
+    if local.get("percent"):
+        return (f"{local['percent']} % of {local['cores']} cores (jarvis.slice)"
+                + (f"; outside it: {', '.join(outside)}" if outside else ""), "Warn" if outside else "Good")
+    return f"set when the agent starts: {jn.cpu_percent()} % at most", "Warn"
+
+
+def cpu_capped(cmd: list) -> list:
+    """Linux: every command this window runs inside a systemd scope at the CPU ceiling (90 % at most)."""
+    if WINDOWS or (cmd and cmd[0] == "systemd-run") or jn.user_systemd_env() is None:
+        return cmd
+    return jn.scope_command(jn.cpu_percent(), cmd)
+
+
+def window_job_add(pid: int) -> None:
+    """Windows: a command this window runs into the ceiling's job (what it starts afterwards is too)."""
+    try:
+        if not _WINDOW_JOB:
+            _WINDOW_JOB.append(jn.windows_job(jn.cpu_percent()))
+        jn.windows_into_job(_WINDOW_JOB[0], pid)
+    except OSError:
+        pass
+
+
 def run_streaming(cmd: list, emit, env: dict | None = None) -> int:
     """Runs cmd (env: added variables), sending each output line to emit(line); its exit code."""
     kwargs = {}
@@ -1460,8 +1497,11 @@ def run_streaming(cmd: list, emit, env: dict | None = None) -> int:
     else:  # no controlling terminal: sudo asks for the password with SUDO_ASKPASS (a window), never unseen
         kwargs["start_new_session"] = True
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "ASSUME_YES": "1", **(env or {})}
+    cmd = cpu_capped(cmd)
     process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                cwd=str(ROOT if ROOT.is_dir() else Path.home()), env=env, **kwargs)
+    if WINDOWS:
+        window_job_add(process.pid)
     for raw in process.stdout:
         emit(raw.decode(errors="replace").rstrip())
     return process.wait()
@@ -2358,19 +2398,8 @@ class App:
             text += f"  ({node['update']})"
         f["version"].config(text=text)
         f["queues"].config(text=", ".join(node.get("queues") or []) or "none")
-        cpu = s.get("cpu")
-        if cpu is None:
-            f["cpu"].config(text="not available on this system", style="TLabel")
-        elif not cpu["percent"]:
-            f["cpu"].config(text="off: nothing caps the AI work. In a terminal: scripts/fleet-worker.sh limit-cpu "
-                                 "(once, sudo)", style="Bad.TLabel")
-        else:
-            text = f"{cpu['percent']} % of {cpu['cores']} cores"
-            if cpu["inside"]:
-                text += f" for {', '.join(cpu['inside'])}"
-            if cpu["outside"]:
-                text += f"; outside it: {', '.join(cpu['outside'])} (scripts/fleet-worker.sh limit-cpu)"
-            f["cpu"].config(text=text, style="Warn.TLabel" if cpu["outside"] else "Good.TLabel")
+        text, level = cpu_summary(s)
+        f["cpu"].config(text=text, style=f"{level}.TLabel")
         f["config"].config(text=s.get("config", ""))
         self.online = bool(node)
         self.units = {label.split(":")[0]: unit for label, unit in units.items()}

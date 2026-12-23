@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     # CPU threads for generation when a request does not set options.num_thread. Empty = Ollama's
     # choice. On hybrid CPUs (performance + efficiency cores) fewer threads can be much faster.
     ollama_num_thread: int | None = None
+    # The most threads a request may ask for (fleet nodes set it from their CPU ceiling, 90 % at most)
+    ollama_max_thread: int | None = None
 
     comfyui_url: str = "http://host.docker.internal:8188"
     comfyui_timeout: float = 1800.0

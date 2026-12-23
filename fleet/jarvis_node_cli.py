@@ -134,11 +134,7 @@ def cmd_status(c, args) -> int:
         version += f", workers run {node['version']}"
     if node.get("update"):
         version += f" ({node['update']})"
-    cpu = s.get("cpu")
-    cpu_text = ("not available on this system" if cpu is None else
-                "off: nothing caps the AI work (scripts/fleet-worker.sh limit-cpu, once, sudo)" if not cpu["percent"]
-                else f"{cpu['percent']} % of {cpu['cores']} cores" +
-                (f"; outside it: {', '.join(cpu['outside'])}" if cpu["outside"] else ""))
+    cpu_text = g.cpu_summary(s)[0]
     for label, value in (("Hub", s.get("hub")), ("Workers", node.get("mode") or s.get("mode")),
                          ("Agent", f"running (pid {s['agent_pid']})" if running else "not running"),
                          ("Autostart", g.autostart_text(s.get("autostart"), s.get("start_with_computer", True))),

@@ -130,6 +130,8 @@ JARVIS_SLICE=jarvis.slice
 jarvis_slice_install() {  # needs sudo; nothing without systemd
   command -v systemctl >/dev/null && [ -d /run/systemd/system ] || return 0
   local pct="${JARVIS_CPU_PERCENT:-90}" quota
+  [[ "$pct" =~ ^[0-9]+$ ]] && [ "$pct" -ge 1 ] || pct=90
+  [ "$pct" -le 90 ] || { warn "JARVIS_CPU_PERCENT=$pct: 90 at most, 90 used"; pct=90; }
   quota=$(( $(nproc) * pct ))
   info "CPU ceiling: $JARVIS_SLICE at $pct % of $(nproc) cores (CPUQuota=${quota}%, sudo)"
   printf '[Unit]\nDescription=JARVIS: every engine and worker, at most %s %% of the CPU\n\n[Slice]\nCPUQuota=%s%%\n' \

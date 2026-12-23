@@ -259,6 +259,7 @@ class Config:
             raise ValueError("node.hub_env_kind: worker or hub")
         self.models_dir = Path(os.path.expanduser(node.get("models_dir") or self.repository / "models"))
         self.check_interval_s = float(node.get("check_interval_s", 10))
+        self.cpu_percent = node.get("cpu_percent")   # under 90 to give AI work less; never above 90
         self.detect_interval_s = float(node.get("detect_interval_s", 60))
         self.idle_stop_s = float(node.get("idle_stop_s", 600))
         self.stop_timeout_s = float(node.get("stop_timeout_s", 1800))
@@ -623,6 +624,193 @@ def jarvis_slice() -> str | None:
     return "jarvis.slice"
 
 
+# region CPU ceiling: never more than CPU_CEILING_MAX % of the machine, on every system
+CPU_CEILING_MAX = 90
+_CPU_JOB = None   # Windows: the job object holding the agent, its workers and its engines
+
+
+def cpu_percent(config=None) -> int:
+    """The share of the whole CPU JARVIS may use: JARVIS_CPU_PERCENT, else [node] cpu_percent, else 90;
+    never above 90 (a lower value is kept: a small server can give it less)."""
+    raw = os.getenv("JARVIS_CPU_PERCENT") or (getattr(config, "cpu_percent", None) if config else None)
+    try:
+        value = int(float(raw)) if raw not in (None, "") else CPU_CEILING_MAX
+    except ValueError:
+        value = CPU_CEILING_MAX
+    return max(1, min(CPU_CEILING_MAX, value))
+
+
+def cpu_threads(percent: int) -> int:
+    """Threads that keep busy cores under the ceiling: each runs on at most one core."""
+    return max(1, (os.cpu_count() or 1) * percent // 100)
+
+
+def physical_cores() -> int:
+    """Ollama's own default thread count (one per physical core); the logical count when unknown."""
+    logical = os.cpu_count() or 1
+    try:
+        if sys.platform.startswith("linux"):
+            cores, ids = set(), {}
+            for line in Path("/proc/cpuinfo").read_text().splitlines() + [""]:
+                key, _, value = line.partition(":")
+                if key.strip() in ("physical id", "core id"):
+                    ids[key.strip()] = value.strip()
+                elif not line.strip() and "core id" in ids:
+                    cores.add((ids.get("physical id"), ids["core id"]))
+                    ids = {}
+            return len(cores) or logical
+        if sys.platform == "darwin":
+            return int(run(["sysctl", "-n", "hw.physicalcpu"], 10).stdout.strip()) or logical
+        if WINDOWS:
+            out = run(["powershell", "-NoProfile", "-Command",
+                       "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum"], 60).stdout
+            return int(out.strip()) or logical
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return logical
+
+
+def own_cgroup_percent() -> int | None:
+    """Linux cgroup v2: the CPU share this process's group (or a parent of it) is held to."""
+    try:
+        group = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1]
+    except (OSError, IndexError):
+        return None
+    shares = []
+    path = Path("/sys/fs/cgroup" + group)
+    while str(path).startswith("/sys/fs/cgroup") and path != Path("/sys/fs/cgroup"):
+        try:
+            quota, period = (path / "cpu.max").read_text().split()
+            if quota != "max":
+                shares.append(int(quota) / int(period) * 100 / (os.cpu_count() or 1))
+        except (OSError, ValueError):
+            pass
+        path = path.parent
+    return round(min(shares)) if shares else None
+
+
+def user_systemd_env() -> dict | None:
+    """The environment that reaches this user's systemd (cron leaves it out), when there is one."""
+    if WINDOWS or not shutil.which("systemd-run"):
+        return None
+    env = dict(os.environ)
+    runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not Path(runtime, "bus").exists():
+        return None
+    env.setdefault("XDG_RUNTIME_DIR", runtime)
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
+    return env
+
+
+def scope_command(percent: int, argv: list) -> list:
+    quota = percent * (os.cpu_count() or 1)
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", f"CPUQuota={quota}%", *argv]
+
+
+def windows_job(percent: int):
+    """A named job object with a hard CPU cap (JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP); the same one for
+    every agent of this user, so a reloaded agent and its older workers share one ceiling."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = wintypes.HANDLE
+    k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    job = k.CreateJobObjectW(None, "Local\\JARVIS-fleet-node-cpu")
+    if not job:
+        raise OSError(f"CreateJobObject failed ({ctypes.get_last_error()})")
+
+    class CpuRate(ctypes.Structure):
+        _fields_ = [("ControlFlags", wintypes.DWORD), ("CpuRate", wintypes.DWORD)]
+
+    rate = CpuRate(0x1 | 0x4, percent * 100)   # ENABLE | HARD_CAP; in 1/100 % of the whole machine
+    if not k.SetInformationJobObject(job, 15, ctypes.byref(rate), ctypes.sizeof(rate)):  # CpuRateControl
+        raise OSError(f"CPU rate of the job refused ({ctypes.get_last_error()})")
+    return job
+
+
+def windows_into_job(job, pid: int | None = None) -> bool:
+    """Puts a process (None: this one) in the job; its children started afterwards are in it too."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    handle = k.GetCurrentProcess() if pid is None else k.OpenProcess(0x0100 | 0x0001 | 0x1000, False, pid)
+    if not handle:
+        return False
+    try:
+        inside = wintypes.BOOL()
+        if k.IsProcessInJob(handle, job, ctypes.byref(inside)) and inside.value:
+            return True
+        return bool(k.AssignProcessToJobObject(job, handle))
+    finally:
+        if pid is not None:
+            k.CloseHandle(handle)
+
+
+def windows_listeners(ports: set) -> set:
+    """Pids listening on these local TCP ports (Ollama, ComfyUI started outside the agent)."""
+    found = set()
+    for line in run(["netstat", "-ano", "-p", "TCP"], 30).stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].rsplit(":", 1)[-1] in {str(p) for p in ports}:
+            found.add(int(parts[4]))
+    return found
+
+
+def apply_cpu_ceiling(config) -> dict:
+    """Puts this agent (and so every worker and tunnel it starts) under the ceiling, the hardest way this
+    system allows; Linux may re-execute it inside a systemd scope (same pid). What it got, for the status."""
+    global _CPU_JOB
+    percent = cpu_percent(config)
+    info = {"percent": percent, "cores": os.cpu_count() or 1, "threads": cpu_threads(percent),
+            "hard": False, "how": ""}
+    if WINDOWS:
+        try:
+            job = windows_job(percent)
+            if windows_into_job(job):
+                _CPU_JOB = job
+                info.update(hard=True, how="Windows job object (agent, workers, Ollama and ComfyUI)")
+                return info
+            info["how"] = "Windows job refused for this process"
+        except OSError as e:
+            info["how"] = f"Windows job not available ({e})"
+    elif sys.platform.startswith("linux"):
+        held = own_cgroup_percent()
+        if held is not None and held <= percent:
+            where = "jarvis.slice" if "/jarvis.slice/" in Path("/proc/self/cgroup").read_text() else "systemd scope"
+            info.update(percent=held, threads=cpu_threads(held), hard=True, how=where)
+            return info
+        env = user_systemd_env()
+        if env is not None and not os.getenv("JARVIS_CPU_SCOPE"):
+            check = run(scope_command(percent, ["true"]), 30, env=env)
+            if check.returncode == 0:
+                env["JARVIS_CPU_SCOPE"] = "1"
+                log(f"CPU ceiling: re-running the agent in a systemd scope at {percent} % of the machine")
+                argv = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+                os.execvpe("systemd-run", scope_command(percent, argv), env)
+            info["how"] = f"no user systemd scope ({check.stderr.strip()[-120:]})"
+        elif os.getenv("JARVIS_CPU_SCOPE"):
+            info["how"] = "systemd scope without a CPU quota (cpu controller not delegated)"
+        else:
+            info["how"] = "no systemd here"
+    else:
+        info["how"] = f"{platform.system()} has no CPU quota"
+    if not WINDOWS:   # the fallback: low priority, and thread caps (see worker_env_base)
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+    info["how"] = "soft: " + info["how"] + "; threads capped, low priority"
+    return info
+
+
+# endregion
+
+
 def start_detached(args: list, log_path: Path, env: dict = None, cwd: str = None) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "ab") as out:
@@ -633,7 +821,8 @@ def start_detached(args: list, log_path: Path, env: dict = None, cwd: str = None
         # Its own hidden console (Ctrl-C reaches it there: stop_process), outliving the caller's
         # job (a terminal, the task scheduler) where the job allows it
         flags = subprocess.CREATE_NO_WINDOW
-        for extra in (0x01000000, 0):   # CREATE_BREAKAWAY_FROM_JOB
+        # CREATE_BREAKAWAY_FROM_JOB, except from the agent's CPU ceiling job: its workers stay in it
+        for extra in ((0,) if _CPU_JOB else (0x01000000, 0)):
             try:
                 process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                            env=env, cwd=cwd, creationflags=flags | extra)
@@ -1132,6 +1321,8 @@ class DockerBackend(Backend):
             args += ["--cpus", str(unit.spec["cpus"])]
         if jarvis_slice():  # the CPU ceiling shared by every JARVIS process (scripts/lib.sh)
             args += ["--cgroup-parent", jarvis_slice()]
+        elif not unit.spec.get("cpus"):   # no slice: each container under the ceiling by itself
+            args += ["--cpus", f"{(os.cpu_count() or 1) * cpu_percent(self.config) / 100:.2f}"]
         if unit.spec.get("memory"):
             args += ["--memory", str(unit.spec["memory"])]
         networks = list(self.config.docker.get("networks") or [])
@@ -1199,6 +1390,9 @@ class Agent:
         self.signalled = False      # stopped by a signal (stop, Ctrl-C): a cancelled drain does not undo it
         self.draining = None        # since when it leaves once its jobs are done (drain)
         self.tunnel_gap_since = None  # since when the tunnel runs without its Redis port (half open)
+        self.cpu = {}                 # the CPU ceiling it got (apply_cpu_ceiling), published for the windows
+        self.engines_jobbed = 0.0     # Windows: when Ollama and ComfyUI were last put in the ceiling's job
+        self.ollama_threads = None    # Ollama's default threads under the ceiling (physical cores, capped)
         self.started_at = now_iso()
         raw = read_env_file(config.hub_env) if config.hub_env.exists() else {}
         if config.hub_env_kind == "hub":
@@ -1207,8 +1401,12 @@ class Agent:
                 log(f"note: {warning}")
         else:  # a join code of an older hub may hold the S3 key: its workers don't use it
             self.hub_env = presigned_storage(raw)
-        self.env_hash = hashlib.sha256(json.dumps(
-            [self.worker_env_base(), config.tunnel, self.backend.mode], sort_keys=True, default=str
+        self.env_hash = self.compute_env_hash()
+
+    def compute_env_hash(self) -> str:
+        """Workers started with another env (hub settings, tunnel, mode, thread caps) are replaced."""
+        return hashlib.sha256(json.dumps(
+            [self.worker_env_base(), self.config.tunnel, self.backend.mode], sort_keys=True, default=str
         ).encode()).hexdigest()[:12]
 
     # -- Connection
@@ -1291,7 +1489,42 @@ class Agent:
         env.update(self.backend.model_paths())
         env.update(JARVIS_FLEET="true", PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
         env.update(self.config.env)  # this server's own settings last
-        return env
+        return {**env, **self.thread_caps(env)}   # ...but never past the CPU ceiling
+
+    def thread_caps(self, env: dict) -> dict:
+        """Compute threads of the workers and of Ollama's generation: none above the ceiling's share."""
+        threads = self.cpu.get("threads") or cpu_threads(cpu_percent(self.config))
+        if self.ollama_threads is None:
+            self.ollama_threads = min(physical_cores(), threads)
+
+        def capped(key, default):
+            try:
+                return str(max(1, min(int(env[key]), threads)))
+            except (KeyError, ValueError):
+                return str(default)
+
+        caps = {"JARVIS_OLLAMA_MAX_THREAD": str(threads),
+                "JARVIS_OLLAMA_NUM_THREAD": capped("JARVIS_OLLAMA_NUM_THREAD", self.ollama_threads)}
+        for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            caps[key] = capped(key, threads)
+        return caps
+
+    def jobs_for_engines(self) -> None:
+        """Windows: Ollama and ComfyUI on this machine into the ceiling's job (each minute: restarted ones
+        too); what they start afterwards (Ollama's model runners) is in it as well."""
+        if not (WINDOWS and _CPU_JOB) or time.time() - self.engines_jobbed < 60:
+            return
+        self.engines_jobbed = time.time()
+        ports = {}
+        for name, url in (("Ollama", self.config.ollama_url), ("ComfyUI", self.config.comfyui_url)):
+            parts = urlsplit(url)
+            if parts.hostname in ("127.0.0.1", "localhost", "host.docker.internal"):
+                ports[parts.port or (11434 if name == "Ollama" else 8188)] = name
+        inside, outside = set(), set()
+        for port, name in ports.items():
+            for pid in windows_listeners({port}):
+                (inside if windows_into_job(_CPU_JOB, pid) else outside).add(name)
+        self.cpu.update(inside=sorted(inside), outside=sorted(outside - inside))
 
     # -- Engines
 
@@ -1409,6 +1642,7 @@ class Agent:
         version_ok = bool(snapshot) and (not hub or hub.get("version") == snapshot["version"])
         now = time.time()
 
+        self.jobs_for_engines()
         workers = self.backend.workers()
         problem = self.backend.preflight()
         units_state = {}
@@ -1504,6 +1738,7 @@ class Agent:
             "voices": (self.voices if any(u.capability == "tts" for u in offered) else [])
                       + (self.clone_voices if any(u.capability == "clone" for u in offered) else []),
             "engines": self.engines,
+            "cpu": self.cpu or None,   # the CPU ceiling it runs under (the windows show it)
             "units": units_state,
             "workers": [{k: w.get(k) for k in ("id", "unit", "node", "since", "stopping_since")} for w in workers],
             "tunnel": bool(self.config.tunnel),
@@ -1536,6 +1771,11 @@ class Agent:
         def stop(signum, frame):
             self.stopping = self.signalled = True
 
+        self.cpu = apply_cpu_ceiling(self.config)   # first: every worker started afterwards is under it
+        self.ollama_threads = None
+        self.env_hash = self.compute_env_hash()      # its thread caps are part of the workers' env
+        log(f"CPU ceiling: {self.cpu['percent']} % of {self.cpu['cores']} cores, "
+            f"{'hard' if self.cpu['hard'] else 'NOT hard'} ({self.cpu['how']}); threads at most {self.cpu['threads']}")
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)   # Windows: how stop_process stops it
         if WINDOWS:

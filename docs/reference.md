@@ -215,7 +215,8 @@ on a Windows machine whose Docker is Docker Desktop: use `install.ps1`, or `inst
 
 On Linux with systemd, everything JARVIS runs for its jobs shares one systemd slice, `jarvis.slice`,
 whose CPU quota is `JARVIS_CPU_PERCENT` (default 90) % of all the cores together. Whatever runs at
-once, the machine keeps the rest. Inside it:
+once, the machine keeps the rest. The value is never above 90: a higher one is read as 90; a lower one
+is kept. Inside it:
 
 - ComfyUI and Ollama: their services, or the `jarvis-ollama` container;
 - the hub's containers (`JARVIS_CGROUP_PARENT` in `.env`);
@@ -231,9 +232,27 @@ and keeps it from starting at boot; `start` starts it again.
 
 The node window shows the ceiling on its Overview, with what runs outside it. Its own downloads (model
 packs, voices) cannot join the slice (only root puts a process there): they run at most at 90 % of one
-core, at the lowest CPU and disk priority. Another ceiling: `JARVIS_CPU_PERCENT=80`, then `limit-cpu`
+core, at the lowest CPU and disk priority; its other commands run in a user scope at 90 % of the machine. Another ceiling: `JARVIS_CPU_PERCENT=80`, then `limit-cpu`
 (or `install.sh`) again. Check: `systemctl show jarvis.slice -p CPUQuotaPerSecUSec` and
-`systemd-cgls -u jarvis.slice`. Windows and macOS: no ceiling yet.
+`systemd-cgls -u jarvis.slice`.
+
+A fleet node is never without a ceiling, on any system. Its agent applies one when it starts, before
+any worker, the hardest way the system allows, and logs it ("CPU ceiling: ..."); the Overview and
+`jarvis_node_cli.py status` show it:
+
+- **Linux, in `jarvis.slice`**: the slice (hard).
+- **Linux, outside it** (cron, no sudo): the agent re-runs itself in a systemd user scope at 90 % of the
+  machine (`systemd-run --user --scope -p CPUQuota=`), same pid; its workers and tunnel are in it (hard).
+  Ollama and ComfyUI run as their own services: inside the ceiling only after `limit-cpu`.
+- **Windows**: a job object with a hard CPU cap (90 % of the machine) holding the agent, its workers,
+  and each minute the Ollama and ComfyUI processes listening on their local ports (hard). Commands the
+  node window runs (installs, downloads) join the same job.
+- **Docker-mode workers without the slice**: each container gets `--cpus` = 90 % of the cores.
+- **Everywhere, also as the fallback** (macOS, no user systemd): workers get `OMP_NUM_THREADS`,
+  `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` at 90 % of the logical cores, and Ollama's generation
+  threads are capped the same way (`JARVIS_OLLAMA_MAX_THREAD`; its default stays one per physical core,
+  within the cap); the agent runs at a lower priority. A thread runs on at most one core, so the
+  compute stays under 90 %; this is "soft" in the status, since other threads are not counted.
 
 ### GPUs
 

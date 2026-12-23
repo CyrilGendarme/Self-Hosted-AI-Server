@@ -14,6 +14,15 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install -e ".[dev]" && pytest -q
 
+  # The node's CPU ceiling on a real Windows machine (job objects): standard library only
+  windows-node:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pytest && pytest -q --noconftest -p no:cacheprovider tests/test_cpu_ceiling_windows.py
+
   lint:
     runs-on: ubuntu-latest
     steps:
