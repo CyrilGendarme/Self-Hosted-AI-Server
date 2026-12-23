@@ -1510,6 +1510,44 @@ class App:
         body.outer = outer
         return body
 
+    def scroll_area(self, parent):
+        """A frame that scrolls up and down when it is taller than the window (the wheel scrolls it, except
+        over a list or text, which scroll themselves). Returns the frame to fill."""
+        ttk, tk = self.ttk, self.tk
+        outer = ttk.Frame(parent)
+        outer.pack(fill="both", expand=True)
+        background = ttk.Style().lookup("TFrame", "background") or "#dcdad5"
+        canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0, background=background)
+        bar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+
+        def resized(_=None):
+            canvas.configure(scrollregion=(0, 0, inner.winfo_reqwidth(), inner.winfo_reqheight()))
+            canvas.itemconfigure(window, width=canvas.winfo_width())
+            if inner.winfo_reqheight() > canvas.winfo_height() + 1:  # the bar only when it scrolls
+                bar.pack(side="right", fill="y")
+            else:
+                bar.pack_forget()
+                canvas.yview_moveto(0)
+
+        inner.bind("<Configure>", resized)
+        canvas.bind("<Configure>", resized)
+
+        def wheel(event):
+            widget = event.widget
+            if not str(widget).startswith(str(canvas)) or isinstance(widget, (ttk.Treeview, tk.Text, tk.Listbox)) \
+                    or not bar.winfo_ismapped():
+                return
+            step = -1 if getattr(event, "num", 0) == 4 or getattr(event, "delta", 0) > 0 else 1
+            canvas.yview_scroll(step * 3, "units")
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_all(sequence, wheel, add="+")
+        return inner
+
     def hint(self, parent, text: str, wrap: int = 820, style: str = "Hint.TLabel"):
         label = self.ttk.Label(parent, text=text, style=style, wraplength=wrap, justify="left")
         label.pack(anchor="w", pady=(4, 0))
@@ -1602,6 +1640,16 @@ class App:
                         variable=v["always_on"], style="Card.TCheckbutton").pack(side="left", padx=(24, 0))
         offers = ttk.Label(card, text="", style="CardHint.TLabel", wraplength=780, justify="left")
         offers.pack(anchor="w", pady=(6, 0))
+        if cap == "tts" and not hasattr(self, "offer_picker"):  # 1000+ voices and speakers: two dropdowns
+            picker = ttk.Frame(card, style="Card.TFrame", borderwidth=0)
+            ttk.Label(picker, text="Voice", style="Card.TLabel").pack(side="left")
+            voice = ttk.Combobox(picker, state="readonly", width=40)
+            voice.pack(side="left", padx=(6, 18))
+            ttk.Label(picker, text="Speakers", style="Card.TLabel").pack(side="left")
+            speaker = ttk.Combobox(picker, state="readonly", width=24)
+            speaker.pack(side="left", padx=6)
+            voice.bind("<<ComboboxSelected>>", lambda e: self.show_offered_speakers())
+            self.offer_picker = {"frame": picker, "voice": voice, "speaker": speaker, "groups": {}, "after": offers}
         if cap not in self.cap_vars:
             for var in v.values():
                 var.trace_add("write", lambda *_: self.mark_dirty())
@@ -1655,6 +1703,43 @@ class App:
         ttk.Button(actions, text="Check tunnel, hub and engines", command=self.check).pack(fill="x", pady=6)
         ttk.Button(actions, text="Open the log", command=self.go("log")).pack(fill="x")
 
+    def show_offered_voices(self, offers: list) -> str:
+        """The Text to speech card: what it offers, grouped by Piper voice (en_GB-vctk-medium#p239: a speaker
+        of en_GB-vctk-medium) in the Voice dropdown, its speakers in the Speakers one; returns the summary."""
+        groups: dict = {}
+
+        def order(item):  # as the voice lists: French, US English, UK English first, then by name
+            locale = item.split("-", 1)[0]
+            return (VOICE_LANGUAGES.index(locale) if locale in VOICE_LANGUAGES else len(VOICE_LANGUAGES), item)
+
+        for item in sorted(offers, key=order):
+            voice, _, speaker = item.partition("#")
+            groups.setdefault(voice, []).append(speaker)
+        picker = getattr(self, "offer_picker", None)
+        if picker is not None and groups != picker["groups"]:
+            picker["groups"] = groups
+            picker["labels"] = {(f"{v}  ({len(s)} speakers)" if len(s) > 1 or s[0] else v): v
+                                for v, s in groups.items()}
+            current = picker["voice"].get()
+            picker["voice"].config(values=list(picker["labels"]))
+            if current not in picker["labels"]:
+                picker["voice"].set(next(iter(picker["labels"])))
+            self.show_offered_speakers()
+        speakers = sum(len(s) for s in groups.values())
+        return f"Offers {len(groups)} voice(s)" + (f", {speakers} speakers in all" if speakers > len(groups) else "") + \
+            ". Choose one below to see its speakers."
+
+    def show_offered_speakers(self):
+        picker = self.offer_picker
+        voice = picker.get("labels", {}).get(picker["voice"].get())
+        speakers = [s for s in picker["groups"].get(voice, []) if s]
+        if speakers:
+            picker["speaker"].config(values=speakers, state="readonly")
+            picker["speaker"].set(f"{len(speakers)}: {speakers[0]}, \u2026" if len(speakers) > 1 else speakers[0])
+        else:
+            picker["speaker"].config(values=[], state="disabled")
+            picker["speaker"].set("one speaker")
+
     def check(self):
         self.run_command("check", self.c.agent_command("check", "-c", str(self.c.config_path())), title="Check")
         self.show_page("log")
@@ -1679,9 +1764,13 @@ class App:
                 if unit.get("pending"):
                     text += f" \u00b7 {unit['pending']} waiting"
                 style = "Bad" if status.startswith("failed") else "Good"
-                offers = ", ".join(unit.get("offers") or [])
-                offers = ("Offers " + offers if offers else "Offers nothing yet") + (
-                    f"  ({unit['note']})" if unit.get("note") else "")
+                listed = unit.get("offers") or []
+                if cap == "tts" and listed:
+                    offers = self.show_offered_voices(listed)
+                else:
+                    offers = ", ".join(listed[:12]) + (f" and {len(listed) - 12} more" if len(listed) > 12 else "")
+                    offers = "Offers " + offers if offers else "Offers nothing yet"
+                offers += f"  ({unit['note']})" if unit.get("note") else ""
             else:
                 text = "On \u00b7 agent not connected" if not self.online else "On \u00b7 starting"
                 style, offers = "Warn", ""
@@ -1695,6 +1784,12 @@ class App:
                     offers_label.pack(anchor="w", pady=(6, 0))
                 else:
                     offers_label.pack_forget()
+            if cap == "tts" and hasattr(self, "offer_picker"):
+                picker = self.offer_picker
+                if offers and picker["groups"]:
+                    picker["frame"].pack(anchor="w", pady=(6, 0), after=picker["after"])
+                else:
+                    picker["frame"].pack_forget()
         for key, (button, text) in self.nav_buttons.items():
             group = PAGE_CAPABILITIES.get(key)
             if group:
@@ -1847,10 +1942,11 @@ class App:
 
     def build_tts(self):
         ttk, tk = self.ttk, self.tk
-        page = self.add_page("tts", "Text to speech", "Text to speech", "Piper voices: fast, light, run on the CPU.")
+        page = self.scroll_area(self.add_page("tts", "Text to speech", "Text to speech",
+                                              "Piper voices: fast, light, run on the CPU."))
         self.capability_card(page, "tts")
         parts = self.voice_parts = self.model_tabs(
-            page, "Voices", "Voice", self.download_selected_voices, self.remove_voices, listen=True,
+            page, "Voices", "Voice", self.download_selected_voices, self.remove_voices, listen=True, height=12,
             extra_here=(("speakers", "Speakers offered", 120, False),), extra_more=(("speakers", "Speakers", 80, False),),
             more_options=True)
         self.voices_note, self.voices_here, self.voices_more = parts["note"], parts["here"], parts["more"]
