@@ -33,6 +33,8 @@
 #   scripts/fleet-worker.sh status    this server's state as the hub sees it
 #   scripts/fleet-worker.sh check     tunnel, hub version, engines, what would be offered
 #   scripts/fleet-worker.sh stop      leaves the fleet (running jobs finish first)
+#   scripts/fleet-worker.sh drain     takes no new job and leaves once its running jobs are done (no time
+#                                     limit); drain --cancel: takes jobs again; start: joins again after
 #   scripts/fleet-worker.sh start     joins again
 #   scripts/fleet-worker.sh leave     stops it for good: not started at boot (engines and models stay)
 #   scripts/fleet-worker.sh limit-cpu everything this server runs for the hub (agent, workers, ComfyUI,
@@ -77,13 +79,13 @@ systemctl_as_user() {  # the polkit rule (jarvis_polkit_install) lets the user; 
 # Starts the agent: the system service in the CPU ceiling when it runs this configuration, else cron
 agent_start() {  # config
   if jarvis_node_service_for "$1"; then
-    rm -f "$(dirname "$1")/left"
+    rm -f "$(dirname "$1")/left" "$(dirname "$1")/run/drain.json"
     cron_remove_config "$1"
     systemctl_as_user start "$JARVIS_NODE_UNIT"
     info "Agent: service $JARVIS_NODE_UNIT, in $JARVIS_SLICE (logs: $(dirname "$1")/logs/agent.log)"
   else
     cron_set "$1"
-    python3 "$AGENT" ensure -c "$1"
+    python3 "$AGENT" ensure --rejoin -c "$1"
   fi
 }
 agent_leave() {  # config
@@ -323,6 +325,7 @@ case "${1:-}" in
   status) python3 "$AGENT" status -c "$(config_path)" ;;
   check) python3 "$AGENT" check -c "$(config_path)" ;;
   stop) python3 "$AGENT" stop -c "$(config_path)" ;;
+  drain) shift; python3 "$AGENT" drain -c "$(config_path)" "$@" ;;
   start) agent_start "$(config_path)" ;;
   limit-cpu) cmd_limit_cpu ;;
   leave) agent_leave "$(config_path)"

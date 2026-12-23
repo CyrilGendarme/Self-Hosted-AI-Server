@@ -694,6 +694,8 @@ class Controller:
                    hub=(config.tunnel or {}).get("target") or "this machine (no tunnel)",
                    repository=str(config.repository))
         out["agent_pid"] = self.agent_pid(config)
+        out["leaving"] = jn.drain_file(config).exists()   # asked to leave once its jobs are done
+        out["left"] = jn.left_file(config).exists()       # left: not started again until Connect
         out["autostart"] = self.autostart()
         out["cpu"] = self.cpu_ceiling()
         if config.tunnel:
@@ -823,6 +825,10 @@ class Controller:
 
     def connect_command(self) -> list:
         return self.platform_script("start")
+
+    def drain_command(self, cancel: bool = False) -> list:
+        """Leave once the running jobs are done (no new job meanwhile), or take jobs again (cancel)."""
+        return self.agent_command("drain", "-c", str(self.config_path()), *(["--cancel"] if cancel else []))
 
     def disconnect_command(self) -> list:
         return self.platform_script("leave")
@@ -1402,8 +1408,10 @@ class App:
         self.subline.pack(anchor="w")
         self.connect_btn = ttk.Button(header, text="Connect", style="Accent.TButton", command=self.connect)
         self.disconnect_btn = ttk.Button(header, text="Disconnect", command=self.disconnect)
+        self.leave_btn = ttk.Button(header, text="Finish jobs, then leave", command=self.leave_after_jobs, width=21)
         ttk.Button(header, text="\u21bb Refresh", command=self.refresh_all).pack(side="right")
         self.disconnect_btn.pack(side="right", padx=6)
+        self.leave_btn.pack(side="right")
         self.connect_btn.pack(side="right")
         ttk.Separator(root).pack(fill="x")
 
@@ -2103,7 +2111,7 @@ class App:
 
     def update_buttons(self):
         connecting = bool(self.busy & {"connect", "disconnect", "join", "git", "clone", "install"})
-        for button in (self.connect_btn, self.disconnect_btn, self.join_btn):
+        for button in (self.connect_btn, self.disconnect_btn, self.join_btn, self.leave_btn):
             button.state(["disabled"] if connecting else ["!disabled"])
         self.pull_btn.state(["disabled"] if "pull" in self.busy else ["!disabled"])
 
@@ -2129,7 +2137,16 @@ class App:
         hub_state = s.get("hub_state") or {}
         running = bool(s.get("agent_pid"))
         online = running and s.get("redis") == "ok" and bool(node)
-        if online and node.get("version_ok"):
+        busy = sum(int(u.get("busy") or 0) for u in (node.get("units") or {}).values())
+        self.leaving = bool(s.get("leaving")) and running
+        self.leave_btn.config(text="Cancel leaving" if self.leaving else "Finish jobs, then leave")
+        if self.leaving:
+            self.headline.config(text=f"● {s['name']}: leaving, {busy} job(s) to finish, no new one",
+                                 style="HeadWarn.TLabel")
+        elif s.get("left") and not running:
+            self.headline.config(text=f"○ {s['name']}: left the fleet (Connect to join again)",
+                                 style="HeadBad.TLabel")
+        elif online and node.get("version_ok"):
             self.headline.config(text=f"● {s['name']}: connected, working for the hub", style="HeadGood.TLabel")
         elif online:
             self.headline.config(text=f"● {s['name']}: connected, waiting for the hub's code version",
@@ -2182,6 +2199,21 @@ class App:
             self.join_dialog()
             return
         self.run_command("connect", self.c.connect_command(), title="Connect")
+
+    def leave_after_jobs(self):
+        """No new job; once the running ones are done, the agent leaves the fleet (drain). Again: cancelled."""
+        from tkinter import messagebox
+        if not self.c.config_path():
+            return
+        if getattr(self, "leaving", False):
+            self.run_command("drain", self.c.drain_command(cancel=True), title="Cancel leaving")
+            return
+        if not messagebox.askyesno("Finish jobs, then leave", (
+                "Take no new job from now on. The jobs running now finish, however long they take; then this "
+                "server leaves the fleet and the hub no longer lists it. It is not started again (not even at "
+                "boot) until you press Connect.\n\nWhile it waits, the same button cancels it.")):
+            return
+        self.run_command("drain", self.c.drain_command(), title="Finish jobs, then leave")
 
     def disconnect(self):
         from tkinter import messagebox

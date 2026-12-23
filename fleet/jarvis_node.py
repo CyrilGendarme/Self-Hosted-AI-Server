@@ -29,6 +29,9 @@ Standard library only (Python >= 3.11 for TOML configurations; JSON ones: 3.10).
   run         the agent, in the foreground (Ctrl-C leaves the fleet)
   ensure      starts it in the background if it isn't running (cron)
   stop        stops it and its workers (running jobs finish first, up to stop_timeout_s)
+  drain       leaves the fleet once its running jobs are done: no new job from now on, no time limit for
+              those running, then the agent stops and stays stopped (state_dir/left) until started again;
+              --cancel: takes jobs again (while it waits); --wait: until it has left
   status      this server's state, as published
   check       configuration, tunnel, Redis, hub version, engines, what would be offered
   init        a new server: state folder, tunnel key, configuration from an example
@@ -1146,6 +1149,8 @@ class Agent:
         self.last_update = 0.0
         self.redis = None
         self.stopping = False
+        self.signalled = False      # stopped by a signal (stop, Ctrl-C): a cancelled drain does not undo it
+        self.draining = None        # since when it leaves once its jobs are done (drain)
         self.started_at = now_iso()
         raw = read_env_file(config.hub_env) if config.hub_env.exists() else {}
         if config.hub_env_kind == "hub":
@@ -1365,7 +1370,7 @@ class Agent:
                 self.last_activity.setdefault(label, now)
 
             for worker in draining:
-                if age_s(worker["stopping_since"]) > self.config.stop_timeout_s:
+                if not self.draining and age_s(worker["stopping_since"]) > self.config.stop_timeout_s:
                     log(f"{label}: {worker['id']} still running {self.config.stop_timeout_s:.0f}s after its stop: "
                         "killed (its job's lease expires, the hub runs it again)")
                     self.backend.request_stop(worker, force=True)
@@ -1436,6 +1441,7 @@ class Agent:
             "units": units_state,
             "workers": [{k: w.get(k) for k in ("id", "unit", "node", "since", "stopping_since")} for w in workers],
             "tunnel": bool(self.config.tunnel),
+            "leaving": self.draining,   # since when it leaves once its running jobs are done
             "started_at": self.started_at,
             "updated_at": now_iso(),
         }
@@ -1462,7 +1468,7 @@ class Agent:
         watched = self.watched()
 
         def stop(signum, frame):
-            self.stopping = True
+            self.stopping = self.signalled = True
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)   # Windows: how stop_process stops it
@@ -1471,6 +1477,7 @@ class Agent:
         log(f"agent of {self.config.name} ({self.backend.mode}): {', '.join(self.units)}")
         while True:
             try:
+                self.check_drain()
                 self.tick()
                 if not any(b.running() for b in self.backend.builds.values()):
                     self.reload_if_changed(watched)
@@ -1485,7 +1492,28 @@ class Agent:
                 self.redis.call("DEL", NODE_KEY.format(name=self.config.name))
             except Exception:
                 pass
+        if self.draining:
+            left_file(self.config).touch()
+            drain_file(self.config).unlink(missing_ok=True)
+            log("left the fleet: its jobs are done. Not started again until started by hand "
+                "(scripts/fleet-worker.sh start, or Connect in the window)")
         log("agent stopped, its workers too")
+
+    def check_drain(self) -> None:
+        """drain asked (its file): no new job, running ones finish without a time limit, then it leaves;
+        the file gone before that: it takes jobs again."""
+        asked = drain_file(self.config).exists()
+        if asked and not self.draining:
+            try:
+                self.draining = json.loads(drain_file(self.config).read_text()).get("since") or now_iso()
+            except (OSError, ValueError):
+                self.draining = now_iso()
+            self.stopping = True
+            log("leaving the fleet: no new job; running jobs finish (no time limit), then the agent stops")
+        elif not asked and self.draining:
+            self.draining = None
+            self.stopping = self.signalled
+            log("leaving cancelled: taking jobs again")
 
 
 def tunnel_command(tunnel: dict) -> list:
@@ -1511,7 +1539,23 @@ def agent_pidfile(config: Config) -> Path:
     return config.state_dir / "run" / "agent.pid"
 
 
-def command_ensure(config: Config, config_path: Path) -> int:
+def drain_file(config: Config) -> Path:
+    """Asks the running agent to leave once its jobs are done (command drain)."""
+    return config.state_dir / "run" / "drain.json"
+
+
+def left_file(config: Config) -> Path:
+    """This server left the fleet: not started again (ensure, the service at boot) until started by hand."""
+    return config.state_dir / "left"
+
+
+def command_ensure(config: Config, config_path: Path, rejoin: bool = False) -> int:
+    if rejoin:   # started by hand (start, Connect): joins again after a leave
+        left_file(config).unlink(missing_ok=True)
+        drain_file(config).unlink(missing_ok=True)
+    elif left_file(config).exists():
+        print(f"left the fleet ({left_file(config)}): start it by hand to join again")
+        return 0
     pidfile = agent_pidfile(config)
     if pidfile.exists() and pid_alive(int(pidfile.read_text()), "jarvis_node.py"):
         return 0
@@ -1526,6 +1570,36 @@ def command_ensure(config: Config, config_path: Path) -> int:
                          config.state_dir / "logs" / "agent.log")
     pidfile.write_text(str(pid))
     print(f"agent started (pid {pid}, logs {config.state_dir / 'logs' / 'agent.log'})")
+    return 0
+
+
+def command_drain(config: Config, cancel: bool = False, wait: bool = False) -> int:
+    pidfile = agent_pidfile(config)
+    running = pidfile.exists() and pid_alive(int(pidfile.read_text() or 0), "jarvis_node.py")
+    if cancel:
+        if not drain_file(config).exists():
+            print("not leaving")
+            return 0
+        drain_file(config).unlink()
+        print("leaving cancelled: it takes jobs again" if running else "leaving cancelled")
+        return 0
+    if not running:
+        left_file(config).touch()
+        print("agent not running: it stays stopped (left the fleet) until started by hand")
+        return 0
+    drain_file(config).parent.mkdir(parents=True, exist_ok=True)
+    if not drain_file(config).exists():
+        drain_file(config).write_text(json.dumps({"since": now_iso()}))
+    print("leaving: no new job from now on; it leaves once its running jobs are done (no time limit)")
+    if not wait:
+        return 0
+    pid = int(pidfile.read_text())
+    while pid_alive(pid, "jarvis_node.py"):
+        if not drain_file(config).exists() and not left_file(config).exists():
+            print("leaving cancelled")
+            return 1
+        time.sleep(5)
+    print("left the fleet" if left_file(config).exists() else "agent stopped")
     return 0
 
 
@@ -1842,8 +1916,11 @@ def command_join(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["run", "ensure", "stop", "status", "check", "init", "worker-env",
-                                            "join-code", "join"])
+    parser.add_argument("command", choices=["run", "ensure", "stop", "drain", "status", "check", "init",
+                                            "worker-env", "join-code", "join"])
+    parser.add_argument("--rejoin", action="store_true", help="ensure: started by hand, joins again after a leave")
+    parser.add_argument("--cancel", action="store_true", help="drain: take jobs again")
+    parser.add_argument("--wait", action="store_true", help="drain: until it has left")
     parser.add_argument("-c", "--config", default=os.getenv("JARVIS_NODE_CONFIG", "~/.jarvis-node/jarvis_node.toml"))
     parser.add_argument("--name", help="init, join-code: the server's name (init: default the host name)")
     parser.add_argument("--example", choices=["gpu-server", "laptop", "hub"], default="gpu-server", help="init")
@@ -1903,7 +1980,8 @@ def main() -> int:
             ctypes.windll.kernel32.SetConsoleCtrlHandler(None, 0)
         Agent(config).run()
         return 0
-    return {"ensure": lambda: command_ensure(config, config_path), "stop": lambda: command_stop(config),
+    return {"ensure": lambda: command_ensure(config, config_path, args.rejoin), "stop": lambda: command_stop(config),
+            "drain": lambda: command_drain(config, args.cancel, args.wait),
             "status": lambda: command_status(config), "check": lambda: command_check(config)}[args.command]()
 
 

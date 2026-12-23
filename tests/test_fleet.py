@@ -695,3 +695,62 @@ def test_images_video_music_offered_apart(node, tmp_path, monkeypatch):
         config.write_text(head + bad)
         with pytest.raises(ValueError, match=why):
             node.Config(config)
+
+
+class WarmStopBackend(FakeBackend):
+    """A stopped worker keeps running its job (Celery's warm shutdown); a forced stop kills it."""
+
+    def __init__(self):
+        super().__init__()
+        self.killed = []
+        self.builder = type("Builder", (), {"shutdown": lambda self, **kw: None})()   # what run() shuts at the end
+
+    def request_stop(self, worker, force=False):
+        if force:
+            self.killed.append(worker["id"])
+            self.running = [w for w in self.running if w["id"] != worker["id"]]
+        else:
+            self.stopped.append(worker["id"])
+            worker["stopping_since"] = "2000-01-01T00:00:00+00:00"   # long past stop_timeout_s
+
+
+def test_drain_finishes_running_jobs_without_a_time_limit_then_leaves(agent, node, monkeypatch):
+    agent.backend = WarmStopBackend()
+    agent.redis.data[node.HUB_KEY] = json.dumps({"version": "v1"})
+    agent.redis.lists["llm.qwen3_14b"] = ["job"]
+    agent.tick()
+    worker = agent.backend.running[0]
+    agent.redis.busy_nodes[worker["node"]] = 1
+
+    assert node.command_drain(agent.config) == 0 and node.left_file(agent.config).exists()  # no agent: left at once
+    node.left_file(agent.config).unlink()
+    node.drain_file(agent.config).parent.mkdir(parents=True, exist_ok=True)
+    node.drain_file(agent.config).write_text(json.dumps({"since": "2026-12-23T18:00:00+00:00"}))
+    agent.check_drain()
+    state = agent.tick()
+    assert state["queues"] == [] and state["leaving"] == "2026-12-23T18:00:00+00:00"   # no new job
+    assert agent.backend.stopped == [worker["id"]]                                     # warm stop
+    agent.tick()
+    assert agent.backend.killed == []          # still running long after stop_timeout_s: not killed
+
+    node.drain_file(agent.config).unlink()      # cancelled: takes jobs again
+    agent.check_drain()
+    assert agent.draining is None and agent.stopping is False and agent.tick()["queues"]
+
+    node.drain_file(agent.config).write_text("{}")
+    agent.backend.running = []                  # its job done
+    monkeypatch.setattr(agent, "reload_if_changed", lambda watched: None)
+    agent.run()                                 # leaves at once: nothing runs
+    assert node.left_file(agent.config).exists() and not node.drain_file(agent.config).exists()
+
+
+def test_a_server_that_left_is_not_started_again_until_by_hand(agent, node, monkeypatch, capsys):
+    started = []
+    monkeypatch.setattr(node, "start_detached", lambda cmd, log: started.append(cmd) or 4242)
+    monkeypatch.setattr(node, "node_service_for", lambda path: False)
+    node.left_file(agent.config).touch()
+    node.agent_pidfile(agent.config).parent.mkdir(parents=True, exist_ok=True)
+    assert node.command_ensure(agent.config, agent.config.path) == 0 and started == []   # cron: stays out
+    assert "left the fleet" in capsys.readouterr().out
+    assert node.command_ensure(agent.config, agent.config.path, rejoin=True) == 0 and len(started) == 1
+    assert not node.left_file(agent.config).exists()

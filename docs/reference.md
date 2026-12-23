@@ -784,6 +784,14 @@ agent (process mode) sharing `qwen3:4b-instruct`:
   capabilities. A save is checked by the agent's own `Config` before it replaces
   `jarvis_node.toml` (`.bak` kept); the agent restarts itself on the change. `JARVIS_NODE_STATE`
   or `--state-dir` for another folder.
+- `jarvis_node.py drain` (`fleet-worker drain`, the window's "Finish jobs, then leave", the command
+  line's `drain`) writes `state_dir/run/drain.json`. The running agent then publishes no queue (the
+  hub sends it no new job; a job taken but not started goes back to its queue: `task_acks_late`,
+  prefetch 1), stops its workers warmly and waits for their jobs with no time limit
+  (`stop_timeout_s` does not apply), deletes its state on the hub and writes `state_dir/left`: cron's
+  `ensure` and the service at boot leave it stopped until `start` / Connect (`ensure --rejoin`).
+  Deleting the file while it waits (`drain --cancel`) takes jobs again. Its access to the hub stays:
+  `scripts/fleet-hub.sh remove-worker NAME` on the hub revokes it.
 - `capabilities.images`, `.video`, `.music`: the ComfyUI templates in three (by name:
   `jarvis_node.COMFY_KINDS`), each its own worker, `max`, `always_on` and `templates`; or `comfy`
   for all of them with one setting (older configs, `join --comfy-templates`), not both. The hub

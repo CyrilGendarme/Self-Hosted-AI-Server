@@ -34,13 +34,14 @@ of a Python 3.12 virtualenv; Python 3.12 is installed with winget when missing).
   .\scripts\fleet-worker.ps1 status    this server's state as the hub sees it
   .\scripts\fleet-worker.ps1 check     tunnel, hub version, engines, what would be offered
   .\scripts\fleet-worker.ps1 stop      leaves the fleet (running jobs finish first)
+  .\scripts\fleet-worker.ps1 drain     takes no new job, leaves once its running jobs are done (no time limit)
   .\scripts\fleet-worker.ps1 start     joins again
   .\scripts\fleet-worker.ps1 leave     stops and removes the scheduled task (engines and models stay)
 The agent is kept running by a scheduled task of your user (every 5 minutes and at logon:
 "JARVIS fleet agent"), the Windows counterpart of the cron entry on Linux.
 #>
 param(
-    [Parameter(Position = 0)][ValidateSet("install", "status", "check", "stop", "start", "leave", "help")][string]$Command = "help",
+    [Parameter(Position = 0)][ValidateSet("install", "status", "check", "stop", "drain", "start", "leave", "help")][string]$Command = "help",
     [string]$Join = "", [string]$JoinFile = "",
     [string]$Llm = "", [int]$LlmMax = 1, [ValidateSet("native", "docker")][string]$Ollama = "native",
     [string]$Images = "", [switch]$Video, [switch]$Storyboard, [switch]$Music, [switch]$VideoWan,
@@ -251,7 +252,8 @@ switch ($Command) {
     "status" { & (Get-AgentPython) $Agent status -c (Get-ConfigPath) }
     "check" { & (Get-AgentPython) $Agent check -c (Get-ConfigPath) }
     "stop" { & (Get-AgentPython) $Agent stop -c (Get-ConfigPath) }
-    "start" { $c = Get-ConfigPath; $py = Get-AgentPython; Set-AgentTask $py $c; & $py $Agent ensure -c $c }
+    "start" { $c = Get-ConfigPath; $py = Get-AgentPython; Set-AgentTask $py $c; & $py $Agent ensure --rejoin -c $c }
+    "drain" { $c = Get-ConfigPath; $py = Get-AgentPython; & $py $Agent drain -c $c }
     "leave" {
         $c = Get-ConfigPath; Remove-AgentTask; & (Get-AgentPython) $Agent stop -c $c
         Info "Left the fleet. Engines and models stay; to join again: .\scripts\fleet-worker.ps1 start"

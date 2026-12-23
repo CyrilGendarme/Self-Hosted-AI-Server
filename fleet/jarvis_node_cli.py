@@ -5,6 +5,7 @@ screen (a server over SSH). The same code underneath: what one does, the other s
   status                         connected or not, hub, versions, what each capability offers
   jobs [--watch]                 the jobs running here, and those waiting that this server can take
   connect | disconnect           join the fleet's work / leave it (running jobs finish first)
+  drain [--cancel] [--wait]      no new job; leave once the running ones are done (no time limit)
   setup CODE                     first run: install what is missing, join the hub, connect
   join CODE                      move to a hub (a new join code); the capabilities set here are kept
   offer CAP [--max N]            offer a capability: chat, images, video, music, tts, stt, clone
@@ -117,7 +118,11 @@ def cmd_status(c, args) -> int:
     node, hub_state = s.get("node") or {}, s.get("hub_state") or {}
     running = bool(s.get("agent_pid"))
     online = running and s.get("redis") == "ok" and bool(node)
-    head = ("connected, working for the hub" if online and node.get("version_ok") else
+    busy = sum(int(u.get("busy") or 0) for u in (node.get("units") or {}).values())
+    head = (f"leaving, {busy} job(s) to finish, no new one (drain --cancel: take jobs again)"
+            if running and s.get("leaving") else
+            "left the fleet (connect to join again)" if s.get("left") and not running else
+            "connected, working for the hub" if online and node.get("version_ok") else
             "connected, waiting for the hub's code version" if online else
             "agent running, hub not reached yet" if running else "disconnected")
     print(f"{s['name']}: {head}")
@@ -260,6 +265,16 @@ def cmd_join(c, args) -> int:
 def cmd_connect(c, args) -> int:
     raw_config(c)
     return run(c, c.connect_command())
+
+
+def cmd_drain(c, args) -> int:
+    raw_config(c)
+    if not args.cancel:
+        s = c.status()
+        busy = sum(int(u.get("busy") or 0) for u in ((s.get("node") or {}).get("units") or {}).values())
+        confirm(args, f"Take no new job, and leave the fleet once the {busy} running job(s) are done (however "
+                      "long they take)? It is not started again, not even at boot, until connect.")
+    return run(c, [*c.drain_command(args.cancel), *(["--wait"] if args.wait and not args.cancel else [])])
 
 
 def cmd_disconnect(c, args) -> int:
@@ -694,6 +709,9 @@ def parser() -> argparse.ArgumentParser:
         "--watch", action="store_true", help=f"refresh every {g.REFRESH_MS // 1000} s (Ctrl+C stops)")
     add("connect", cmd_connect, "start working for the hub (and at log-on)")
     add("disconnect", cmd_disconnect, "leave the fleet: running jobs finish first")
+    s = add("drain", cmd_drain, "no new job; leave once the running ones are done (no time limit)")
+    s.add_argument("--cancel", action="store_true", help="take jobs again (while it waits)")
+    s.add_argument("--wait", action="store_true", help="stay until it has left")
     for name, func, text in (("setup", cmd_setup, "first run: install what is missing, join the hub, connect"),
                              ("join", cmd_join, "join a hub with a join code (capabilities kept)")):
         s = add(name, func, text)

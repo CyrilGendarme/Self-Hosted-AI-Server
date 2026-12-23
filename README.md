@@ -216,6 +216,7 @@ manager to move it there. The server's name comes with the code.
 | `scripts/fleet-hub.sh remove-worker gpu-1` | revoke a server |
 | `scripts/fleet-worker.sh status`, `check` | the server's state; tunnel, hub version, engines |
 | `scripts/fleet-worker.sh stop`, `start`, `leave` | leave the fleet for now, join again, leave for good |
+| `scripts/fleet-worker.sh drain` | take no new job, leave once the running ones are done (no time limit); `drain --cancel` while it waits; `start` joins again |
 
 **Fleet node app** (Windows and Linux, no Python needed): download it from the
 [releases](https://github.com/CyrilGendarme/Self-Hosted-AI-Server/releases) (`node-v*`), open it,
@@ -264,7 +265,7 @@ python3 fleet/jarvis_node_cli.py offer video --max 1
 | Command | |
 |---|---|
 | `status`, `jobs [--watch]`, `log` | connected or not, versions, what each capability offers; jobs here and waiting |
-| `setup CODE`, `join CODE`, `connect`, `disconnect` | first run, move to a hub, start, leave |
+| `setup CODE`, `join CODE`, `connect`, `disconnect`, `drain [--cancel] [--wait]` | first run, move to a hub, start, leave; leave once the running jobs are done |
 | `offer CAP [--max N]`, `stop CAP` | chat, images, video, music (each by itself; `comfy`: the three), tts, stt, clone |
 | `chat list\|install\|remove\|offer\|unoffer\|offer-all` | Ollama models |
 | `packs list [--page images\|video\|music]\|install\|remove`, `templates list\|auto\|only\|add\|drop\|raw` | ComfyUI |
