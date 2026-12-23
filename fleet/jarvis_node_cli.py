@@ -203,6 +203,28 @@ def cmd_jobs(c, args) -> int:
             return 0
 
 
+def cmd_fleet(c, args) -> int:
+    try:
+        result = c.fleet()
+    except Exception as e:
+        raise Failed(f"The hub cannot be read: {e}")
+    if args.json:
+        dump(result)
+        return 0
+    now = time.time()
+    print(f"Servers connected to the hub ({len(result['nodes'])}), hub code version {result.get('hub_version') or '?'}")
+    table([(n["name"] + (" *" if n["me"] else ""), n["state"],
+            ", ".join(g.capability_title(cap) for cap in n["capabilities"]),
+            f"{n['busy']} running" + (f", {n['pending']} waiting" if n["pending"] else ""),
+            n.get("version") or "?", g.ago(n["seen"], now)) for n in result["nodes"]],
+          ("server", "state", "offers", "jobs", "version", "seen"))
+    if not any(n["me"] for n in result["nodes"]):
+        print(f"\nThis server ({result['me']}) is not among them: connect.")
+    else:
+        print("\n* this server")
+    return 0
+
+
 # -- Joining and leaving
 
 def code_from(args) -> str:
@@ -707,6 +729,7 @@ def parser() -> argparse.ArgumentParser:
     add("status", cmd_status, "connected or not, hub, versions, what each capability offers")
     add("jobs", cmd_jobs, "the jobs running here and those waiting").add_argument(
         "--watch", action="store_true", help=f"refresh every {g.REFRESH_MS // 1000} s (Ctrl+C stops)")
+    add("fleet", cmd_fleet, "the servers connected to the same hub, this one included")
     add("connect", cmd_connect, "start working for the hub (and at log-on)")
     add("disconnect", cmd_disconnect, "leave the fleet: running jobs finish first")
     s = add("drain", cmd_drain, "no new job; leave once the running ones are done (no time limit)")

@@ -332,6 +332,36 @@ def ago(timestamp, now: float | None = None) -> str:
     return f"{seconds // 3600} h {seconds % 3600 // 60:02d}"
 
 
+def iso_seconds(value) -> float | None:
+    """An agent's ISO time (updated_at, started_at) as epoch seconds; None when missing or not a time."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(value)).timestamp() if value else None
+    except ValueError:
+        return None
+
+
+def capability_title(cap: str) -> str:
+    """Chat, Images...; comfy: an agent that still runs images, video and music as one unit."""
+    return "ComfyUI" if cap == "comfy" else CAPABILITY_INFO.get(cap, (cap,))[0]
+
+
+def node_state(node: dict) -> str:
+    """One word or two on a node the hub lists: leaving, version mismatch, working, idle, offers nothing."""
+    units = node.get("units") or {}
+    if node.get("leaving"):
+        return "leaving"
+    if node.get("version_ok") is False:
+        return "not the hub's version"
+    if not node.get("queues"):
+        return "offers nothing"
+    if any(str(u.get("status") or "").startswith("failed") for u in units.values()):
+        return "a capability failed"
+    return "working" if any(int(u.get("busy") or 0) for u in units.values()) else "ready"
+
+
 VOICE_NAME = re.compile(r"^(([a-z]{2,3})_[A-Z]{2})-([^-/\\\s]+)-(x_low|low|medium|high)$")  # locale, family, speaker, quality
 VOICE_LANGUAGES = ("fr_FR", "en_US", "en_GB")  # listed first, in this order; the others after
 VOICE_QUALITIES = ("high", "medium", "low", "x_low")
@@ -629,6 +659,44 @@ class Controller:
                                     "from_log": True, "node": f"{capability} worker (not on the hub yet)"})
         return {"online": bool(node), "queues": node.get("queues") or [], "running": running,
                 "waiting": sorted(waiting, key=lambda j: (j.get("submitted") or float("inf"), j["position"])), "more": more}
+
+    def fleet(self) -> dict:
+        """The Fleet page: every node connected to the same hub (this one included), as each agent publishes
+        itself (jarvis:fleet:node:<name>, gone a few check intervals after its agent stops)."""
+        config = self.config()
+        r = self.redis(config)
+        try:
+            hub = json.loads(r.call("GET", jn.HUB_KEY) or "null") or {}
+            keys, cursor = set(), "0"
+            while True:
+                cursor, found = r.call("SCAN", cursor, "MATCH", jn.NODE_KEY.format(name="*"), "COUNT", "500")
+                keys.update(found)
+                if cursor == "0":
+                    break
+            raws = r.call("MGET", *sorted(keys)) if keys else []
+        finally:
+            r.close()
+        nodes = []
+        for raw in raws:
+            try:
+                node = json.loads(raw) if raw else None
+            except ValueError:
+                node = None
+            if not isinstance(node, dict) or not node.get("name"):
+                continue
+            units = node.get("units") or {}
+            nodes.append({
+                "name": node["name"], "me": node["name"] == config.name, "mode": node.get("mode"),
+                "state": node_state(node), "version": node.get("version"), "version_ok": node.get("version_ok"),
+                "capabilities": sorted({label.split(":")[0] for label in units} | set(node.get("capabilities") or {})),
+                "queues": node.get("queues") or [],
+                "busy": sum(int(u.get("busy") or 0) for u in units.values()),
+                "pending": sum(int(u.get("pending") or 0) for u in units.values()),
+                "tunnel": node.get("tunnel"),
+                "started": iso_seconds(node.get("started_at")), "seen": iso_seconds(node.get("updated_at")),
+            })
+        nodes.sort(key=lambda n: (not n["me"], n["name"].lower()))
+        return {"me": config.name, "hub_version": hub.get("version"), "nodes": nodes}
 
     def cpu_ceiling(self) -> dict | None:
         """The CPU ceiling (jarvis.slice, Linux with systemd): its share of the CPU, and which of the
@@ -1430,6 +1498,7 @@ class App:
         self.nav_buttons = {}
         self.build_overview()
         self.build_jobs()
+        self.build_fleet()
         self.nav_heading("Capabilities")
         self.build_chat()
         for key in COMFY_PAGES:
@@ -1513,6 +1582,8 @@ class App:
             self.background("log", self.c.agent_log, self.show_agent_log)
         if self.page.get() == "jobs":
             self.refresh_jobs()
+        if self.page.get() == "fleet":
+            self.refresh_fleet()
 
     def current_tab(self) -> str:
         return self.page.get()
@@ -1897,6 +1968,80 @@ class App:
                 return
         self.say("Select a job first")
 
+    # -- Fleet: the nodes connected to the same hub
+
+    def build_fleet(self):
+        ttk = self.ttk
+        page = self.add_page("fleet", "Fleet", "\u2637  Fleet",
+                             "The servers connected to the same hub, this one included, as each publishes itself. "
+                             "A server leaves this list a few check intervals after its agent stops.")
+        self.fleet_result = None
+        self.fleet_note = ttk.Label(page, text="", style="Hint.TLabel", wraplength=820, justify="left")
+        self.fleet_note.pack(anchor="w", pady=(0, 8))
+        box = self.section(page, "Connected servers", expand=True, pady=0)
+        self.fleet_view = self.tree(box, (("#0", "Server", 130, False), ("state", "State", 160, False),
+                                          ("offers", "Offers", 170, True), ("jobs", "Jobs", 145, False),
+                                          ("version", "Version", 75, False), ("seen", "Seen", 50, False),
+                                          ("up", "Connected", 85, False)), 12)
+        self.fleet_view.tag_configure("me", font=("TkDefaultFont", 10, "bold"))
+        self.fleet_view.tag_configure("bad", foreground="#b42318")
+        self.fleet_view.tag_configure("warn", foreground="#9a6700")
+        self.fleet_queues = ttk.Label(box, text="", style="Hint.TLabel", wraplength=820, justify="left")
+        self.fleet_queues.pack(anchor="w")
+        self.fleet_view.bind("<<TreeviewSelect>>", lambda e: self.show_fleet_queues())
+
+    def refresh_fleet(self):
+        self.background("fleet", self.c.fleet, self.show_fleet)
+
+    def show_fleet(self, result):
+        view = self.fleet_view
+        selected = view.selection()
+        view.delete(*view.get_children())
+        if isinstance(result, Exception):
+            self.fleet_note.config(text=f"The hub cannot be read: {result}", style="Bad.TLabel")
+            self.fleet_result = None
+            self.show_fleet_queues()
+            return
+        self.fleet_result = result
+        now = time.time()
+        for node in result["nodes"]:
+            jobs = f"{node['busy']} running" + (f", {node['pending']} waiting" if node["pending"] else "")
+            tags = ["me"] if node["me"] else []
+            if node["state"] in ("a capability failed", "not the hub's version"):
+                tags.append("bad")
+            elif node["state"] in ("leaving", "offers nothing"):
+                tags.append("warn")
+            view.insert("", "end", iid=node["name"], tags=tags,
+                        text=("\u25cf " if node["me"] else "   ") + node["name"], values=(
+                            node["state"], ", ".join(capability_title(c) for c in node["capabilities"]),
+                            jobs, (node.get("version") or "?")[:8], ago(node["seen"], now), ago(node["started"], now)))
+        if not result["nodes"]:
+            view.insert("", "end", iid="none", text="", values=("no server connected", "", "", "", "", ""))
+        kept = [i for i in selected if view.exists(i)]
+        if kept:
+            view.selection_set(kept)
+        mine = any(n["me"] for n in result["nodes"])
+        note = (f"{len(result['nodes'])} server(s) connected to the hub (hub code version "
+                f"{result.get('hub_version') or '?'}). ")
+        note += "\u25cf this server. Select one to see the queues it takes." if mine else \
+            "This server is not among them: Connect, at the top."
+        self.fleet_note.config(text=note, style="Hint.TLabel" if mine else "Warn.TLabel")
+        button, text = self.nav_buttons["fleet"]
+        button.config(text=f"{text}   {len(result['nodes'])}")
+        self.show_fleet_queues()
+
+    def show_fleet_queues(self):
+        chosen = [i for i in self.fleet_view.selection() if i != "none"]
+        node = next((n for n in (self.fleet_result or {}).get("nodes", []) if chosen and n["name"] == chosen[0]),
+                    None)
+        if node is None:
+            self.fleet_queues.config(text="")
+            return
+        queues = ", ".join(describe_queue(q) for q in node["queues"]) or "none"
+        self.fleet_queues.config(text=f"{node['name']} ({node.get('mode') or '?'} workers"
+                                      f"{', through a tunnel' if node.get('tunnel') else ''}, code version "
+                                      f"{node.get('version') or '?'}) takes: {queues}")
+
     # -- Capability pages
 
     def build_chat(self):
@@ -2102,6 +2247,8 @@ class App:
         if self.current_tab() in ("overview", "chat", *COMFY_PAGES, "tts", "stt", "clone"):
             self.refresh()
         self.refresh_jobs()   # its count in the side bar, wherever the window is
+        if self.current_tab() == "fleet":
+            self.refresh_fleet()
         self.root.after(REFRESH_MS, self.tick)
 
     def refresh_all(self):

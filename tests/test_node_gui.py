@@ -837,3 +837,58 @@ def test_pack_requirements_follow_the_readme(gui):
         row = next(v for k, v in rows.items() if f"`{template}`" in k)
         assert gui.PACK_REQUIREMENTS[pack] == row, pack
         assert all(gui.pack_requirements(pack))
+
+
+def test_fleet_lists_the_nodes_of_the_same_hub(gui, cli, state, monkeypatch, capsys):
+    """The Fleet page and `fleet`: every node the hub lists, this one first, never a lease or a job's content."""
+    now = time.time()
+    from datetime import datetime, timezone
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")  # noqa: E731
+    nodes = {
+        "laptop-test": {"name": "laptop-test", "mode": "process", "version": "v1", "version_ok": True,
+                        "queues": ["llm.qwen3_4b-instruct", "tts"], "capabilities": {"llm": {}, "tts": {}},
+                        "units": {"llm": {"busy": 1, "pending": 2, "status": "running"}, "tts": {"status": "idle"}},
+                        "started_at": iso(now - 3700), "updated_at": iso(now - 4)},
+        "gpu-box": {"name": "gpu-box", "mode": "docker", "version": "v0", "version_ok": False, "queues": [],
+                    "units": {"comfy:images": {"status": "idle"}}, "updated_at": iso(now - 20), "tunnel": True},
+        "old-vps": {"name": "old-vps", "leaving": iso(now - 60), "version_ok": True, "queues": ["stt"],
+                    "units": {"stt": {"busy": 1}}},
+    }
+    data = {gui.jn.NODE_KEY.format(name=n): json.dumps(v) for n, v in nodes.items()}
+    data[gui.jn.NODE_KEY.format(name="broken")] = "not json"
+    data[gui.jn.HUB_KEY] = json.dumps({"version": "v1"})
+
+    class FakeRedis:
+        def call(self, cmd, *args):
+            if cmd == "GET":
+                return data.get(args[0])
+            if cmd == "SCAN":
+                assert args[2] == "jarvis:fleet:node:*"
+                keys = sorted(k for k in data if k.startswith("jarvis:fleet:node:"))
+                return ("7", keys[:2]) if args[0] == "0" else ("0", keys[2:])
+            if cmd == "MGET":
+                return [data.get(k) for k in args]
+            raise AssertionError(cmd)
+
+        def close(self):
+            pass
+
+    c = gui.Controller(str(state))
+    monkeypatch.setattr(gui.Controller, "redis", lambda self, config: FakeRedis())
+    result = c.fleet()
+    assert result["me"] == "laptop-test" and result["hub_version"] == "v1"
+    assert [n["name"] for n in result["nodes"]] == ["laptop-test", "gpu-box", "old-vps"]   # this one first
+    me, gpu, vps = result["nodes"]
+    assert me["me"] and me["state"] == "working" and me["busy"] == 1 and me["pending"] == 2
+    assert me["capabilities"] == ["llm", "tts"] and gui.ago(me["started"], now) == "1 h 01"
+    assert gui.ago(me["seen"], now) in ("4 s", "5 s")
+    assert gpu["state"] == "not the hub's version" and gpu["capabilities"] == ["comfy"]
+    assert vps["state"] == "leaving" and vps["seen"] is None
+    assert gui.node_state({"version_ok": True, "queues": ["tts"], "units": {"tts": {"status": "failed: x"}}}) \
+        == "a capability failed"
+    assert gui.node_state({"version_ok": True, "queues": []}) == "offers nothing"
+
+    monkeypatch.setattr(cli.g.Controller, "redis", lambda self, config: FakeRedis())   # its own copy of the module
+    assert cli.main(["--state-dir", str(state), "fleet"]) == 0
+    out = capsys.readouterr().out
+    assert "laptop-test *" in out and "gpu-box" in out and "1 running, 2 waiting" in out

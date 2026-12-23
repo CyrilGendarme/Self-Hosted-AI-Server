@@ -248,7 +248,8 @@ It shows whether the server is connected and what it does, with **Connect** / **
 and deletes Ollama models and chooses which ones are offered; downloads ComfyUI model packs and
 Piper voices; and turns capabilities on or off (jobs at once, always on, ComfyUI templates).
 Images, Video and Music have a page each, each offered by itself (its own jobs at once and
-templates); a pack another page also uses says so.
+templates); a pack another page also uses says so. **Fleet** lists the servers connected to
+the same hub, this one included: state, what each offers, its jobs, code version, last seen.
 Saving writes `~/.jarvis-node/jarvis_node.toml` (previous one kept as `.bak`); the running agent
 reloads it by itself. Linux needs Tk: `sudo apt install python3-tk` (the script offers it).
 
@@ -264,7 +265,7 @@ python3 fleet/jarvis_node_cli.py offer video --max 1
 
 | Command | |
 |---|---|
-| `status`, `jobs [--watch]`, `log` | connected or not, versions, what each capability offers; jobs here and waiting |
+| `status`, `jobs [--watch]`, `fleet`, `log` | connected or not, versions, what each capability offers; jobs here and waiting; the servers on the same hub |
 | `setup CODE`, `join CODE`, `connect`, `disconnect`, `drain [--cancel] [--wait]` | first run, move to a hub, start, leave; leave once the running jobs are done |
 | `offer CAP [--max N]`, `stop CAP` | chat, images, video, music (each by itself; `comfy`: the three), tts, stt, clone |
 | `chat list\|install\|remove\|offer\|unoffer\|offer-all` | Ollama models |
