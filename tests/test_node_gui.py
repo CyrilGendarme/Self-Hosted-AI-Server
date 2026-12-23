@@ -821,3 +821,19 @@ def test_save_checked_by_the_nodes_own_agent(gui, state, tmp_path):
     with pytest.raises(ValueError, match="older than this window"):
         c.set_capability("images", True)
     assert "images" not in c.raw_config()["capabilities"]
+
+
+def test_pack_requirements_follow_the_readme(gui):
+    """CPU, RAM, GPU of every pack: those of README.md's "Requirements per model" table."""
+    rows = {}
+    for line in (ROOT / "README.md").read_text().splitlines():
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) == 7 and "(ComfyUI)" in cells[0]:
+            rows[cells[1]] = tuple(c.split(" (")[0] for c in cells[3:6])
+    templates = {"sd15": "txt2img_sd15", "sdxl": "txt2img_sdxl", "animatediff": "animatediff_txt2vid",
+                 "qwen21": "qwen21", "ace15": "ace15_music", "wan22": "wan22_5b", "wan22_14b": "wan22_14b_i2v"}
+    assert set(templates) == set(gui.COMFY_PACKS) == set(gui.PACK_REQUIREMENTS)
+    for pack, template in templates.items():
+        row = next(v for k, v in rows.items() if f"`{template}`" in k)
+        assert gui.PACK_REQUIREMENTS[pack] == row, pack
+        assert all(gui.pack_requirements(pack))

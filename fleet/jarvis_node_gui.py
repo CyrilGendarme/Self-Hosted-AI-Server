@@ -202,6 +202,25 @@ PACK_LEVEL = {"sd15": "weak", "animatediff": "weak", "sdxl": "medium", "ace15": 
               "qwen21": "strong", "wan22_14b": "strong"}
 VOICE_LEVEL = {"x_low": "weak", "low": "weak", "medium": "medium", "high": "strong"}
 
+# What each pack needs while it runs: (CPU, RAM, GPU) classes of README.md "Requirements per model" (estimates
+# from the model sizes and the timings measured on an Intel Core Ultra 7 laptop). wan22_14b is not in that
+# table: very high everywhere, an estimate from its ~31 GB of weights and its "NVIDIA 24 GB+".
+PACK_REQUIREMENTS = {"sd15": ("high", "medium", "medium"), "sdxl": ("very high", "high", "high"),
+                     "animatediff": ("very high", "high", "high"), "qwen21": ("very high", "very high", "very high"),
+                     "ace15": ("high", "high", "medium"), "wan22": ("very high", "very high", "very high"),
+                     "wan22_14b": ("very high", "very high", "very high")}
+CPU_NEED = {"low": "any CPU, seconds", "medium": "4+ cores", "high": "8+ cores, minutes",
+            "very high": "too slow on a CPU"}
+RAM_NEED = {"low": "under 2 GB", "medium": "2-6 GB", "high": "6-16 GB", "very high": "over 16 GB"}
+GPU_NEED = {"low": "not needed", "medium": "recommended", "high": "needed", "very high": "needed, 16 GB+"}
+GPU_NEED_PACK = {"wan22_14b": "NVIDIA, 24 GB+"}
+
+
+def pack_requirements(name: str) -> tuple[str, str, str]:
+    """('8+ cores, minutes', '2-6 GB', 'recommended'): what a pack needs, in words; blanks when unknown."""
+    cpu, ram, gpu = PACK_REQUIREMENTS.get(name, ("", "", ""))
+    return CPU_NEED.get(cpu, ""), RAM_NEED.get(ram, ""), GPU_NEED_PACK.get(name) or GPU_NEED.get(gpu, "")
+
 
 # Chat models to install from the window: (Ollama name, level, download size in GB, what it is). The sizes come
 # from registry.ollama.ai (2026-12-23); the levels follow chat_level (gemma4:e4b: Ollama reports 7.5 B).
@@ -1911,8 +1930,9 @@ class App:
         self.templates_auto[key].trace_add("write", lambda *_: self.mark_dirty())
         panes = ttk.Frame(page)
         panes.pack(fill="both", expand=True)
+        needs = (("cpu", "CPU", 120, False), ("ram", "RAM", 80, False), ("gpu", "GPU", 110, False))
         parts = self.model_tabs(panes, "Model packs", "Pack", lambda: self.download_pack(key),
-                                lambda: self.remove_pack(key), height=3)
+                                lambda: self.remove_pack(key), height=3, extra_here=needs, extra_more=needs)
         parts["box"].outer.pack_configure(pady=(0, 12))
         shared = sorted({name for (name, other) in PACK_CROSSOVER if name in packs})
         borrowed = {}
@@ -1923,7 +1943,9 @@ class App:
                      "(What for says which). ") if shared else "") + (
             "Also uses " + "; ".join(f"{', '.join(n)} from the {page} page" for page, n in borrowed.items()) + ". "
             if borrowed else "")
-        self.hint(parts["box"], crossing + "Size: what removing frees. Level: a rough guide.")
+        self.hint(parts["box"], crossing + "Size: what removing frees. Level: a rough guide. CPU, RAM, GPU: what it "
+                                           "needs while it runs, estimates (README, Requirements per model); keep "
+                                           "2 to 4 GB of RAM free on top.")
 
         box = self.section(panes, "Templates offered", expand=True, pady=0,
                            action=("Check against ComfyUI", self.refresh_templates))
@@ -2392,7 +2414,7 @@ class App:
             if p["installed"] is None:  # some of its files: in both tabs
                 what = ("Incomplete: " if here else "Complete it: ") + what
             size = human_size(p["size"]) if here else (f"~{gb.group(1)} GB" if gb else "")
-            return p["name"], (PACK_LEVEL.get(p["name"], ""), size, what)
+            return p["name"], (PACK_LEVEL.get(p["name"], ""), size, *pack_requirements(p["name"]), what)
 
         packs_sorted = sorted(packs, key=lambda p: (level_order(PACK_LEVEL.get(p["name"], "")), p["name"]))
         self.pack_rows = {p["name"]: p for p in packs}

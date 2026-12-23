@@ -60,6 +60,7 @@ sizes) and Whisper `large-v3` (estimate).
 | Images, storyboards (ComfyUI) | Qwen-Image 2.1 Turbo: `qwen21`, `qwen21_edit` | `--storyboard` | very high | very high | very high | 17.3 GB |
 | Music (ComfyUI) | ACE-Step 1.5 Turbo: `ace15_music` | `--music` | high | high | medium | 10.0 GB |
 | Video, character video (ComfyUI) | Wan 2.2 TI2V 5B: `wan22_5b` | `--video-wan` | very high | very high | very high | 18.1 GB |
+| Character video (ComfyUI) | Wan 2.2 I2V A14B: `wan22_14b_i2v` | `scripts/download-comfy-models.sh wan22_14b` | very high | very high | very high (NVIDIA, 24 GB+) | about 31 GB (estimate) |
 | Speech to text | Whisper `small` | default | low | low | low | 0.5 GB |
 | Speech to text | Whisper `large-v3` | first use, or `scripts/download-whisper-model.sh large-v3` | high | medium | low | about 3 GB (estimate) |
 | Text to speech | Piper, one voice | default (`en_US-lessac-medium`) | low | low | low | about 60 MB |

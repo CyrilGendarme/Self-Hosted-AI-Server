@@ -389,7 +389,9 @@ def cmd_packs(c, args) -> int:
     if args.action == "list":
         installed = c.comfy_installed()
         if args.json:
-            dump({"comfyui_installed": installed, "packs": packs})
+            dump({"comfyui_installed": installed, "packs": [
+                {**p, "needs": dict(zip(("cpu", "ram", "gpu"), g.PACK_REQUIREMENTS.get(p["name"], ("", "", ""))))}
+                for p in packs]})
             return 0
         if not installed:
             print("ComfyUI is not installed on this machine: scripts/install-comfyui.sh (Windows: .ps1).")
@@ -406,13 +408,16 @@ def cmd_packs(c, args) -> int:
                 size = g.human_size(p["size"]) if p["installed"] is not False else (f"~{gb.group(1)} GB" if gb else "")
                 what = g.PACK_GB.sub("", p["what"], count=1) + (f". {g.crossover(p['name'])}" if g.crossover(p["name"])
                                                                 else "")
-                rows.append((p["name"], state, g.PACK_LEVEL.get(p["name"], ""), size, what))
-            table(rows, ("name", "state", "level", "size", "what for"))
+                rows.append((p["name"], state, g.PACK_LEVEL.get(p["name"], ""), size,
+                             *g.pack_requirements(p["name"]), what))
+            table(rows, ("name", "state", "level", "size", "cpu", "ram", "gpu", "what for"))
             borrowed = [f"{n} ({why})" for (n, page), why in g.PACK_CROSSOVER.items() if page == key]
             if borrowed:
                 print("  Also uses: " + "; ".join(borrowed))
             print()
-        print("Size: what removing frees, or the download. Level: a rough guide, not a benchmark.")
+        print("Size: what removing frees, or the download. Level: a rough guide, not a benchmark.\n"
+              "CPU, RAM, GPU: what a pack needs while it runs; estimates (README.md, Requirements per model).\n"
+              "Keep 2 to 4 GB of RAM free on top; ComfyUI itself adds ~3 GB (CPU build) to ~9 GB (GPU build).")
         return 0
     if not args.names:
         raise Failed(f"packs {args.action} NAME...")
