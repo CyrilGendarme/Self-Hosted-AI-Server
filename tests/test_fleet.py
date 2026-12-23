@@ -763,6 +763,35 @@ def test_a_server_that_left_is_not_started_again_until_by_hand(agent, node, monk
     assert not node.left_file(agent.config).exists()
 
 
+def test_autostart_off_holds_only_the_first_start_after_a_reboot(agent, node, monkeypatch, capsys):
+    """Start with this computer unticked: cron / the task / the service at boot do not start it after a
+    reboot; Connect does, and while the computer stays on a crashed agent is restarted as before."""
+    started = []
+    monkeypatch.setattr(node, "start_detached", lambda cmd, log: started.append(cmd) or 4242)
+    monkeypatch.setattr(node, "node_service_for", lambda path: False)
+    monkeypatch.setattr(node, "pid_alive", lambda pid, name: False)   # the agent is not running
+    monkeypatch.setattr(node, "boot_time", lambda: time.time() - 3600)
+    reboot = lambda: os.utime(node.started_file(agent.config), (time.time() - 7200,) * 2)  # noqa: E731  last start: before it
+    node.agent_pidfile(agent.config).parent.mkdir(parents=True, exist_ok=True)
+    ensure = lambda **kw: node.command_ensure(agent.config, agent.config.path, **kw)  # noqa: E731
+
+    assert ensure() == 0 and len(started) == 1           # autostart on (default): started
+    node.autostart_off_file(agent.config).touch()
+    assert ensure() == 0 and len(started) == 2           # same boot: a crash is still restarted
+    reboot()                                              # the computer restarts
+    assert ensure() == 0 and len(started) == 2           # held, marked as left
+    assert node.left_file(agent.config).exists() and "autostart off" in capsys.readouterr().out
+    assert ensure() == 0 and len(started) == 2           # cron again: stays out
+    assert ensure(rejoin=True) == 0 and len(started) == 3   # Connect
+    assert ensure() == 0 and len(started) == 4           # then a crash: restarted
+    node.autostart_off_file(agent.config).unlink()
+    reboot()
+    assert ensure() == 0 and len(started) == 5           # autostart on again: started after a reboot
+    monkeypatch.setattr(node, "boot_time", lambda: None)  # unknown boot time: never held
+    node.autostart_off_file(agent.config).touch()
+    assert ensure() == 0 and len(started) == 6
+
+
 def test_a_too_old_python_is_refused_before_any_job(node, tmp_path, monkeypatch):
     """Workers' virtualenv on Python 3.10 (Ubuntu 22.04): said at once, not after a job waited for a build."""
     assert node.python_problem(sys.executable) == ""              # this one (3.11+, with venv): fine

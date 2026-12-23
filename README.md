@@ -250,6 +250,9 @@ Piper voices; and turns capabilities on or off (jobs at once, always on, ComfyUI
 Images, Video and Music have a page each, each offered by itself (its own jobs at once and
 templates); a pack another page also uses says so. **Fleet** lists the servers connected to
 the same hub, this one included: state, what each offers, its jobs, code version, last seen.
+**Start with this computer** (Overview, on by default): unticked, the agent is not started after a
+restart (cron, the scheduled task or the service at boot leave it stopped) until Connect; while the
+computer stays on, a crashed agent is still restarted. Kept as `~/.jarvis-node/no-autostart`.
 Saving writes `~/.jarvis-node/jarvis_node.toml` (previous one kept as `.bak`); the running agent
 reloads it by itself. Linux needs Tk: `sudo apt install python3-tk` (the script offers it).
 
@@ -267,6 +270,7 @@ python3 fleet/jarvis_node_cli.py offer video --max 1
 |---|---|
 | `status`, `jobs [--watch]`, `fleet`, `log` | connected or not, versions, what each capability offers; jobs here and waiting; the servers on the same hub |
 | `setup CODE`, `join CODE`, `connect`, `disconnect`, `drain [--cancel] [--wait]` | first run, move to a hub, start, leave; leave once the running jobs are done |
+| `autostart [on\|off]` | start with this computer, or stay stopped after a restart until `connect` |
 | `offer CAP [--max N]`, `stop CAP` | chat, images, video, music (each by itself; `comfy`: the three), tts, stt, clone |
 | `chat list\|install\|remove\|offer\|unoffer\|offer-all` | Ollama models |
 | `packs list [--page images\|video\|music]\|install\|remove`, `templates list\|auto\|only\|add\|drop\|raw` | ComfyUI |

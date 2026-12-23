@@ -348,6 +348,16 @@ def capability_title(cap: str) -> str:
     return "ComfyUI" if cap == "comfy" else CAPABILITY_INFO.get(cap, (cap,))[0]
 
 
+def autostart_text(started_by_system, start_with_computer: bool) -> str:
+    """The Autostart line: what starts the agent (cron, the scheduled task, the service) and the choice."""
+    if not start_with_computer:
+        return ("off: after a restart it stays stopped until Connect" +
+                (" (while the computer stays on, it is restarted if it stops)" if started_by_system else ""))
+    return {True: "on: starts with this computer, restarted within 5 minutes if it stops",
+            False: "on from the next Connect (nothing starts it now)",
+            None: "unknown"}[started_by_system]
+
+
 def node_state(node: dict) -> str:
     """One word or two on a node the hub lists: leaving, version mismatch, working, idle, offers nothing."""
     units = node.get("units") or {}
@@ -593,6 +603,21 @@ class Controller:
         except (OSError, subprocess.SubprocessError):
             return None
 
+    def autostart_off_file(self) -> Path:
+        return self.state_dir / "no-autostart"   # jn.autostart_off_file: also before the configuration exists
+
+    def start_with_computer(self) -> bool:
+        """The choice: start the agent with the computer (default), or leave it stopped until Connect."""
+        return not self.autostart_off_file().exists()
+
+    def set_start_with_computer(self, on: bool) -> None:
+        if on:
+            self.autostart_off_file().unlink(missing_ok=True)
+        else:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            self.autostart_off_file().write_text("Not started with the computer: written by the fleet node window "
+                                                 "(Start with this computer) or jarvis_node_cli.py autostart off.\n")
+
     def jobs(self) -> dict:
         """The Jobs page: the jobs this server runs now, and those waiting in the queues it offers (the first
         free server offering a queue takes its next job: this one or another). From the hub's Redis: the
@@ -765,6 +790,7 @@ class Controller:
         out["leaving"] = jn.drain_file(config).exists()   # asked to leave once its jobs are done
         out["left"] = jn.left_file(config).exists()       # left: not started again until Connect
         out["autostart"] = self.autostart()
+        out["start_with_computer"] = self.start_with_computer()
         out["cpu"] = self.cpu_ceiling()
         if config.tunnel:
             port = int(config.tunnel["redis_port"])
@@ -1798,6 +1824,10 @@ class App:
         actions.outer.pack_configure(fill="y")
         self.join_btn = ttk.Button(actions, text="Join a hub with a join code\u2026", command=self.join_dialog)
         self.join_btn.pack(fill="x")
+        self.boot_var = self.tk.BooleanVar(value=self.c.start_with_computer())
+        ttk.Checkbutton(actions, text="Start with this computer", variable=self.boot_var,
+                        command=self.toggle_start_with_computer).pack(anchor="w", pady=(8, 0))
+        self.hint(actions, "Off: after a restart this server stays stopped until Connect.", wrap=230)
         ttk.Button(actions, text="Check tunnel, hub and engines", command=self.check).pack(fill="x", pady=6)
         ttk.Button(actions, text="Open the log", command=self.go("log")).pack(fill="x")
 
@@ -2291,8 +2321,9 @@ class App:
             self.headline.config(text=f"● {s['name']}: leaving, {busy} job(s) to finish, no new one",
                                  style="HeadWarn.TLabel")
         elif s.get("left") and not running:
-            self.headline.config(text=f"○ {s['name']}: left the fleet (Connect to join again)",
-                                 style="HeadBad.TLabel")
+            self.headline.config(text=f"○ {s['name']}: " + ("stopped, not started with this computer (Connect)"
+                                 if not s.get("start_with_computer", True) else
+                                 "left the fleet (Connect to join again)"), style="HeadBad.TLabel")
         elif online and node.get("units") and all(str(u.get("status") or "").startswith("failed")
                                                   for u in node["units"].values()):
             self.headline.config(text=f"● {s['name']}: connected, but nothing can run here (see Overview)",
@@ -2313,9 +2344,9 @@ class App:
         f["name"].config(text=f"{s['name']}  (workers: {node.get('mode') or s.get('mode')})")
         f["hub"].config(text=s.get("hub", ""))
         f["agent"].config(text=f"running (pid {s['agent_pid']})" if running else "not running")
-        auto = s.get("autostart")
-        f["autostart"].config(text={True: "on (starts at log-on, restarted every 5 minutes)",
-                                    False: "off", None: "unknown"}[auto])
+        f["autostart"].config(text=autostart_text(s.get("autostart"), s.get("start_with_computer", True)))
+        if hasattr(self, "boot_var") and self.boot_var.get() != s.get("start_with_computer", True):
+            self.boot_var.set(s.get("start_with_computer", True))
         f["tunnel"].config(text=s.get("tunnel", "none (hub machine)"))
         f["redis"].config(text=s.get("redis", "?"))
         local, hub = s.get("local_version"), hub_state.get("version")
@@ -2344,6 +2375,18 @@ class App:
         self.online = bool(node)
         self.units = {label.split(":")[0]: unit for label, unit in units.items()}
         self.update_overview()
+
+    def toggle_start_with_computer(self):
+        on = self.boot_var.get()
+        try:
+            self.c.set_start_with_computer(on)
+        except OSError as e:
+            self.boot_var.set(not on)
+            self.say(f"Not changed: {e}")
+            return
+        self.say("Starts with this computer" if on else
+                 "Not started with this computer any more: after a restart, Connect to work for the hub")
+        self.refresh()
 
     def connect(self):
         if not self.c.config_path():

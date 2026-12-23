@@ -1618,6 +1618,47 @@ def left_file(config: Config) -> Path:
     return config.state_dir / "left"
 
 
+def autostart_off_file(config: Config) -> Path:
+    """Not started with the computer (the window's 'Start with this computer' unticked): after a reboot it
+    stays stopped until started by hand. Crashes are still restarted until then."""
+    return config.state_dir / "no-autostart"
+
+
+def started_file(config: Config) -> Path:
+    """Touched at each start of the agent: the first start since the computer started finds it older."""
+    return config.state_dir / "run" / "started"
+
+
+def boot_time() -> float | None:
+    """When the computer started (epoch seconds); None when unknown (then autostart cannot be turned off)."""
+    try:
+        if WINDOWS:
+            import ctypes
+            ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_uint64
+            return time.time() - ctypes.windll.kernel32.GetTickCount64() / 1000
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def held_at_boot(config: Config) -> bool:
+    """A start the computer made (cron, the scheduled task, the service at boot) while autostart is off: the
+    agent's first start since the computer started. It is not started and is marked as left, so it waits
+    for Connect / start. Every start, held or not, is recorded (started_file)."""
+    started, boot = started_file(config), boot_time()
+    first = boot is not None and (not started.exists() or started.stat().st_mtime < boot)
+    started.parent.mkdir(parents=True, exist_ok=True)
+    started.touch()   # the next start since the computer started (Connect, a crash) is not held
+    if first and autostart_off_file(config).exists():
+        left_file(config).touch()
+        print(f"autostart off ({autostart_off_file(config)}): not started with the computer; start it by hand")
+        return True
+    return False
+
+
 def command_ensure(config: Config, config_path: Path, rejoin: bool = False) -> int:
     if rejoin:   # started by hand (start, Connect): joins again after a leave
         left_file(config).unlink(missing_ok=True)
@@ -1630,6 +1671,10 @@ def command_ensure(config: Config, config_path: Path, rejoin: bool = False) -> i
         return 0
     if node_service_for(config_path):   # an old cron entry: systemd starts it (or it left the fleet)
         print(f"started by {NODE_UNIT.name}, not here")
+        return 0
+    if rejoin:
+        started_file(config).touch()
+    elif held_at_boot(config):
         return 0
     rotate_logs(config.state_dir / "logs", config.log_max_mb)
     python = sys.executable
@@ -2041,9 +2086,11 @@ def main() -> int:
         if pidfile.exists() and int(pidfile.read_text() or 0) != os.getpid() and pid_alive(int(pidfile.read_text()), "jarvis_node.py"):
             print("an agent already runs for this state_dir", file=sys.stderr)
             return 1
-        pidfile.write_text(str(os.getpid()))
         if os.getenv("INVOCATION_ID"):   # started by systemd: no ensure to rotate the logs first
+            if held_at_boot(config):     # at boot with autostart off (exit 0: no restart)
+                return 0
             rotate_logs(config.state_dir / "logs", config.log_max_mb)
+        pidfile.write_text(str(os.getpid()))
         if WINDOWS:   # Ctrl-C stops it (stop_process), whoever started it
             import ctypes
             ctypes.windll.kernel32.SetConsoleCtrlHandler(None, 0)

@@ -904,3 +904,17 @@ def test_cli_status_says_what_the_hub_does_not_get(gui, cli, state, capsys, monk
     out = capsys.readouterr().out
     assert "nothing can run here" in out and "NOT OFFERED, workers need Python 3.11" in out
     assert "gemma4:e4b" not in out and "the hub sends no job here" in out
+
+
+def test_start_with_this_computer_toggle(gui, cli, state, capsys):
+    c = gui.Controller(str(state))
+    assert c.start_with_computer() and c.status()["start_with_computer"] is True
+    c.set_start_with_computer(False)
+    assert (state / "no-autostart").exists() and c.status()["start_with_computer"] is False
+    assert gui.autostart_text(True, False).startswith("off: after a restart")
+    assert gui.autostart_text(False, True) == "on from the next Connect (nothing starts it now)"
+    run = lambda *a: cli.main(["--state-dir", str(state), *a])  # noqa: E731
+    assert run("autostart") == 0 and "Not started with this computer" in capsys.readouterr().out
+    assert run("autostart", "on") == 0 and "Starts with this computer" in capsys.readouterr().out
+    assert c.start_with_computer() and not (state / "no-autostart").exists()
+    assert c.autostart_off_file().name == gui.jn.autostart_off_file(c.config()).name   # the agent's file

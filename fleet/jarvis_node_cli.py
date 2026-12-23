@@ -141,7 +141,7 @@ def cmd_status(c, args) -> int:
                 (f"; outside it: {', '.join(cpu['outside'])}" if cpu["outside"] else ""))
     for label, value in (("Hub", s.get("hub")), ("Workers", node.get("mode") or s.get("mode")),
                          ("Agent", f"running (pid {s['agent_pid']})" if running else "not running"),
-                         ("Autostart", {True: "on", False: "off", None: "unknown"}[s.get("autostart")]),
+                         ("Autostart", g.autostart_text(s.get("autostart"), s.get("start_with_computer", True))),
                          ("Tunnel", s.get("tunnel", "none (hub machine)")), ("Hub Redis", s.get("redis", "?")),
                          ("Versions", version), ("CPU ceiling", cpu_text), ("Configuration", s.get("config"))):
         print(f"  {label + ':':15}{value}")
@@ -231,6 +231,15 @@ def cmd_fleet(c, args) -> int:
         print(f"\nThis server ({result['me']}) is not among them: connect.")
     else:
         print("\n* this server")
+    return 0
+
+
+def cmd_autostart(c, args) -> int:
+    if args.state:
+        c.set_start_with_computer(args.state == "on")
+    on = c.start_with_computer()
+    print("Starts with this computer" if on else "Not started with this computer: after a restart it stays "
+          "stopped until connect")
     return 0
 
 
@@ -739,6 +748,8 @@ def parser() -> argparse.ArgumentParser:
     add("jobs", cmd_jobs, "the jobs running here and those waiting").add_argument(
         "--watch", action="store_true", help=f"refresh every {g.REFRESH_MS // 1000} s (Ctrl+C stops)")
     add("fleet", cmd_fleet, "the servers connected to the same hub, this one included")
+    add("autostart", cmd_autostart, "start with this computer, or stay stopped after a restart until connect"
+        ).add_argument("state", nargs="?", choices=["on", "off"], help="leave out: show it")
     add("connect", cmd_connect, "start working for the hub (and at log-on)")
     add("disconnect", cmd_disconnect, "leave the fleet: running jobs finish first")
     s = add("drain", cmd_drain, "no new job; leave once the running ones are done (no time limit)")
