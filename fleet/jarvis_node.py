@@ -492,7 +492,7 @@ def load_templates(root: Path) -> dict:
     for folder in (root / "jarvis" / "workflows", root / "workflows"):
         for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
             try:
-                found[path.stem] = json.loads(path.read_text())
+                found[path.stem] = json.loads(path.read_text(encoding="utf-8"))  # Windows: not the ANSI page
             except (OSError, ValueError):
                 pass
     return found
