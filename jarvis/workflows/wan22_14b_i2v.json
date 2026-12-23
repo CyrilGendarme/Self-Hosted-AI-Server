@@ -1,0 +1,51 @@
+{
+  "meta": {
+    "description": "Wan 2.2 I2V A14B with the lightx2v 4-step LoRAs: reference_1 (an image, e.g. a video profile's character) animated, better motion and faces than wan22_5b. Two experts: high noise (layout, motion) for the first steps, low noise (detail) for the rest. MP4, 16 fps (33 frames = 2 s). Tiled decode. Core ComfyUI nodes only. Models: scripts/download-comfy-models.sh wan22_14b (~31 GB)",
+    "kind": "video_generate",
+    "required": ["prompt", "reference_1"],
+    "defaults": {
+      "unet_high": "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+      "unet_low": "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+      "lora_high": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+      "lora_low": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+      "lora_strength": 1.0,
+      "clip": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+      "vae": "wan_2.1_vae.safetensors",
+      "negative_prompt": "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
+      "width": 480, "height": 832, "frames": 33, "fps": 16,
+      "steps": 4, "switch_step": 2, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "shift": 5.0,
+      "seed": -1,
+      "reference_1": null
+    }
+  },
+  "workflow": {
+    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{unet_high}}", "weight_dtype": "default"}},
+    "2": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{unet_low}}", "weight_dtype": "default"}},
+    "3": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "{{lora_high}}", "strength_model": "{{lora_strength}}"}},
+    "4": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["2", 0], "lora_name": "{{lora_low}}", "strength_model": "{{lora_strength}}"}},
+    "5": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["3", 0], "shift": "{{shift}}"}},
+    "6": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["4", 0], "shift": "{{shift}}"}},
+    "7": {"class_type": "CLIPLoader", "inputs": {"clip_name": "{{clip}}", "type": "wan", "device": "default"}},
+    "8": {"class_type": "VAELoader", "inputs": {"vae_name": "{{vae}}"}},
+    "20": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{prompt}}", "clip": ["7", 0]}},
+    "21": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{negative_prompt}}", "clip": ["7", 0]}},
+    "10": {"class_type": "LoadImage", "inputs": {"image": "{{reference_1}}"}},
+    "22": {"class_type": "WanImageToVideo", "inputs": {
+      "positive": ["20", 0], "negative": ["21", 0], "vae": ["8", 0], "start_image": ["10", 0],
+      "width": "{{width}}", "height": "{{height}}", "length": "{{frames}}", "batch_size": 1}},
+    "23": {"class_type": "KSamplerAdvanced", "inputs": {
+      "model": ["5", 0], "positive": ["22", 0], "negative": ["22", 1], "latent_image": ["22", 2],
+      "add_noise": "enable", "noise_seed": "{{seed}}", "steps": "{{steps}}", "cfg": "{{cfg}}",
+      "sampler_name": "{{sampler}}", "scheduler": "{{scheduler}}",
+      "start_at_step": 0, "end_at_step": "{{switch_step}}", "return_with_leftover_noise": "enable"}},
+    "24": {"class_type": "KSamplerAdvanced", "inputs": {
+      "model": ["6", 0], "positive": ["22", 0], "negative": ["22", 1], "latent_image": ["23", 0],
+      "add_noise": "disable", "noise_seed": "{{seed}}", "steps": "{{steps}}", "cfg": "{{cfg}}",
+      "sampler_name": "{{sampler}}", "scheduler": "{{scheduler}}",
+      "start_at_step": "{{switch_step}}", "end_at_step": 10000, "return_with_leftover_noise": "disable"}},
+    "9": {"class_type": "VAEDecodeTiled", "inputs": {
+      "samples": ["24", 0], "vae": ["8", 0], "tile_size": 512, "overlap": 64, "temporal_size": 32, "temporal_overlap": 8}},
+    "11": {"class_type": "CreateVideo", "inputs": {"images": ["9", 0], "fps": "{{fps}}"}},
+    "12": {"class_type": "SaveVideo", "inputs": {"video": ["11", 0], "filename_prefix": "jarvis/video", "format": "mp4"}}
+  }
+}

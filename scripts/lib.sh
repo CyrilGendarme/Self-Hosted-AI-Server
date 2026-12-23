@@ -105,6 +105,110 @@ ace15_files() {
   done
 }
 
+# Wan 2.2 TI2V 5B: URL, path under ComfyUI's models folder, SHA-256
+wan22_files() {
+  local f
+  for f in UNET TE VAE; do
+    local file="WAN22_${f}_FILE" sum="WAN22_${f}_SHA256"
+    printf '%s %s %s\n' "https://huggingface.co/$WAN22_REPO/resolve/$WAN22_REVISION/${!file}" "${!file#split_files/}" "${!sum}"
+  done
+}
+
+wan22_14b_files() {  # the A14B image-to-video files, and the text encoder they share with the 5B
+  local f
+  for f in WAN22_14B_HIGH WAN22_14B_LOW WAN22_14B_LORA_HIGH WAN22_14B_LORA_LOW WAN22_14B_VAE WAN22_TE; do
+    local file="${f}_FILE" sum="${f}_SHA256"
+    printf '%s %s %s\n' "https://huggingface.co/$WAN22_REPO/resolve/$WAN22_REVISION/${!file}" "${!file#split_files/}" "${!sum}"
+  done
+}
+
+# --- CPU ceiling ----------------------------------------------------------------------------
+# Every JARVIS process (ComfyUI, Ollama, the containers, the fleet agent's workers) runs in one systemd
+# slice whose CPU quota is JARVIS_CPU_PERCENT (default 90) % of all the cores together: the machine
+# keeps headroom, whatever runs at once.
+JARVIS_SLICE=jarvis.slice
+jarvis_slice_install() {  # needs sudo; nothing without systemd
+  command -v systemctl >/dev/null && [ -d /run/systemd/system ] || return 0
+  local pct="${JARVIS_CPU_PERCENT:-90}" quota
+  quota=$(( $(nproc) * pct ))
+  info "CPU ceiling: $JARVIS_SLICE at $pct % of $(nproc) cores (CPUQuota=${quota}%, sudo)"
+  printf '[Unit]\nDescription=JARVIS: every engine and worker, at most %s %% of the CPU\n\n[Slice]\nCPUQuota=%s%%\n' \
+    "$pct" "$quota" | sudo tee "/etc/systemd/system/$JARVIS_SLICE" >/dev/null
+  sudo systemctl daemon-reload
+  sudo systemctl set-property --runtime "$JARVIS_SLICE" CPUQuota="${quota}%" 2>/dev/null || true
+}
+# The fleet node's agent as a system service in the slice: its workers (process mode) inherit it, so
+# chat, speech, transcription and cloning share the ceiling with ComfyUI and Ollama. Replaces the cron
+# entry. $STATE/left (scripts/fleet-worker.sh leave) keeps it from starting at boot.
+JARVIS_NODE_UNIT=jarvis-node.service
+jarvis_systemd() { command -v systemctl >/dev/null && [ -d /run/systemd/system ]; }
+jarvis_node_service_install() {  # config agent [stop timeout s]; needs sudo
+  jarvis_systemd || return 1
+  local config="$1" agent="$2" timeout="${3:-1800}" state python
+  state="$(dirname "$config")"
+  python="$(command -v python3)"
+  mkdir -p "$state/logs"
+  jarvis_slice_install
+  info "Agent: system service $JARVIS_NODE_UNIT in $JARVIS_SLICE (sudo)"
+  sudo tee "/etc/systemd/system/$JARVIS_NODE_UNIT" >/dev/null <<UNIT
+[Unit]
+Description=JARVIS fleet node: the agent and its workers, in $JARVIS_SLICE (CPU ceiling)
+After=network-online.target docker.service
+Wants=network-online.target
+ConditionPathExists=!$state/left
+
+[Service]
+User=$(id -un)
+Environment=HOME=$HOME PYTHONUNBUFFERED=1
+WorkingDirectory=$state
+Slice=$JARVIS_SLICE
+ExecStart=$python $agent run -c $config
+StandardOutput=append:$state/logs/agent.log
+StandardError=append:$state/logs/agent.log
+# SIGTERM to the agent: its workers finish their jobs, then it exits; what is left is killed after
+KillMode=mixed
+TimeoutStopSec=$((timeout + 300))
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  jarvis_polkit_install
+  sudo systemctl daemon-reload
+  sudo systemctl enable "$JARVIS_NODE_UNIT" >/dev/null 2>&1
+}
+# The service runs this configuration (a second node on the machine, --state-dir: cron instead)
+jarvis_node_service_for() {
+  jarvis_systemd && grep -qF -- "-c $1" "/etc/systemd/system/$JARVIS_NODE_UNIT" 2>/dev/null
+}
+# The user may start, stop and restart the agent and ComfyUI without sudo (the window's Connect, a hung
+# ComfyUI); nothing else
+jarvis_polkit_install() {
+  [ -d /etc/polkit-1/rules.d ] || { warn "polkit not found: start and stop $JARVIS_NODE_UNIT with sudo"; return 0; }
+  sudo tee /etc/polkit-1/rules.d/50-jarvis.rules >/dev/null <<RULES
+// JARVIS: $(id -un) may start, stop and restart the fleet node agent and ComfyUI without sudo
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "$(id -un)" &&
+        ["$JARVIS_NODE_UNIT", "jarvis-comfyui.service"].indexOf(action.lookup("unit")) >= 0 &&
+        ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0) {
+        return polkit.Result.YES;
+    }
+});
+RULES
+}
+# A service that already exists (ComfyUI, native Ollama) moved into the slice: a drop-in, then a restart
+jarvis_slice_move_service() {  # unit
+  jarvis_systemd && systemctl cat "$1" >/dev/null 2>&1 || return 0
+  sudo mkdir -p "/etc/systemd/system/$1.d"
+  printf '[Service]\nSlice=%s\n' "$JARVIS_SLICE" | sudo tee "/etc/systemd/system/$1.d/slice.conf" >/dev/null
+  sudo systemctl daemon-reload
+  sudo systemctl restart "$1" && info "$1: now in $JARVIS_SLICE"
+}
+
+# The slice for containers (compose cgroup_parent, docker run --cgroup-parent): empty without systemd
+jarvis_slice_name() { command -v systemctl >/dev/null && [ -d /run/systemd/system ] && echo "$JARVIS_SLICE" || true; }
+
 # --- Intel GPU driver in user space (see versions.env) --------------------------------------
 INTEL_RUNTIME_DIR="$ENGINES_DIR/intel-gpu-runtime"
 

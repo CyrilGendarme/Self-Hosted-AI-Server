@@ -21,6 +21,8 @@ Options:
   -Storyboard                 also Qwen-Image 2.1 Turbo (~17 GB; same character from scene to scene,
                               transparent images, /api/v1/storyboards); implies -Video
   -Music                      also ACE-Step 1.5 Turbo (~10 GB; background music and songs, /api/v1/music)
+  -VideoWan                   also Wan 2.2 TI2V 5B (~18 GB; video from text, or a video profile's character
+                              animated; a GPU with 8 GB or more)
   -NoModels                   don't download the SD 1.5 checkpoint (~2 GB)
   -NoService                  don't start ComfyUI at each logon (scheduled task)
   -Voice NAME[,NAME]          Piper voices (default en_US-lessac-medium); -NoVoice
@@ -44,6 +46,7 @@ param(
     [switch]$Video,
     [switch]$Storyboard,
     [switch]$Music,
+    [switch]$VideoWan,
     [switch]$NoModels,
     [switch]$NoService,
     [string[]]$Voice = @(),
@@ -225,6 +228,7 @@ if ($comfy) {
     if (Test-Path (Join-Path "$ComfyDir\models" ($V.QWEN21_UNET_FILE -replace "/", "\"))) { $Storyboard = [switch]$true }  # re-run: keep it
     if ($Storyboard) { $Video = [switch]$true }
     if (Test-Path (Join-Path "$ComfyDir\models" (($V.ACE15_UNET_FILE -replace "^split_files/", "") -replace "/", "\"))) { $Music = [switch]$true }
+    if (Test-Path (Join-Path "$ComfyDir\models" (($V.WAN22_UNET_FILE -replace "^split_files/", "") -replace "/", "\"))) { $VideoWan = [switch]$true }
     $installed = (Test-Path "$ComfyDir\venv\Scripts\python.exe") -and (Test-Path $gpuFile) -and ((Get-Content $gpuFile).Trim() -eq $Gpu) -and
                  (Test-Path $commitFile) -and ((Get-Content $commitFile).Trim() -eq $V.COMFYUI_COMMIT) -and
                  (-not $Video -or (Test-Path "$ComfyDir\custom_nodes\ComfyUI-AnimateDiff-Evolved"))
@@ -233,6 +237,7 @@ if ($comfy) {
     if (-not $NoModels) {
         $models = @("sd15"); if ($Video) { $models += "animatediff" }; if ($Storyboard) { $models += "qwen21" }
         if ($Music) { $models += "ace15" }
+        if ($VideoWan) { $models += "wan22" }
         & "$S\download-comfy-models.ps1" $models
     }
 } else { Info "Skipped" }

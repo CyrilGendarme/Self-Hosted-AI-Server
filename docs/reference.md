@@ -211,6 +211,30 @@ Docker Desktop on Linux (no `docker0`): the installer detects it and uses `127.0
 on a Windows machine whose Docker is Docker Desktop: use `install.ps1`, or `install.sh` with
 `OLLAMA_LISTEN=127.0.0.1 COMFYUI_LISTEN=127.0.0.1`.
 
+### CPU ceiling
+
+On Linux with systemd, everything JARVIS runs for its jobs shares one systemd slice, `jarvis.slice`,
+whose CPU quota is `JARVIS_CPU_PERCENT` (default 90) % of all the cores together. Whatever runs at
+once, the machine keeps the rest. Inside it:
+
+- ComfyUI and Ollama: their services, or the `jarvis-ollama` container;
+- the hub's containers (`JARVIS_CGROUP_PARENT` in `.env`);
+- a fleet node's agent, run as the system service `jarvis-node` instead of cron, with all its workers:
+  chat, text to speech, speech to text, voice cloning, and the Docker-mode worker containers.
+
+`install.sh` and `scripts/fleet-worker.sh install` set it up with sudo. On a machine set up before:
+`scripts/fleet-worker.sh limit-cpu`, once, in a terminal. It creates the slice, restarts ComfyUI and
+Ollama inside it, moves the agent from cron to its service (running jobs finish first) and adds a
+polkit rule: the user may start, stop and restart `jarvis-node` and `jarvis-comfyui` without sudo (the
+node window's Connect, a hung ComfyUI), nothing else. `scripts/fleet-worker.sh leave` stops the service
+and keeps it from starting at boot; `start` starts it again.
+
+The node window shows the ceiling on its Overview, with what runs outside it. Its own downloads (model
+packs, voices) cannot join the slice (only root puts a process there): they run at most at 90 % of one
+core, at the lowest CPU and disk priority. Another ceiling: `JARVIS_CPU_PERCENT=80`, then `limit-cpu`
+(or `install.sh`) again. Check: `systemctl show jarvis.slice -p CPUQuotaPerSecUSec` and
+`systemd-cgls -u jarvis.slice`. Windows and macOS: no ceiling yet.
+
 ### GPUs
 
 `scripts/check-system.(sh|ps1)` prints the CPU, RAM, disk and GPUs and the suggested `--gpu` /
@@ -251,6 +275,8 @@ power; Arc 140T integrated GPU; 62 GB RAM), through the API:
 | Music ACE-Step 1.5, 30 s track, with planning (default) | 310 s (first run) | 30 s (first run, model loading included) |
 | Music ACE-Step 1.5, 30 s track, `"audio_codes": false` | 118 s (first run) | - |
 | Music ACE-Step 1.5, 60 s track, with planning / without | not run | 32 s / 8 s |
+| Short video, 10 s 1080x1920 (5 Wan clips at 480x832, 20 steps, music, voice-over) | not run | 21.7-22.5 min (2 runs) |
+| Video Wan 2.2 5B, 49 frames 832x480 (2 s), 20 steps, from an image | not run | 296 s (first run, model loading included; sampling 205 s, tiled decode about 45 s) |
 | Chat `qwen3:4b-instruct`, short answer | 2-6 s; 1-3 s with 8 threads | - |
 | Text `gemma4:e4b`, 70-160 words, 6 threads | 9-17 tok/s (load 7-13 s) | - |
 | Text `gemma4:26b`, 80-180 words, 6 threads | 8-12 tok/s (load 22 s) | - |
@@ -379,8 +405,9 @@ Every generation request takes an optional `profile` (see [Profiles and feedback
 | `POST /api/v1/images/generate` | text to image → job. `prompt`, `negative_prompt`, `width`, `height`, `steps`, `cfg`, `seed`, `checkpoint`, `template`, `params` |
 | `POST /api/v1/images/edit` | multipart: `image` + `prompt`, `denoise` (0-1)… → job |
 | `POST /api/v1/storyboards` | `{"profile", "scenes": [...], "seed", "width", "height", "seconds_per_scene", "fps", "background"}` → job: `scene_NN.png` + `storyboard.mp4` (see [Storyboards](#storyboards)) |
-| `POST /api/v1/profiles/{ref}/references` · `DELETE .../references/{name}` | multipart: `name` + `file` (or `from_file`: a job file key) → the profile's reference images (up to 4) |
-| `POST /api/v1/videos/generate` | text to video (AnimateDiff) → job. `frames`, `fps`, `template` (choose `animatediff_txt2vid_1080p` for an upscaled 1920x1080 file)… |
+| `POST /api/v1/profiles/{ref}/references` · `DELETE .../references/{name}` | multipart: `name` + `file` (or `from_file`: a job file key); voices also `language`, `consent=true` → the profile's references: images (image: up to 4; video: 1), a track (music), voices (tts: up to 8). See [Profiles with references](#profiles-with-references-same-look-sound-or-characters) |
+| `POST /api/v1/videos/short` | a vertical short (1080x1920): 2 s Wan 2.2 clips chained from the profile's character, a voice-over of `script` (its own speech job), background music → one job. See [Short videos](#short-videos-tiktok-format) |
+| `POST /api/v1/videos/generate` | text to video (AnimateDiff, or Wan 2.2 with `"template": "wan22_5b"`) → job. `frames`, `fps`, `width`, `height`, `template` (choose `animatediff_txt2vid_1080p` for an upscaled 1920x1080 file)… A video profile with a reference image: Wan 2.2 animates it |
 | `POST /api/v1/music/generate` | music (ACE-Step 1.5) → job: MP3. `prompt` (style), `lyrics` (empty: instrumental), `language`, `duration` (5-600 s, default 60), `bpm`, `key` (`"A minor"`), `time_signature` (2, 3, 4, 6), `audio_codes`, `steps`, `seed` (see [Music](#music)) |
 | `GET /api/v1/workflows` | ComfyUI templates and their parameters |
 | `POST /api/v1/audio/transcribe` | multipart: `file` (+ `language`, `task`=transcribe/translate, `model` such as `large-v3`, `word_timestamps`) → job: text, segments, `.txt`, `.srt` |
@@ -429,9 +456,10 @@ key by key).
 | `engine` | used by | `model` is | `settings` |
 |---|---|---|---|
 | `llm` | `/chat` | Ollama model | `system`, `options`, `think` |
-| `image` | `/images/generate`, `/images/edit` | ComfyUI checkpoint | `template`, `edit_template`, `params` |
-| `video` | `/videos/generate` | ComfyUI checkpoint | `template`, `params` |
-| `tts` | `/audio/synthesize` | Piper voice | `length_scale`, `speaker_id` |
+| `image` | `/images/generate`, `/images/edit` | ComfyUI checkpoint | `template`, `edit_template`, `prompt_template`, `params` |
+| `video` | `/videos/generate` | ComfyUI checkpoint | `template`, `prompt_template`, `params` |
+| `music` | `/music/generate` | (not used) | `template`, `prompt_template`, `params` |
+| `tts` | `/audio/synthesize` | Piper voice | `language`, `length_scale`, `speaker_id` |
 | `stt` | `/audio/transcribe` | Whisper size | `language`, `task`, `word_timestamps` |
 
 Names are unique per engine. A profile belongs to the key that created it; admin keys see and
@@ -462,6 +490,54 @@ not close the feedback on earlier tasks. `GET /api/v1/profiles/{name}` shows the
 `GET /api/v1/feedback?profile=brief&format=jsonl` exports the samples (input, output, ok) for
 training, one JSON object per line; it still works with the id of a deleted profile.
 
+### Profiles with references: same look, sound or characters
+
+Files uploaded to a profile that every generation with it keeps. No training: the model gets them
+with each request (reference conditioning), so the result follows them closely but not exactly.
+
+| `engine` | References | Every request with the profile | Model |
+|---|---|---|---|
+| `image` | up to 4 images: characters, objects, style | keeps them (`qwen21` templates) | Qwen-Image 2.1 |
+| `video` | 1 image: the character or scene | the video starts from it and animates it (`wan22_5b`, chosen by default) | Wan 2.2 TI2V 5B |
+| `music` | 1 track (MP3, WAV, FLAC, OGG) | takes its sound: timbre, instruments (planning off by default, ComfyUI's advice) | ACE-Step 1.5 |
+| `tts` | up to 8 voices (WAV, 3 to 30 s, one person; `language`, `consent=true`) | spoken by cloning: no voice named = the first; `clone:<name>` = another (a dialogue between characters with `lines`) | Chatterbox Multilingual |
+
+```bash
+# a speech profile with two characters, then a dialogue
+curl -X POST .../api/v1/profiles -H "$H" -H 'Content-Type: application/json' -d '{"name": "fox-story", "engine": "tts"}'
+curl -X POST .../api/v1/profiles/fox-story/references -H "$H" -F name=narrator -F file=@narrator.wav -F language=fr -F consent=true
+curl -X POST .../api/v1/profiles/fox-story/references -H "$H" -F name=fox -F file=@fox.wav -F language=fr -F consent=true
+curl -X POST .../api/v1/audio/synthesize -H "$H" -H 'Content-Type: application/json' -d '{"profile": "fox-story",
+  "lines": [{"voice": "clone:narrator", "text": "Il était une fois un renard."}, {"voice": "clone:fox", "text": "Bonjour !"}]}'
+
+# a video profile: the fox of an image job, animated
+curl -X POST .../api/v1/profiles -H "$H" -H 'Content-Type: application/json' -d '{"name": "fox-video", "engine": "video",
+  "settings": {"prompt_template": "{prompt}. Flat 2D cartoon animation"}}'
+curl -X POST .../api/v1/profiles/fox-video/references -H "$H" -F name=fox -F from_file=jobs/<job id>/<file>.png
+curl -X POST .../api/v1/videos/generate -H "$H" -H 'Content-Type: application/json' -d '{"profile": "fox-video", "prompt": "the fox waves"}'
+
+# a music profile: the sound of your theme
+curl -X POST .../api/v1/profiles -H "$H" -H 'Content-Type: application/json' -d '{"name": "brand-sound", "engine": "music"}'
+curl -X POST .../api/v1/profiles/brand-sound/references -H "$H" -F name=theme -F file=@theme.mp3
+curl -X POST .../api/v1/music/generate -H "$H" -H 'Content-Type: application/json' -d '{"profile": "brand-sound", "prompt": "calm intro"}'
+```
+
+- **Rights.** Clone only voices you have permission for (the API asks `consent=true`), and give
+  as references only images, tracks and likenesses you may use.
+- **Measured** with a 30 s ACE-Step track as reference (same seed, style "background music"): the
+  output's average spectrum moved from 0.86 to 0.38 (root-mean-square distance of log band energies)
+  from the reference's; a rough measure, not a listening test.
+- **Video on the Arc 140T iGPU:** a 2 s clip at 832x480 takes about 5 min (measured once, model
+  loading included). It needs about 20 GB of free RAM while the models load (9.5 GB model, 6.4 GB
+  text encoder): the iGPU shares system memory. The template decodes in tiles: decoding the whole
+  clip at once (832x480, 49 frames) hung for hours on this iGPU, while 480x288 worked. ComfyUI says
+  the model fits 8 GB of GPU memory with offloading; not measured here on a dedicated GPU.
+- **Training** (a LoRA per profile, a closer match) is not built: it needs an NVIDIA GPU with 16 GB
+  or more (ACE-Step's LoRA tutorial) and about an hour per profile.
+- `POST /api/v1/profiles/{ref}/references` (multipart `name` + `file` or `from_file`; voices also
+  `language` and `consent`), `DELETE .../references/{name}`; `GET /api/v1/profiles/{ref}` lists them.
+  Same name: replaced.
+
 ### Storyboards
 
 Cartoon scenes with the same character from one image to the next, joined into an MP4 slideshow.
@@ -489,6 +565,76 @@ anything else. Templates: `qwen21` (generate) and `qwen21_edit` (edit), up to 4 
 
 Measured on the Intel Arc 140T iGPU: about 2 min per 1024x768 scene, 6 scenes + MP4 in 12 min;
 the character kept its design, colours and proportions in all 6 scenes of the test.
+
+### Short videos (TikTok format)
+
+`POST /api/v1/videos/short`: a vertical MP4 (1080x1920 by default) from a character, a script and
+a length, in one job. Needs `--video-wan`; music needs `--music` too (without it, the video comes
+without music and `result.music_skipped` says why).
+
+```bash
+curl -X POST .../api/v1/videos/short -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d '{
+  "profile": "fox-video", "voice_profile": "fox-voice",
+  "prompt": "the fox character talks to the camera, flat 2D cartoon",
+  "scenes": ["the fox waves hello", "the fox yawns", "the fox laughs"],
+  "script": "Hi! Here are three tips for a good night's sleep.", "seconds": 15,
+  "music_prompt": "light ukulele background music, happy"}'
+```
+
+How it is made:
+
+1. **Voice-over**: `script` becomes a speech job of its own (`result.voice_job`), with the voice of
+   `voice`, or of the `voice_profile` (its first character), as `/audio/synthesize` would. The video
+   waits for it: the voice's length can make the video longer than `seconds` (up to 300 s).
+2. **Clips**: 2 s clips of Wan 2.2 (49 frames at 24 fps, generated at 480x832). The first starts from
+   the video profile's character image (or from the text alone); each next one starts from the last
+   frame of the one before, which keeps the character and the scene. `scenes` are spread over the
+   clips in order; the profile's `prompt_template` is applied to each. Clip n uses `seed + n`.
+   **Shots**: chained clips drift. In our test, colours were oversaturated and details distorted by the
+   3rd and 4th chained clip. So every `shot_clips` clips (default 2, a cut every 4 s), and at each new
+   scene, a new shot starts again from the character image (without one: from the first frame of the
+   first clip). `shot_clips: 0` gives one continuous shot.
+3. **Size**: each clip is scaled to `output_width` x `output_height` (Lanczos, cropped to fit). This is
+   an upscale: softer than native 1080x1920.
+4. **Music**: ACE-Step 1.5 on the same ComfyUI, as long as the video, `music_db` (default -14 dB)
+   under the voice. `music_profile` gives its style and reference track.
+5. **Assembly**: the clips are joined without being decoded again, with one soundtrack (music + voice
+   starting after 0.5 s). Result: `result.video`, plus `seconds`, `clips`, `scenes` (prompt and seed
+   of each clip).
+
+Options: `steps` (default 20; fewer is faster, quality untested below 20), `width`/`height`
+(generation size, multiples of 32), `template` (a video template that starts from an image:
+`wan22_5b`). The test UI has a Short video tab.
+
+Character image: it matters most for quality. Wan crops it to the generation size from its centre, so
+use a vertical image with the character in the middle. Without a profile image, give `character` (a
+description): the job draws it first with Qwen-Image 2.1 (`--storyboard` models; about 2 min on the
+Arc iGPU), and the clips start from it. `style` ("simple flat 2D cartoon", "Roblox-style blocky 3D
+avatar, plastic toy look") is added to the character and to every clip. In our tests, clips from an
+SD 1.5 character, or from text alone, had distorted faces (eyes misplaced, extra eyes); clips from a
+clean Qwen-Image character kept a clean face. Two 10 s videos made that way (a flat 2D cartoon fox, a blocky toy avatar) took 20.8 and 19.7 min, with "static camera, full body in frame" in the scenes to stop Wan zooming in.
+
+Image bank: a video profile takes up to 8 images (the character in several poses or scenes, in the
+look you want; Qwen-Image with the character as `reference_1` draws them consistently). Each new shot
+starts from the next one, in turn: the first shot from the first image, and so on. A start frame close
+to the scene's action leaves Wan less to invent, which is where faces and limbs go wrong. A bank of
+videos is not used: Wan 2.2 takes no style video. Learning an aesthetic or a motion style from videos
+means training a LoRA (an NVIDIA GPU with 24 GB or more; not built).
+
+Larger model: `wan22_14b_i2v` (Wan 2.2 I2V A14B, two 14B experts in fp8, the lightx2v 4-step LoRAs;
+`scripts/download-comfy-models.sh wan22_14b`, 31 GB) gives better motion and faces on a dedicated
+GPU (not measured here). `"template": "wan22_14b_i2v"` in the request. On the Arc 140T iGPU it did
+not work: the first step took 1.5 to 2.6 s, the second never finished while the RAM filled up (twice,
+stopped after 35 min).
+
+Size: keep the default 480x832 on an Intel iGPU. At Wan's native 704x1280, the Arc 140T hung before
+sampling (over 20 min, one CPU thread at 100 %) and ComfyUI had to be restarted.
+
+Measured on the Intel Arc 140T iGPU (20 steps, 480x832 → 1080x1920): a 10 s video (5 clips, music,
+an 8.5 s voice-over) in 21.7 and 22.5 min (2 runs): about 4.3 min per clip (the first, model loading included: 4.9 min),
+32 s of music, 2 s to join. So about 2.2 min per second of video.
+
+Limits: motion restarts at each clip boundary (a 2 s rhythm); lips are not synced to the voice.
 
 ### Music
 
@@ -621,6 +767,15 @@ agent (process mode) sharing `qwen3:4b-instruct`:
   `~/.jarvis-node` (key, known_hosts, worker.env, `jarvis_node.toml` with the capabilities
   chosen; `JARVIS_NODE_STATE` for another folder) with `fleet/jarvis_node.py join`, runs
   `check`, adds `ensure` to cron and starts the agent. A code of another hub moves the server.
+- The fleet node app (`packaging/build_node_app.py`, PyInstaller; released by
+  `.github/workflows/node-app.yml` on a `node-v*` tag) is `fleet/jarvis_node_gui.py` with
+  `fleet/jarvis_node.py` bundled. With no `jarvis_node.toml` it opens "Set up this machine": the
+  join code and what to offer, then git (winget or the Linux package manager) if missing, a clone
+  of `JARVIS_REPOSITORY_URL` (default this repository) in `~/.jarvis-node/repository`, and that
+  clone's `fleet-worker install --join-file ... --yes`. On Linux the commands run without a
+  terminal and `SUDO_ASKPASS` points to `~/.jarvis-node/askpass.sh` (the app's `--askpass`
+  window). The app stands in for Python when called as `-c CODE` or `FILE.py`; the agent runs with
+  the node's Python (`process.python`, else `python3`) from its clone.
 - `fleet-gui.sh` / `fleet-gui.ps1` open `fleet/jarvis_node_gui.py` (Tk, standard library): the
   server's state as published (`jarvis:fleet:node:<name>`), Connect / Disconnect (`fleet-worker`
   `start` / `leave`), a join code (`join` with the current capabilities, then those restored
@@ -629,6 +784,10 @@ agent (process mode) sharing `qwen3:4b-instruct`:
   capabilities. A save is checked by the agent's own `Config` before it replaces
   `jarvis_node.toml` (`.bak` kept); the agent restarts itself on the change. `JARVIS_NODE_STATE`
   or `--state-dir` for another folder.
+- `fleet/jarvis_node_cli.py` (the app: `cli`) does what the window does from a terminal, with the
+  window's own controller: the same settings rules (`Controller.capability_spec`, `set_capability`,
+  `set_llm_models`, `set_templates`, `set_speakers`), the same scripts, run in the terminal so sudo
+  asks there. Removing asks first (`-y` without a terminal); `--json` for scripts.
 
 ### The hub
 

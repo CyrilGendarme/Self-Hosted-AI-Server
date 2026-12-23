@@ -36,6 +36,7 @@ Common options (Windows: `-ModelTier`, `-Gpu`, ...; full list: `./install.sh --h
 | `--video` | video generation (AnimateDiff) |
 | `--storyboard` | storyboards (Qwen-Image, 17.3 GB download) |
 | `--music` | music: background tracks and songs (ACE-Step 1.5, 10.0 GB download) |
+| `--video-wan` | video from text, or a profile's character animated (Wan 2.2 5B, 18.1 GB download; a 2 s clip takes about 5 min on an Intel Arc 140T iGPU, with 20 GB of free RAM) |
 | `--voice-languages en,fr` | every English and French Piper voice (about 2.6 GB) |
 | `--no-comfyui` | no images, video or music |
 
@@ -58,6 +59,7 @@ sizes) and Whisper `large-v3` (estimate).
 | Video (ComfyUI) | AnimateDiff: `animatediff_txt2vid`, `animatediff_txt2vid_1080p` | `--video` | very high | high | high | 3.7 GB (SD 1.5 + 1.7 GB) |
 | Images, storyboards (ComfyUI) | Qwen-Image 2.1 Turbo: `qwen21`, `qwen21_edit` | `--storyboard` | very high | very high | very high | 17.3 GB |
 | Music (ComfyUI) | ACE-Step 1.5 Turbo: `ace15_music` | `--music` | high | high | medium | 10.0 GB |
+| Video, character video (ComfyUI) | Wan 2.2 TI2V 5B: `wan22_5b` | `--video-wan` | very high | very high | very high | 18.1 GB |
 | Speech to text | Whisper `small` | default | low | low | low | 0.5 GB |
 | Speech to text | Whisper `large-v3` | first use, or `scripts/download-whisper-model.sh large-v3` | high | medium | low | about 3 GB (estimate) |
 | Text to speech | Piper, one voice | default (`en_US-lessac-medium`) | low | low | low | about 60 MB |
@@ -126,6 +128,17 @@ curl -H "X-API-Key: jv_..." -H "Content-Type: application/json" \
 ```
 Outputs are saved in `data/outputs/jobs/<job id>/`.
 
+**Short videos (TikTok format).** `POST /api/v1/videos/short` turns a character (a video profile), a
+script and a length into a 1080x1920 MP4 with a voice-over and background music. See
+[Short videos](docs/reference.md#short-videos-tiktok-format).
+
+**Profiles that keep a look, a sound or characters.** Upload references to a profile, then name
+the profile in requests: images keep its characters and style (image), videos animate its
+character (video, Wan 2.2), music takes the sound of its track (music), speech speaks in its
+characters' voices (tts, with their consent). No training: the files go with each request.
+See [Profiles with references](docs/reference.md#profiles-with-references-same-look-sound-or-characters);
+the test UI's Profiles tab uploads them.
+
 The API listens on 127.0.0.1 only. To open it to the LAN, see
 [Security and network](docs/reference.md#security-and-network).
 
@@ -188,7 +201,7 @@ scripts/fleet-worker.sh install --join <code> --llm qwen3:14b,qwen3:4b-instruct 
 |---|---|
 | `--llm MODELS` | Ollama models, comma-separated (`default`: the hub's default model); `--llm-max N` at once |
 | `--images sd15,sdxl` | ComfyUI with these image models (generate, edit) |
-| `--video`, `--storyboard`, `--music` | AnimateDiff video; Qwen-Image 2.1 storyboards; ACE-Step 1.5 music |
+| `--video`, `--storyboard`, `--music`, `--video-wan` | AnimateDiff video; Qwen-Image 2.1 storyboards; ACE-Step 1.5 music; Wan 2.2 video |
 | `--tts`, `--voice NAME`, `--voice-languages en,fr` | text to speech (the hub's default voice, plus these) |
 | `--stt` | speech to text |
 | `--gpu cpu\|nvidia\|amd\|intel` | PyTorch build for ComfyUI (default: detected) |
@@ -203,6 +216,22 @@ manager to move it there. The server's name comes with the code.
 | `scripts/fleet-worker.sh status`, `check` | the server's state; tunnel, hub version, engines |
 | `scripts/fleet-worker.sh stop`, `start`, `leave` | leave the fleet for now, join again, leave for good |
 
+**Fleet node app** (Windows and Linux, no Python needed): download it from the
+[releases](https://github.com/CyrilGendarme/Self-Hosted-AI-Server/releases) (`node-v*`), open it,
+paste the server's join code and tick what it offers. Its first run installs git, the code, Python
+and the engines (the same `fleet-worker` install as below, asking for your password in a window
+when a step needs it), then it is the desktop window below.
+
+| System | Download |
+|---|---|
+| Windows 10/11 x64 | `JARVIS-Fleet-Node-Setup-X.Y.Z.exe` (your user only; not code-signed, so SmartScreen may warn) |
+| Ubuntu, Debian 22.04+ | `jarvis-fleet-node_X.Y.Z_amd64.deb` (`sudo apt install ./jarvis-fleet-node_*.deb`) |
+| Other Linux x64 | `JARVIS-Fleet-Node-X.Y.Z-linux-x86_64` (`chmod +x`, then run it) |
+
+A new release: `git tag node-v0.2.0 && git push origin node-v0.2.0` (`.github/workflows/node-app.yml`
+builds and publishes it; it deploys nothing). Locally: `pip install pyinstaller==6.22.3`, then
+`python packaging/build_node_app.py --version 0.2.0 --deb`.
+
 **Desktop window** (Linux and Windows): once a server is set up, manage it without a terminal.
 
 ```bash
@@ -216,8 +245,32 @@ It shows whether the server is connected and what it does, with **Connect** / **
 (the same as `start` / `leave`) and a join code field to move it to another hub; lists, pulls
 and deletes Ollama models and chooses which ones are offered; downloads ComfyUI model packs and
 Piper voices; and turns capabilities on or off (jobs at once, always on, ComfyUI templates).
+Images, Video and Music have a page each; a pack another page also uses says so.
 Saving writes `~/.jarvis-node/jarvis_node.toml` (previous one kept as `.bak`); the running agent
 reloads it by itself. Linux needs Tk: `sudo apt install python3-tk` (the script offers it).
+
+**Command line** (a server without a screen, over SSH): the same things as the window.
+
+```bash
+python3 fleet/jarvis_node_cli.py status          # the app: jarvis-fleet-node cli status
+python3 fleet/jarvis_node_cli.py jobs --watch
+python3 fleet/jarvis_node_cli.py chat install qwen3:4b && python3 fleet/jarvis_node_cli.py chat offer qwen3:4b
+python3 fleet/jarvis_node_cli.py packs list --page video
+python3 fleet/jarvis_node_cli.py offer images --max 1
+```
+
+| Command | |
+|---|---|
+| `status`, `jobs [--watch]`, `log` | connected or not, versions, what each capability offers; jobs here and waiting |
+| `setup CODE`, `join CODE`, `connect`, `disconnect` | first run, move to a hub, start, leave |
+| `offer CAP [--max N]`, `stop CAP` | chat, images (also video and music: one setting), tts, stt, clone |
+| `chat list\|install\|remove\|offer\|unoffer\|offer-all` | Ollama models |
+| `packs list [--page images\|video\|music]\|install\|remove`, `templates list\|auto\|only\|add\|drop\|raw` | ComfyUI |
+| `voices list\|install\|remove\|speakers`, `whisper list\|install\|remove` | speech models |
+| `clone list\|add FILE NAME --consent\|remove` | reference voices (with the person's permission) |
+
+Removing asks first (`-y` skips the question, and is needed without a terminal); `--json` gives
+machine-readable output. `--help` after any command explains it.
 
 AI servers need the same version of the code as the manager: they `git pull` when the manager is
 ahead. Linux servers; on Windows, run them in WSL. Details:

@@ -118,7 +118,7 @@ def test_server_offers_music_only_with_its_models():
         "VAELoader": {"input": {"required": {"vae_name": combo("ace_1.5_vae.safetensors")}}},
         **{cls: {"input": {"required": {}}} for cls in (
             "ModelSamplingAuraFlow", "TextEncodeAceStepAudio1.5", "ConditioningZeroOut", "EmptyAceStep1.5LatentAudio",
-            "KSampler", "VAEDecodeAudio", "SaveAudioMP3")},
+            "KSampler", "VAEDecodeAudio", "SaveAudioMP3", "LoadAudio", "VAEEncodeAudio", "ReferenceTimbreAudio")},
     }
     assert node.template_missing(template, object_info) == ["DualCLIPLoader.clip_name2 qwen_1.7b_ace15.safetensors"]
     object_info["DualCLIPLoader"]["input"]["required"]["clip_name2"] = combo("qwen_1.7b_ace15.safetensors")
@@ -133,7 +133,10 @@ def test_window_music_pack(tmp_path, monkeypatch):
     controller = gui.Controller.__new__(gui.Controller)
     pack = lambda: next(p for p in controller.comfy_packs() if p["name"] == "ace15")  # noqa: E731
     assert pack()["installed"] is False and "music" in pack()["what"]
-    unet = tmp_path / "ComfyUI" / "models" / "diffusion_models" / "acestep_v1.5_turbo.safetensors"
-    unet.parent.mkdir(parents=True)
-    unet.write_bytes(b"x")
-    assert pack()["installed"] is True
+    files = pack()["files"]   # installed: all its files (the UNET alone: partly)
+    for i, name in enumerate(files):
+        path = tmp_path / "ComfyUI" / "models" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        assert pack()["installed"] is (True if i == len(files) - 1 else None)
+    assert len(files) == 4 and pack()["size"] == 4

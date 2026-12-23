@@ -63,9 +63,9 @@
     for (const name of names) {
       const value = data.get(name);
       if (value !== null && String(value).trim() !== "") {
-        body[name] = ["width", "height", "steps", "cfg", "frames", "fps", "denoise", "seed", "duration", "bpm"].includes(name)
+        body[name] = ["width", "height", "steps", "cfg", "frames", "fps", "denoise", "seed", "duration", "bpm", "seconds", "music_db"].includes(name)
           ? Number(value)
-          : name === "audio_codes" ? value === "true" : value;
+          : ["audio_codes", "music"].includes(name) ? value === "true" : value;
       }
     }
     return body;
@@ -243,8 +243,63 @@
       badge.className = "pill";
       badge.textContent = profile.shared ? "shared" : "private";
       item.append(badge);
+      if (REFERENCE_KINDS[profile.engine]) item.append(referenceEditor(profile));
       list.append(item);
     }
+  }
+
+  // What each kind of profile keeps (POST /api/v1/profiles/{id}/references)
+  const REFERENCE_KINDS = {
+    image: { accept: "image/png,image/jpeg,image/webp", what: "Reference images (characters, objects, style), up to 4" },
+    video: { accept: "image/png,image/jpeg,image/webp", what: "Character image, animated as the first frame (Wan 2.2)" },
+    music: { accept: "audio/mpeg,audio/wav,audio/flac,audio/ogg", what: "Reference track: the music takes its sound" },
+    tts: { accept: "audio/wav", what: "Character voices (WAV, 3 to 30 s, one person), up to 8; the first is the profile's voice" },
+  };
+
+  function referenceEditor(profile) {
+    const kind = REFERENCE_KINDS[profile.engine];
+    const box = document.createElement("details");
+    box.className = "wide";
+    const summary = document.createElement("summary");
+    summary.textContent = `References (${profile.references.length})`;
+    const hint = document.createElement("small");
+    hint.textContent = kind.what;
+    box.append(summary, hint);
+    for (const ref of profile.references) {
+      const row = document.createElement("div");
+      row.className = "inline-fields";
+      const label = document.createElement("span");
+      label.textContent = `${profile.engine === "tts" ? "clone:" : ""}${ref.name}${ref.language ? ` (${ref.language})` : ""}`;
+      row.append(label);
+      addAction(row, "Open", async () => {
+        const response = await fetch(ref.url, { headers: { "X-API-Key": apiKeyInput.value.trim() } });
+        window.open(URL.createObjectURL(await response.blob()), "_blank");
+      });
+      addAction(row, "Delete", async () => {
+        await api(`/api/v1/profiles/${profile.id}/references/${encodeURIComponent(ref.name)}`, { method: "DELETE" });
+        await refreshProfiles();
+      });
+      box.append(row);
+    }
+    const form = document.createElement("form");
+    form.className = "inline-fields";
+    form.innerHTML = `<label>Name<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"></label>
+      <label>File<input name="file" type="file" required accept="${kind.accept}"></label>` +
+      (profile.engine === "tts" ? `<label>Language<input name="language" required placeholder="fr"></label>
+      <label class="check"><input name="consent" type="checkbox" value="true" required> I have the speaker's permission</label>` : "") +
+      `<button type="submit">Add reference</button>`;
+    const message = document.createElement("small");
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        await api(`/api/v1/profiles/${profile.id}/references`, { method: "POST", body: new FormData(form) });
+        await refreshProfiles();
+      } catch (error) {
+        message.textContent = error.message;
+      }
+    });
+    box.append(form, message);
+    return box;
   }
 
   async function refreshJobs() {
@@ -466,6 +521,12 @@
   document.querySelector("#video-form").addEventListener("submit", (event) => {
     event.preventDefault();
     submitJson(event.currentTarget, "/api/v1/videos/generate", ["prompt", "template", "frames", "fps", "width", "height"], document.querySelector("#video-result"), "Video job");
+  });
+  document.querySelector("#short-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const scenes = String(new FormData(event.currentTarget).get("scenes") || "").split("\n").map((s) => s.trim()).filter(Boolean);
+    submitJson(event.currentTarget, "/api/v1/videos/short", ["prompt", "script", "voice_profile", "voice", "language", "seconds", "steps", "music", "music_profile", "music_prompt", "music_db", "seed"],
+      document.querySelector("#short-result"), "Short video job", scenes.length ? { scenes } : {});
   });
   document.querySelector("#music-form").addEventListener("submit", (event) => {
     event.preventDefault();

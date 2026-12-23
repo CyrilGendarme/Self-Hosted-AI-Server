@@ -13,10 +13,15 @@ back, writes nothing.
 """
 
 import logging
+import math
 import mimetypes
 import socket
 import tempfile
 import threading
+import time
+import wave
+from datetime import timezone
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 
 from celery import Celery
@@ -53,13 +58,30 @@ def enqueue(job: Job) -> str:
     kwargs = {}
     if settings.fleet:  # the AI servers hold no S3 key: this job's own signed URLs (None: not S3)
         kwargs["grants"] = job_grants_for(job.id, input_keys(job.params or {}))
-    res = run_job.apply_async(args=[job.id, job.lease_token], kwargs=kwargs, queue=queue_for(job.kind, job.params or {}))
+    queue = queue_for(job.kind, job.params or {})
+    res = run_job.apply_async(args=[job.id, job.lease_token], kwargs=kwargs, queue=queue)
+    if settings.fleet:
+        try:
+            from jarvis.fleet import job_card
+
+            created = job.created_at or utcnow()
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            job_card(job.id, fresh=True, kind=job.kind.value, queue=queue, submitted=created.timestamp())
+        except Exception:  # only the windows' view: never fails the job
+            pass
     return res.id
 
 
 def input_keys(p: dict) -> list[str]:
-    """The stored files a job reads: the edited image or the audio, a profile's references."""
+    """The stored files a job reads: the edited image or the audio, a profile's references, the
+    reference clips of cloned voices; for a short video, its voice-over (written by another job) and its
+    music's reference track."""
     keys = list((p.get("input_keys") or {}).values())
+    keys += list(((p.get("music") or {}).get("input_keys") or {}).values())
+    if isinstance(p.get("voice_over"), dict) and p["voice_over"].get("key"):
+        keys.append(p["voice_over"]["key"])
+    keys += [ref["key"] for ref in (p.get("references") or {}).values() if isinstance(ref, dict) and ref.get("key")]
     if p.get("input_key"):
         keys.append(p["input_key"])
     return sorted(set(keys))
@@ -78,6 +100,7 @@ class JobContext:
         self.token = token  # None: a message queued before leases (runs as before)
         self.Session = get_sessionmaker()
         self.lost = False
+        self.progress = None   # the last one written: the heartbeat copies it to the job's card
 
     def load(self) -> Job | None:
         with self.Session() as db:
@@ -94,6 +117,8 @@ class JobContext:
     def update(self, **fields) -> None:
         if self.lost:
             return
+        if fields.get("progress") is not None:
+            self.progress = fields["progress"]
         with self.Session() as db:
             done = db.execute(update(Job).where(*self._mine()).values(**fields))
             db.commit()
@@ -110,6 +135,15 @@ class JobContext:
                 status=JobStatus.running, started_at=utcnow(), heartbeat_at=utcnow(), error=None,
                 node=node_name()))
             db.commit()
+        if done.rowcount == 1 and settings.fleet:
+            try:
+                from jarvis.fleet import job_card, mark_busy
+
+                if settings.node_name:  # seen as running from now on, not from its first heartbeat
+                    mark_busy(settings.node_name, self.job_id, ttl=settings.heartbeat_s * 4)
+                job_card(self.job_id, started=time.time(), node=node_name())
+            except Exception:  # only the windows' view
+                pass
         return done.rowcount == 1
 
     def heartbeat(self) -> bool:
@@ -122,9 +156,10 @@ class JobContext:
             self.lost = True
         elif settings.node_name:
             try:
-                from jarvis.fleet import mark_busy
+                from jarvis.fleet import job_card, mark_busy
 
                 mark_busy(settings.node_name, self.job_id, ttl=settings.heartbeat_s * 4)
+                job_card(self.job_id, node=settings.node_name, beat=time.time(), progress=self.progress)
             except Exception:  # Redis hiccup: the next beat tries again
                 pass
         return not self.lost
@@ -159,7 +194,7 @@ def _chat(ctx: JobContext, p: dict) -> dict:
 
 
 def _upload_inputs(ctx: JobContext, client, p: dict) -> dict:
-    """Stored images the workflow reads (the edited image, a profile's references) sent to ComfyUI:
+    """Stored files the workflow reads (the edited image, a profile's reference images or track) sent to ComfyUI:
     {template parameter: name in ComfyUI's input folder}."""
     keys = dict(p.get("input_keys") or {})
     if p.get("input_key"):  # jobs queued before input_keys
@@ -236,6 +271,151 @@ def _png_size(data: bytes) -> tuple[int, int] | None:
     if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
         return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
     return None
+
+
+def _await_job(ctx: JobContext, job_id: str, what: str, timeout: float = 3600) -> Job:
+    """Wait for another job (the voice-over of a short video) to succeed."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if ctx.is_cancelled():
+            raise EngineError("Cancelled")
+        with ctx.Session() as db:
+            other = db.get(Job, job_id, options=[lazyload(Job.feedback)])
+        if other is None:
+            raise EngineError(f"{what}: job {job_id} not found")
+        if other.status == JobStatus.succeeded:
+            return other
+        if other.status in (JobStatus.failed, JobStatus.cancelled):
+            raise EngineError(f"{what} {other.status.value}: {other.error or 'no detail'} (job {job_id})")
+        time.sleep(3)
+    raise EngineError(f"{what}: job {job_id} not finished after {timeout / 60:.0f} min")
+
+
+def _wav_seconds(data: bytes) -> float:
+    with wave.open(BytesIO(data), "rb") as w:
+        return w.getnframes() / w.getframerate()
+
+
+SHORT_MAX_SECONDS = 300
+
+
+def _short_video(ctx: JobContext, p: dict) -> dict:
+    """A vertical short: the voice-over (another job) awaited first, as its length sets the video's; then
+    clips of the video template, each starting from the last frame of the one before (the first from the
+    profile's character, or from the text), scaled to the output size; the music; all joined in one MP4.
+
+    Shots: chained clips drift (colours, details) a little more at each step, so every `shot_clips` clips,
+    and at each new scene, a shot starts again from the anchor: the character image, or the first frame of
+    the first clip. shot_clips 0: one continuous shot."""
+    from jarvis.engines.comfyui import (ComfyUIClient, build_from_template, build_short_assembly, chain_clip,
+                                        get_template)
+
+    client = ComfyUIClient()
+    tag = ctx.job_id[:8]
+    seconds, voice_seconds, voice_name = float(p["seconds"]), None, None
+    if p.get("voice_over"):
+        ctx.update(progress=0.0, result={"step": "voice-over"})
+        done = _await_job(ctx, p["voice_over"]["job"], "Voice-over")
+        files = (done.result or {}).get("files") or []
+        key = next((f["key"] for f in files if f.get("key") == p["voice_over"]["key"]), None) or (files[0]["key"] if files else None)
+        if not key:
+            raise EngineError(f"Voice-over job {p['voice_over']['job']} has no audio file")
+        data = get_storage().get_bytes(key)
+        voice_seconds = _wav_seconds(data)
+        seconds = max(seconds, voice_seconds + p.get("voice_delay", 0.5) + 0.7)
+        if seconds > SHORT_MAX_SECONDS:
+            raise EngineError(f"The voice-over lasts {voice_seconds:.0f} s: a short video is at most "
+                              f"{SHORT_MAX_SECONDS} s (shorten the script)")
+        voice_name = client.upload_image(data, f"{tag}_voice.wav")
+
+    template, base = p["template"], dict(p.get("params") or {})
+    defaults = get_template(template)["meta"].get("defaults", {})
+    frames, fps = int(base.get("frames") or defaults.get("frames", 49)), float(base.get("fps") or defaults.get("fps", 24))
+    if frames < 5:
+        raise EngineError("A clip needs at least 5 frames")
+    # Clips as if all chained (each adds frames - 1); a new shot keeps its first frame: one more
+    clips = 1 + max(0, math.ceil((math.ceil(seconds * fps) - frames) / (frames - 1)))
+    scenes, seed = p["scenes"], int(base.get("seed") or 0)
+    shot_clips = int(p.get("shot_clips", 2))
+    scene_of = [i * len(scenes) // clips for i in range(clips)]
+    new_shots, shot = [], 0
+    for i in range(clips):
+        new = i == 0 or scene_of[i] != scene_of[i - 1] or bool(shot_clips and i - shot >= shot_clips)
+        shot = i if new else shot
+        new_shots.append(new)
+    total = sum(frames if new else frames - 1 for new in new_shots) / fps
+    out_w, out_h = p.get("output") or (1080, 1920)
+    steps = clips + (1 if p.get("music") else 0) + 1
+    uploaded = _upload_inputs(ctx, client, p)
+    bank = [uploaded[k] for k in sorted((k for k in uploaded if k.startswith("shot_")), key=lambda k: int(k[5:]))]
+    bank = bank or ([uploaded["reference_1"]] if uploaded.get("reference_1") else [])   # jobs queued before banks
+    anchor = bank[0] if bank else None
+    result = {}
+    if anchor is None and p.get("character"):  # no character image: drawn first (a clean start frame)
+        c = p["character"]
+        ctx.update(progress=0.0, result={"step": "character"})
+        try:
+            outputs = client.run(build_from_template(c["template"], {**c.get("params", {}), "seed": seed}),
+                                 is_cancelled=ctx.is_cancelled)
+            name, data = next((n, d) for n, d in outputs if n.lower().endswith((".png", ".jpg", ".webp")))
+            result["character"] = ctx.store(f"character{PurePosixPath(name).suffix}", data)
+            anchor = client.upload_image(data, f"{tag}_character{PurePosixPath(name).suffix}")
+            bank = [anchor]
+        except (EngineError, StopIteration) as e:
+            if ctx.is_cancelled():
+                raise EngineError("Cancelled") from e
+            result["character_skipped"] = str(e) or "ComfyUI returned no image"
+    start, names, used, shot_no = anchor, [], [], -1
+    for i, new_shot in enumerate(new_shots):
+        ctx.update(progress=i / steps, result={"step": "clip", "clip": i + 1, "of": clips})
+        if new_shot:  # from the next image of the bank (the character's poses, scenes), in turn
+            shot_no += 1
+            start = bank[shot_no % len(bank)] if bank else anchor
+        prompt = scenes[scene_of[i]]
+        wf = build_from_template(template, {**base, "prompt": prompt, "seed": seed + i, "frames": frames,
+                                            "reference_1": start})
+        outputs = client.run(chain_clip(wf, frames, out_w, out_h, drop_first=not new_shot, prefix=f"jarvis/short_{tag}",
+                                        save_first=anchor is None),
+                             is_cancelled=ctx.is_cancelled)
+        video = next((d for n, d in outputs if n.lower().endswith((".mp4", ".webm", ".mov"))), None)
+        last = next((d for n, d in outputs if n.lower().endswith(".png") and "_first" not in n), None)
+        first = next((d for n, d in outputs if n.lower().endswith(".png") and "_first" in n), None)
+        if video is None or last is None:
+            raise EngineError(f"Clip {i + 1}: ComfyUI returned no video or no last frame")
+        names.append(client.upload_image(video, f"{tag}_clip_{i:03}.mp4"))
+        start = client.upload_image(last, f"{tag}_last_{i:03}.png")
+        if anchor is None and first is not None:
+            anchor = client.upload_image(first, f"{tag}_anchor.png")
+        used.append({"clip": i + 1, "prompt": prompt, "seed": seed + i, "new_shot": new_shot})
+
+    result.update(template=template, seconds=round(total, 2), clips=clips, size=[out_w, out_h], seed=seed, scenes=used)
+    music_name = None
+    if p.get("music"):
+        ctx.update(progress=clips / steps, result={"step": "music"})
+        m = p["music"]
+        try:
+            refs = {param: client.upload_image(get_storage().get_bytes(k), f"{tag}_music_{param}_{PurePosixPath(k).name}")
+                    for param, k in (m.get("input_keys") or {}).items()}
+            outputs = client.run(build_from_template(m["template"], {**m.get("params", {}), **refs,
+                                                                     "duration": math.ceil(total) + 1}),
+                                 is_cancelled=ctx.is_cancelled)
+            name, data = next((n, d) for n, d in outputs if n.lower().endswith((".mp3", ".flac", ".wav", ".opus", ".ogg")))
+            music_name = client.upload_image(data, f"{tag}_music{PurePosixPath(name).suffix}")
+        except (EngineError, StopIteration) as e:
+            if ctx.is_cancelled():
+                raise EngineError("Cancelled") from e
+            result["music_skipped"] = str(e) or "ComfyUI returned no audio"
+    ctx.update(progress=(steps - 1) / steps, result={"step": "assembly"})
+    outputs = client.run(build_short_assembly(names, total, voice_name, music_name, p.get("music_db", -14),
+                                              p.get("voice_delay", 0.5), prefix=f"jarvis/short_{tag}"),
+                         is_cancelled=ctx.is_cancelled)
+    name, data = outputs[-1]
+    result["video"] = ctx.store(f"short{PurePosixPath(name).suffix or '.mp4'}", data, "video/mp4")
+    result["files"] = [result["video"]] + ([result["character"]] if result.get("character") else [])
+    result["music"] = music_name is not None
+    if p.get("voice_over"):
+        result.update(voice_job=p["voice_over"]["job"], voice_seconds=round(voice_seconds, 2))
+    return result
 
 
 def _transcribe(ctx: JobContext, p: dict) -> dict:
@@ -337,6 +517,7 @@ HANDLERS = {
     JobKind.audio_synthesize: _synthesize,
     JobKind.storyboard: _storyboard,
     JobKind.music_generate: _comfy,
+    JobKind.short_video: _short_video,
 }
 
 

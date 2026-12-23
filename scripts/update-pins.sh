@@ -86,6 +86,9 @@ PY
   for f in UNET TE VAE; do v="QWEN21_${f}_FILE"; pin "QWEN21_${f}_SHA256" "$(hf_sha "$QWEN21_REPO" "$r" "${!v}")"; done
   r="$(hf_rev "$ACE15_REPO")"; pin ACE15_REVISION "$r"
   for f in UNET TE1 TE2 VAE; do v="ACE15_${f}_FILE"; pin "ACE15_${f}_SHA256" "$(hf_sha "$ACE15_REPO" "$r" "${!v}")"; done
+  r="$(hf_rev "$WAN22_REPO")"; pin WAN22_REVISION "$r"
+  for f in UNET TE VAE; do v="WAN22_${f}_FILE"; pin "WAN22_${f}_SHA256" "$(hf_sha "$WAN22_REPO" "$r" "${!v}")"; done
+  for f in HIGH LOW LORA_HIGH LORA_LOW VAE; do v="WAN22_14B_${f}_FILE"; pin "WAN22_14B_${f}_SHA256" "$(hf_sha "$WAN22_REPO" "$r" "${!v}")"; done
   r="$(hf_rev "$SDXL_REPO")"; pin SDXL_REVISION "$r"; pin SDXL_SHA256 "$(hf_sha "$SDXL_REPO" "$r" "$SDXL_FILE")"
   r="$(hf_rev "$ANIMATEDIFF_REPO")"; pin ANIMATEDIFF_REVISION "$r"; pin ANIMATEDIFF_SHA256 "$(hf_sha "$ANIMATEDIFF_REPO" "$r" "$ANIMATEDIFF_FILE")"
   r="$(hf_rev rhasspy/piper-voices)"; pin PIPER_VOICES_REVISION "$r"

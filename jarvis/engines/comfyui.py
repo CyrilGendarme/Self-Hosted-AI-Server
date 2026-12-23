@@ -128,11 +128,19 @@ def _is_link(v) -> bool:
     return isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and isinstance(v[1], int)
 
 
+# Loaders of optional inputs (a reference image, a reference track): left unset (None), they are removed
+OPTIONAL_INPUTS = {"LoadImage": "image", "LoadAudio": "audio"}
+# Nodes that cannot run without that input, even with other links alive: removed with it
+NEEDS_INPUT = {"VAEEncode": "pixels", "VAEEncodeAudio": "audio"}
+
+
 def prune_unset_images(workflow: dict) -> dict:
-    """Optional image inputs: a LoadImage left unset (None) is removed, then, repeatedly, a node whose
-    links all point to removed nodes is removed too, and other nodes just lose those inputs."""
+    """Optional image and audio inputs: a LoadImage or LoadAudio left unset (None) is removed, then,
+    repeatedly, a node whose links all point to removed nodes (or an encoder that lost what it encodes)
+    is removed too, and other nodes just lose those inputs."""
     wf = {k: {**n, "inputs": dict(n.get("inputs", {}))} for k, n in workflow.items()}
-    gone = {k for k, n in wf.items() if n.get("class_type") == "LoadImage" and n["inputs"].get("image") is None}
+    gone = {k for k, n in wf.items()
+            if n.get("class_type") in OPTIONAL_INPUTS and n["inputs"].get(OPTIONAL_INPUTS[n["class_type"]]) is None}
     while gone:
         for k in gone:
             wf.pop(k, None)
@@ -142,7 +150,7 @@ def prune_unset_images(workflow: dict) -> dict:
             dead = [name for name, v in links.items() if v[0] in gone]
             if not dead:
                 continue
-            if len(dead) == len(links):
+            if len(dead) == len(links) or NEEDS_INPUT.get(n.get("class_type")) in dead:
                 new.add(k)
             else:
                 for name in dead:
@@ -173,6 +181,59 @@ def build_slideshow(frames: list[tuple[str, float]], width: int, height: int, fp
     wf["video"] = {"class_type": "VHS_VideoCombine", "inputs": {
         "images": [last, 0], "frame_rate": fps, "loop_count": 0, "filename_prefix": prefix,
         "format": "video/h264-mp4", "pingpong": False, "save_output": True}}
+    return wf
+
+
+def chain_clip(workflow: dict, frames: int, width: int, height: int, drop_first: bool,
+               prefix: str = "jarvis/short", save_first: bool = False) -> dict:
+    """A video template's workflow as one clip of a chained video: its last frame saved as a PNG (the next
+    clip starts from it), its frames scaled to width x height (cropped to fit), without the first frame
+    when drop_first (the previous clip's last one, already shown). save_first: its first frame saved too
+    (`<prefix>_first`), the anchor that later shots start from when there is no character image."""
+    wf = {k: {**n, "inputs": dict(n.get("inputs", {}))} for k, n in workflow.items()}
+    decode = next(k for k, n in wf.items() if n.get("class_type") in ("VAEDecodeTiled", "VAEDecode"))
+    video = next(k for k, n in wf.items() if n.get("class_type") == "CreateVideo")
+    save = next(k for k, n in wf.items() if n.get("class_type") == "SaveVideo")
+    wf["chain_last"] = {"class_type": "ImageFromBatch", "inputs": {"image": [decode, 0], "batch_index": frames - 1, "length": 1}}
+    wf["chain_save_last"] = {"class_type": "SaveImage", "inputs": {"images": ["chain_last", 0], "filename_prefix": f"{prefix}_last"}}
+    if save_first:
+        wf["chain_first"] = {"class_type": "ImageFromBatch", "inputs": {"image": [decode, 0], "batch_index": 0, "length": 1}}
+        wf["chain_save_first"] = {"class_type": "SaveImage", "inputs": {"images": ["chain_first", 0], "filename_prefix": f"{prefix}_first"}}
+    images = [decode, 0]
+    if drop_first:
+        wf["chain_trim"] = {"class_type": "ImageFromBatch", "inputs": {"image": images, "batch_index": 1, "length": frames - 1}}
+        images = ["chain_trim", 0]
+    wf["chain_scale"] = {"class_type": "ImageScale", "inputs": {
+        "image": images, "upscale_method": "lanczos", "width": width, "height": height, "crop": "center"}}
+    wf[video]["inputs"]["images"] = ["chain_scale", 0]
+    wf[save]["inputs"]["filename_prefix"] = f"{prefix}_clip"
+    return wf
+
+
+def build_short_assembly(clips: list[str], seconds: float, voice: str | None = None, music: str | None = None,
+                         music_db: int = -14, voice_delay: float = 0.5, prefix: str = "jarvis/short") -> dict:
+    """ComfyUI workflow: clips (MP4 names in ComfyUI's input folder) joined in order, with one soundtrack of
+    `seconds`: the music (lowered by music_db) and the voice-over (after voice_delay seconds), both optional.
+    The clips are already encoded: joined without decoding their frames."""
+    wf: dict = {"bed": {"class_type": "EmptyAudio", "inputs": {"duration": float(seconds), "sample_rate": 44100, "channels": 2}}}
+    audio = ["bed", 0]
+    if music:
+        wf["music"] = {"class_type": "LoadAudio", "inputs": {"audio": music}}
+        wf["music_level"] = {"class_type": "AudioAdjustVolume", "inputs": {"audio": ["music", 0], "volume": int(music_db)}}
+        wf["mix_music"] = {"class_type": "AudioMerge", "inputs": {"audio1": audio, "audio2": ["music_level", 0], "merge_method": "add"}}
+        audio = ["mix_music", 0]  # AudioMerge keeps audio1's length: the music is cut or padded to the video
+    if voice:
+        wf["voice"] = {"class_type": "LoadAudio", "inputs": {"audio": voice}}
+        wf["voice_lead"] = {"class_type": "EmptyAudio", "inputs": {"duration": float(voice_delay), "sample_rate": 44100, "channels": 2}}
+        wf["voice_late"] = {"class_type": "AudioConcat", "inputs": {"audio1": ["voice_lead", 0], "audio2": ["voice", 0], "direction": "after"}}
+        wf["mix_voice"] = {"class_type": "AudioMerge", "inputs": {"audio1": audio, "audio2": ["voice_late", 0], "merge_method": "add"}}
+        audio = ["mix_voice", 0]
+    joined = {"codec": "auto", "complete_audio": audio}
+    for i, name in enumerate(clips):
+        wf[f"clip{i}"] = {"class_type": "LoadVideo", "inputs": {"file": name}}
+        joined[f"videos.video{i}"] = [f"clip{i}", 0]
+    wf["join"] = {"class_type": "ConcatenateVideo", "inputs": joined}
+    wf["save"] = {"class_type": "SaveVideo", "inputs": {"video": ["join", 0], "filename_prefix": prefix, "format": "mp4"}}
     return wf
 
 

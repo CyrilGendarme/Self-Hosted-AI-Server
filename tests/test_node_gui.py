@@ -1,7 +1,12 @@
 """fleet/jarvis_node_gui.py: the desktop window's controller (no display needed)."""
 
 import importlib.util
+import base64
 import json
+import re
+import subprocess
+import sys
+import time
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -157,6 +162,32 @@ def test_templates_without_comfyui(gui, state):
     assert all(t["runnable"] is None for t in templates)
 
 
+def test_scripts_manage_this_windows_state_dir(gui, state, tmp_path):
+    """Connect, Disconnect and downloads act on the --state-dir the window was opened with."""
+    c = gui.Controller(str(state))
+    assert c.script_env()["JARVIS_NODE_STATE"] == str(state)
+    assert set(c.script_env()) <= {"JARVIS_NODE_STATE", "SUDO_ASKPASS"}  # sudo's password: a window
+    out = []
+    code = gui.run_streaming([sys.executable, "-c", "import os; print(os.environ['JARVIS_NODE_STATE'])"],
+                             out.append, c.script_env())
+    assert code == 0 and out == [str(state)]
+
+
+def test_paths_follow_the_nodes_repository(gui, state, tmp_path):
+    """A window started from another checkout manages the node's own clone: its engines, pins, scripts."""
+    clone = tmp_path / "clone"
+    (clone / "scripts").mkdir(parents=True)
+    (clone / "engines" / "ComfyUI").mkdir(parents=True)
+    config = state / "jarvis_node.toml"
+    config.write_text(config.read_text().replace(f'repository = {json.dumps(str(ROOT))}',
+                                                 f'repository = {json.dumps(str(clone))}'))
+    c = gui.Controller(str(state))
+    assert c.repository() == clone
+    assert c.comfy_installed()
+    assert c.connect_command()[1] == str(clone / "scripts" / "fleet-worker.sh") or gui.WINDOWS
+    assert str(clone / "scripts") in " ".join(c.download_script("comfy", "sd15"))
+
+
 def test_platform_commands(gui, state):
     c = gui.Controller(str(state))
     connect, leave = c.connect_command(), c.disconnect_command()
@@ -201,6 +232,7 @@ def voices(gui, state, tmp_path, monkeypatch):
     (folder / "fr_FR-siwis-medium.onnx").write_bytes(b"")
     (folder / "it_IT-paola-medium.onnx").write_bytes(b"")  # installed, not in the lock
     monkeypatch.setattr(c, "voices_dir", lambda: folder)
+    monkeypatch.setattr(c, "repository", lambda: root)  # the node's clone: its pins and voices lock
     return c
 
 
@@ -311,3 +343,437 @@ def test_clone_voices_added_checked_and_deleted(gui, state, tmp_path):
     assert [(v["name"], v["language"], round(v["seconds"])) for v in voices] == [("marie", "fr", 6)]
     c.delete_clone_voice("marie")
     assert c.clone_voices() == [] and not list(folder.iterdir())
+
+
+def test_agent_started_by_its_service_not_cron(gui, state, tmp_path, monkeypatch):
+    """scripts/fleet-worker.sh limit-cpu: systemd runs the agent in jarvis.slice; an old cron entry's
+    ensure must not start a second one outside the CPU ceiling."""
+    jn = gui.jn
+    config = state / "jarvis_node.toml"
+    unit = tmp_path / "jarvis-node.service"
+    monkeypatch.setattr(jn, "NODE_UNIT", unit)
+    assert not jn.node_service_for(config)
+    unit.write_text(f"[Service]\nExecStart=/usr/bin/python3 /x/fleet/jarvis_node.py run -c {config}\n")
+    assert jn.node_service_for(config) != jn.WINDOWS
+    assert not jn.node_service_for(tmp_path / "other" / "jarvis_node.toml")
+
+    def started(*args, **kwargs):
+        raise AssertionError("ensure started an agent")
+
+    monkeypatch.setattr(jn, "start_detached", started)
+    if not jn.WINDOWS:
+        assert jn.command_ensure(jn.Config(config), config) == 0
+
+
+def test_window_downloads_are_capped(gui, state):
+    c = gui.Controller(str(state))
+    cmd = c.download_script("comfy", "sd15")
+    if gui.WINDOWS:
+        return
+    prefix = c.capped()
+    assert cmd[:len(prefix)] == prefix and cmd[len(prefix)] == "bash"
+    if gui.shutil.which("nice"):
+        assert ["nice", "-n", "19"] == prefix[prefix.index("nice"):prefix.index("nice") + 3]
+
+
+def celery_message(task, args):
+    """A message as Celery 5 leaves it in a Redis queue (protocol 2, base64 body)."""
+    body = base64.b64encode(json.dumps([args, {"grants": {"k": "signed"}}, {}]).encode()).decode()
+    return json.dumps({"body": body, "content-encoding": "utf-8", "content-type": "application/json",
+                       "headers": {"task": task, "id": "celery-id", "argsrepr": repr(tuple(args))},
+                       "properties": {"body_encoding": "base64", "delivery_tag": "x"}})
+
+
+def test_jobs_page_reads_the_hubs_queues(gui, state, monkeypatch):
+    now = time.time()
+    node = {"queues": ["llm.qwen3_4b-instruct", "tts"],
+            "units": {"llm": {"jobs": ["run-1"]}, "tts": {"jobs": []}}}
+    data = {gui.jn.NODE_KEY.format(name="laptop-test"): json.dumps(node),
+            gui.JOB_KEY.format(id="run-1"): json.dumps({"kind": "chat", "queue": "llm.qwen3_4b-instruct",
+                                                         "started": now - 90, "progress": 0.25,
+                                                         "node": "laptop-test-llm-1"}),
+            gui.JOB_KEY.format(id="wait-old"): json.dumps({"kind": "audio_synthesize", "queue": "tts",
+                                                            "submitted": now - 600})}
+    # LPUSH order: the newest first, the oldest last
+    lists = {"llm.qwen3_4b-instruct": [celery_message("jarvis.run_job", ["wait-new", "lease-secret"])],
+             "tts": [celery_message("jarvis.run_job", ["wait-old", "lease-secret"]),
+                     celery_message("other.task", ["x"])]}
+
+    class FakeRedis:
+        def call(self, cmd, *args):
+            if cmd == "GET":
+                return data.get(args[0])
+            if cmd == "LLEN":
+                return len(lists.get(args[0], []))
+            if cmd == "LRANGE":
+                return lists.get(args[0], [])
+            if cmd == "MGET":
+                return [data.get(k) for k in args]
+            if cmd == "SCAN":
+                assert args[2] == "jarvis:fleet:busy:*@laptop-test"
+                return ["0", ["jarvis:fleet:busy:tts-ab12@laptop-test"]]
+            if cmd == "ZRANGE":   # one job beating, one whose heartbeats stopped
+                return ["beat-1", str(now + 60), "gone-1", str(now - 5)]
+            raise AssertionError(cmd)
+
+        def close(self):
+            pass
+
+    c = gui.Controller(str(state))
+    monkeypatch.setattr(c, "redis", lambda config: FakeRedis())
+    jobs = c.jobs()
+    assert jobs["online"] and [j["id"] for j in jobs["running"]] == ["run-1", "beat-1"]
+    assert jobs["running"][1]["capability"] == "tts" and jobs["running"][1]["node"] == "tts-ab12@laptop-test"
+    assert jobs["running"][0]["progress"] == 0.25 and jobs["running"][0]["capability"] == "llm"
+    assert [j["id"] for j in jobs["waiting"]] == ["wait-old", "wait-new"]   # known times first, oldest first
+    assert jobs["waiting"][0]["position"] == 2 and jobs["waiting"][1]["card"] is False
+    assert "lease-secret" not in json.dumps(jobs) and "signed" not in json.dumps(jobs)
+    assert gui.describe_queue("llm.qwen3_14b") == "chat with qwen3_14b"
+    assert gui.describe_queue("tts.clone.anna") == "cloned voice anna"
+    assert gui.describe_queue("comfy.wan22_5b") == "ComfyUI wan22_5b"
+    assert gui.ago(now - 3725, now) == "1 h 02" and gui.ago(None) == ""
+
+
+def test_short_jobs_seen_from_the_worker_log(gui, state, monkeypatch):
+    """A hub that marks a job busy at its first heartbeat (20 s in) never shows a short one: the worker log
+    does, from its first second. A task open too long ago without a hub record is not shown (a dead worker)."""
+    now = time.time()
+    stamp = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))  # noqa: E731
+    logs = state / "logs"
+    logs.mkdir(exist_ok=True)
+    (logs / "llm.log").write_text(
+        f"[{stamp(now - 50)},000: INFO/MainProcess] Task jarvis.run_job[long] received\n"
+        f"[{stamp(now - 3)},000: INFO/MainProcess] Task jarvis.run_job[fresh] received\n")
+    (logs / "tts.log").write_text(f"[{stamp(now - 900)},000: INFO/MainProcess] Task jarvis.run_job[dead] received\n")
+    node = {"queues": ["llm.qwen3_4b-instruct", "tts"], "units": {"llm": {}, "tts": {}}}
+
+    class FakeRedis:
+        def call(self, cmd, *args):
+            if cmd == "GET":
+                return json.dumps(node) if args[0] == gui.jn.NODE_KEY.format(name="laptop-test") else None
+            if cmd == "SCAN":
+                return ["0", ["jarvis:fleet:busy:llm-ab12@laptop-test"]]
+            if cmd == "ZRANGE":   # the long job: the hub knows it since its first heartbeat
+                return ["job-long", str(now + 60)]
+            if cmd in ("LLEN", "LRANGE"):
+                return 0 if cmd == "LLEN" else []
+            if cmd == "MGET":
+                return [None for _ in args]
+            raise AssertionError(cmd)
+
+        def close(self):
+            pass
+
+    c = gui.Controller(str(state))
+    monkeypatch.setattr(c, "redis", lambda config: FakeRedis())
+    running = c.jobs()["running"]
+    assert [j["id"] for j in running] == ["job-long", "fresh"]
+    assert abs(running[0]["started"] - (now - 50)) < 2 and running[0]["started_from"] == "worker log"
+    assert running[1]["from_log"] and running[1]["capability"] == "llm" and not running[1]["card"]
+
+
+def test_start_times_from_the_worker_log(gui, tmp_path):
+    """Hubs that publish no job cards: a running job's start is its open task in the worker's log."""
+    log = tmp_path / "llm.log"
+    log.write_text(
+        "[2026-12-23 09:00:00,001: INFO/MainProcess] Task jarvis.run_job[old] received\n"
+        "[2026-12-23 09:10:00,000: INFO/MainProcess] llm-ab12@laptop ready.\n"   # restarted: 'old' is gone
+        "[2026-12-23 09:51:37,059: INFO/MainProcess] Task jarvis.run_job[a] received\n"
+        "[2026-12-23 09:52:31,039: INFO/ForkPoolWorker-1] Task jarvis.run_job[a] succeeded in 53.9s: 'succeeded'\n"
+        "[2026-12-23 09:52:32,417: INFO/MainProcess] Task jarvis.run_job[b] received\n"
+        "[2026-12-23 09:52:40,000: ERROR/ForkPoolWorker-1] Task jarvis.run_job[c] raised unexpected: X\n")
+    assert gui.open_tasks(log) == [time.mktime(time.strptime("2026-12-23 09:52:32", "%Y-%m-%d %H:%M:%S"))]
+    assert gui.open_tasks(tmp_path / "missing.log") == []
+    now = time.mktime(time.strptime("2026-12-23 09:54:00", "%Y-%m-%d %H:%M:%S"))
+    assert gui.clock(now - 88, now) == "09:52:32 (1 min)"
+    assert gui.clock(now - 11 * 3600, now) == "22/12 22:54 (11 h 00)" and gui.clock(None) == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="bash script")
+def test_pack_files_match_the_downloader(gui):
+    out = subprocess.run(["bash", str(ROOT / "scripts" / "download-comfy-models.sh"), "--list"],
+                         capture_output=True, text=True, check=True).stdout
+    listed = {}
+    for line in out.splitlines():
+        pack, path = line.split(" ", 1)
+        listed.setdefault(pack, []).append(path)
+    versions = gui.jn.read_env_file(ROOT / "versions.env")
+    assert set(listed) == set(gui.COMFY_PACKS)
+    assert {p: gui.pack_files(p, versions) for p in listed} == listed
+
+
+def test_remove_pack_keeps_shared_files(gui, state, tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_ENGINES_DIR", str(tmp_path / "engines"))
+    c = gui.Controller(str(state))
+    models = c.comfy_models_dir()
+    versions = c.pins()
+    for pack in ("wan22", "wan22_14b"):
+        for f in gui.pack_files(pack, versions):
+            (models / f).parent.mkdir(parents=True, exist_ok=True)
+            (models / f).write_bytes(b"x" * 10)
+    packs = {p["name"]: p for p in c.comfy_packs()}
+    # both complete: the shared encoder is neither's own (removing either keeps it)
+    assert packs["wan22"]["installed"] is True and packs["wan22_14b"]["size"] == 50 and packs["sd15"]["installed"] is False
+    assert packs["wan22"]["size"] == 20 and packs["wan22_14b"]["shared"] == packs["wan22"]["shared"] != []
+    te = "text_encoders/" + versions["WAN22_TE_FILE"].rsplit("/", 1)[-1]
+    result = c.remove_pack("wan22_14b")
+    assert result["kept"] == {te: ["wan22"]} and len(result["removed"]) == 5 and result["freed"] == 50
+    assert (models / te).is_file()
+    packs = {p["name"]: p for p in c.comfy_packs()}
+    # only the shared file is left of the 14B: not here, nothing to free; the 5B owns it now
+    assert packs["wan22_14b"]["installed"] is False and packs["wan22_14b"]["size"] == 0
+    assert packs["wan22"]["installed"] is True and packs["wan22"]["size"] == 30
+    assert c.remove_pack("wan22_14b")["removed"] == []
+    result = c.remove_pack("wan22")   # the 14B is gone: its encoder goes now
+    assert te in result["removed"] and not (models / te).exists()
+    with pytest.raises(ValueError):
+        c.remove_pack("nope")
+
+
+def test_remove_voice_and_its_speakers(gui, state, tmp_path, monkeypatch):
+    c = gui.Controller(str(state))
+    folder = tmp_path / "piper"
+    folder.mkdir()
+    monkeypatch.setattr(c, "voices_dir", lambda: folder)
+    for name in ("fr_FR-mls-medium", "fr_FR-siwis-medium"):
+        (folder / f"{name}.onnx").write_bytes(b"x" * 100)
+        (folder / f"{name}.onnx.json").write_bytes(b"{}")
+    raw = c.raw_config()
+    raw["capabilities"]["tts"] = {"max": 1, "voices": {"fr_FR-mls-medium": ["a", "b"]}}
+    c.save_raw_config(raw)
+    assert c.remove_voice("fr_FR-mls-medium") == 102
+    assert c.voices() == ["fr_FR-siwis-medium"]
+    assert "voices" not in c.raw_config()["capabilities"]["tts"]
+    with pytest.raises(ValueError):
+        c.remove_voice("../../etc/passwd")
+
+
+def test_whisper_models_listed_and_removed(gui, state, tmp_path, monkeypatch):
+    """A Hugging Face cache: snapshot links to the model's blobs and to the shared (Xet) store; removing a
+    model frees what no other model uses."""
+    c = gui.Controller(str(state))
+    folder = tmp_path / "whisper"
+    monkeypatch.setattr(c, "whisper_dir", lambda: folder)
+
+    def model(repo, files):
+        snap = folder / repo / "snapshots" / "abc"
+        snap.mkdir(parents=True)
+        for name, (blob, size) in files.items():
+            target = folder / blob
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                target.write_bytes(b"x" * size)
+            (snap / name).symlink_to(target)
+
+    model("models--Systran--faster-whisper-small", {"model.bin": ("blobs/42/big", 1000),
+                                                     "config.json": ("blobs/shared", 10)})
+    model("models--Systran--faster-whisper-tiny", {"model.bin": ("blobs/43/little", 100),
+                                                    "config.json": ("blobs/shared", 10)})
+    (folder / "blobs/42/big.refs").write_text("x")
+    (folder / ".locks/models--Systran--faster-whisper-small").mkdir(parents=True)
+    assert [(m["name"], m["size"]) for m in c.whisper_models()] == [("small", 1010), ("tiny", 110)]
+    assert c.remove_whisper("small") == 1000          # the shared file stays for tiny
+    assert not (folder / "blobs/42/big").exists() and not (folder / "blobs/42/big.refs").exists()
+    assert (folder / "blobs/shared").exists() and not (folder / ".locks/models--Systran--faster-whisper-small").exists()
+    assert [m["name"] for m in c.whisper_models()] == ["tiny"]
+    with pytest.raises(ValueError):
+        c.remove_whisper("../etc")
+    assert c.whisper_settings()["model"] == "small"  # no hub setting: faster-whisper's default here
+    assert [gui.whisper_level(n) for n in ("tiny", "base.en", "small", "medium", "large-v3", "turbo", "x")] == \
+        ["weak", "weak", "medium", "medium", "strong", "strong", ""]
+    assert gui.whisper_name("models--org--my-model") == "org/my-model"
+    assert gui.whisper_name("models--mobiuslabsgmbh--faster-whisper-large-v3-turbo") == "turbo"
+    with pytest.raises(RuntimeError):  # no node Python yet: the first job downloads it
+        c.whisper_download_command("small")
+    python = c.state_dir / "venv" / ("Scripts/python.exe" if gui.WINDOWS else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.write_text("")
+    command = c.whisper_download_command("medium")
+    assert str(python) in command and command[-3:] == ["medium", str(folder), ""]
+    assert c.whisper_download_command("small")[-1] == c.pins().get("WHISPER_SMALL_REVISION", "")
+    with pytest.raises(ValueError):
+        c.whisper_download_command("x; rm -rf /")
+    assert {level for _, _, level, _, _ in gui.WHISPER_CATALOG} <= set(gui.LEVELS)
+
+
+def test_levels(gui):
+    assert [gui.chat_level(s) for s in ("4.0B", "7.5B", "15B", "25.2B", "600M", "")] == \
+        ["weak", "medium", "medium", "strong", "weak", ""]
+    assert set(gui.PACK_LEVEL) == set(gui.COMFY_PACKS) and set(gui.PACK_LEVEL.values()) <= set(gui.LEVELS)
+    assert set(gui.VOICE_LEVEL) == set(gui.VOICE_QUALITIES)
+    assert sorted(["weak", "", "strong", "medium"], key=gui.level_order) == ["strong", "medium", "weak", ""]
+
+
+
+def test_chat_catalog(gui):
+    names = [m[0] for m in gui.CHAT_CATALOG]
+    assert len(names) == len(set(names)) and "qwen3:4b-instruct" in names
+    for name, level, gb, what in gui.CHAT_CATALOG:
+        assert level in gui.LEVELS and gb > 0 and what
+        size = re.search(r":(\d+(?:\.\d+)?)b", name)   # the size in the tag, when it says
+        if size:
+            assert gui.chat_level(size.group(1) + "B") == level, name
+
+
+# -- The standalone app (packaging/build_node_app.py): first-run setup, password window, Python stand-in
+
+
+def test_first_run_setup_commands(gui, tmp_path, monkeypatch):
+    c = gui.Controller(str(tmp_path / "fresh"))
+    assert c.config_path() is None and c.setup_repository() == gui.ROOT  # from source: this checkout
+    code = tmp_path / "code.txt"
+    command = c.install_command(code, {"llm": True, "stt": True, "tts": False})
+    if gui.WINDOWS:
+        assert command[-6:] == ["-JoinFile", str(code), "-Yes", "-Llm", "default", "-Stt"]
+    else:
+        assert command[:2] == ["bash", str(gui.ROOT / "scripts" / "fleet-worker.sh")]
+        assert command[2:] == ["install", "--join-file", str(code), "--yes", "--llm", "default", "--stt"]
+        help_text = (gui.ROOT / "scripts" / "fleet-worker.sh").read_text()
+        assert all(flag in help_text for flag in ("--join-file", "--yes", "--images", "--tts", "--stt"))
+    with pytest.raises(ValueError):
+        c.install_command(code, {})
+    monkeypatch.setattr(gui, "FROZEN", True)  # the app: its own clone in the agent's folder
+    assert c.setup_repository() == tmp_path / "fresh" / "repository"
+    monkeypatch.setattr(c, "git", lambda: "/usr/bin/git")
+    assert c.clone_command() == ["/usr/bin/git", "clone", "--filter=blob:none", gui.REPOSITORY_URL,
+                                 str(tmp_path / "fresh" / "repository")]
+    (tmp_path / "fresh" / "repository" / ".git").mkdir(parents=True)
+    assert c.clone_command()[-2:] == ["pull", "--ff-only"]
+    monkeypatch.setattr(c, "git", lambda: None)
+    with pytest.raises(RuntimeError):
+        c.clone_command()
+    assert c.git_install_command() if gui.WINDOWS or any(
+        gui.shutil.which(t) for t in ("apt-get", "dnf", "pacman", "zypper")) else True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sudo and SUDO_ASKPASS: Linux")
+def test_askpass_wrapper(gui, tmp_path, monkeypatch):
+    c = gui.Controller(str(tmp_path / "node"))
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    assert c.askpass_env() == {}  # no desktop: nothing to show a window on
+    monkeypatch.setenv("DISPLAY", ":0")
+    env = c.script_env()
+    wrapper = Path(env["SUDO_ASKPASS"])
+    assert env["JARVIS_NODE_STATE"] == str(tmp_path / "node") and wrapper.stat().st_mode & 0o777 == 0o700
+    text = wrapper.read_text()
+    assert text.startswith("#!/bin/sh\nexec ") and text.rstrip().endswith('--askpass "$@"')
+    assert "jarvis_node_gui.py" in text  # from source: python and this file
+
+
+def test_app_runs_python_code_and_files(gui, tmp_path, capsys):
+    """sys.executable is the app: the agent's own `sys.executable -c ...` and `sys.executable agent.py` work."""
+    saved = sys.argv
+    try:
+        assert gui.run_like_python(["-c", "import sys; print('code', sys.argv[1:])", "a"]) == 0
+        script = tmp_path / "tool.py"
+        script.write_text("import sys\nprint('file', sys.argv[1:])\nsys.exit(3)\n")
+        assert gui.run_like_python([str(script), "x"]) == 3
+        assert gui.run_like_python(["--state-dir", "x"]) is None  # the window's own options: not for Python
+    finally:
+        sys.argv = saved
+    assert capsys.readouterr().out.splitlines() == ["code ['a']", "file ['x']"]
+
+
+def test_node_app_packaging_files():
+    build = (ROOT / "packaging" / "build_node_app.py").read_text()
+    iss = (ROOT / "packaging" / "windows" / "jarvis-fleet-node.iss").read_text()
+    workflow = (ROOT / ".github" / "workflows" / "node-app.yml").read_text()
+    name = re.search(r'^NAME = "(.+)"', build, re.M).group(1)
+    assert f"dist\\{name}\\*" in iss and f"{name}.exe" in iss and "PrivilegesRequired=lowest" in iss
+    assert "node-v*" in workflow and "packaging/build_node_app.py" in workflow and "jarvis-fleet-node.iss" in workflow
+
+
+def test_every_pack_and_template_has_a_page(gui):
+    """Images, Video, Music: each pack and template on one page; the crossovers name real packs and pages."""
+    for name in gui.COMFY_PACKS:
+        assert any(name in packs for *_, packs, _ in gui.COMFY_PAGES.values()), name
+    pages = {path.stem: gui.comfy_page(path.stem, "template") for path in (ROOT / "jarvis" / "workflows").glob("*.json")}
+    assert pages["txt2img_sd15"] == pages["qwen21_edit"] == "images"
+    assert pages["wan22_5b"] == pages["wan22_14b_i2v"] == pages["animatediff_txt2vid"] == "video"
+    assert pages["ace15_music"] == "music"
+    for (pack, page) in gui.PACK_CROSSOVER:
+        assert pack in gui.COMFY_PACKS and page in gui.COMFY_PAGES and gui.comfy_page(pack) != page
+    assert gui.crossover("sd15").startswith("Also Video:") and gui.crossover("sdxl") == ""
+
+
+@pytest.fixture
+def cli():
+    sys.path.insert(0, str(ROOT / "fleet"))
+    try:
+        import jarvis_node_cli
+    finally:
+        sys.path.remove(str(ROOT / "fleet"))
+    return jarvis_node_cli
+
+
+def caps_of(gui, state):
+    return gui.Controller(str(state)).raw_config()["capabilities"]
+
+
+def test_cli_offers_and_stops_like_the_window(gui, cli, state, capsys):
+    run = lambda *a: cli.main(["--state-dir", str(state), *a])  # noqa: E731
+    assert run("offer", "video", "--max", "2", "--keep-running") == 0
+    comfy = caps_of(gui, state)["comfy"]
+    assert comfy == {"max": 2, "min": 1, "always_on": True, "templates": "auto", "raw": False}
+    assert run("offer", "speech") == 0 and caps_of(gui, state)["tts"]["memory"] == "4g"
+    assert run("offer", "nope") == 1 and "No such capability" in capsys.readouterr().err
+    assert run("stop", "images") == 1   # one setting for images, video and music: asks first (no terminal here)
+    assert run("stop", "images", "-y") == 0 and "comfy" not in caps_of(gui, state)
+    assert run("stop", "tts") == 0
+    assert run("stop", "chat") == 1 and "offer nothing" in capsys.readouterr().err
+    assert set(caps_of(gui, state)) == {"llm"}   # refused: nothing written
+
+
+def test_cli_chat_models(gui, cli, state, capsys):
+    run = lambda *a: cli.main(["--state-dir", str(state), *a])  # noqa: E731
+    assert run("chat", "list") == 0 and "qwen3:4b-instruct" in capsys.readouterr().out
+    assert run("chat", "install", "qwen3:1.7b") == 0 and "success" in capsys.readouterr().out
+    assert run("chat", "offer", "qwen3:1.7b") == 0
+    assert caps_of(gui, state)["llm"]["models"] == ["qwen3:1.7b", "qwen3:4b-instruct"]
+    assert caps_of(gui, state)["llm"]["always_on"] is True   # the rest of its settings kept
+    assert run("chat", "remove", "qwen3:1.7b") == 1           # asks first
+    assert run("chat", "remove", "qwen3:1.7b", "-y") == 0
+    assert caps_of(gui, state)["llm"]["models"] == ["qwen3:4b-instruct"]
+    assert run("chat", "unoffer", "qwen3:4b-instruct") == 1    # would turn chat off: asks first
+    assert run("chat", "offer-all") == 0 and caps_of(gui, state)["llm"]["models"] == "auto"
+
+
+def test_cli_templates_and_packs(gui, cli, state, capsys, monkeypatch):
+    run = lambda *a: cli.main(["--state-dir", str(state), *a])  # noqa: E731
+    assert run("templates", "only", "txt2img_sd15") == 1 and "not offered" in capsys.readouterr().err
+    run("offer", "images")
+    assert run("templates", "only", "txt2img_sd15", "qwen21") == 0
+    assert caps_of(gui, state)["comfy"]["templates"] == ["qwen21", "txt2img_sd15"]
+    assert run("templates", "drop", "qwen21", "txt2img_sd15") == 1 and "no template" in capsys.readouterr().err
+    assert run("templates", "add", "nope") == 1
+    assert run("templates", "raw", "on") == 0 and caps_of(gui, state)["comfy"]["raw"] is True
+    assert run("templates", "auto") == 0 and caps_of(gui, state)["comfy"]["templates"] == "auto"
+    capsys.readouterr()
+    assert run("templates", "list") == 0
+    out = capsys.readouterr().out
+    assert out.index("Images") < out.index("txt2img_sd15") < out.index("Video") < out.index("wan22_5b") < out.index("Music")
+    assert run("packs", "list", "--page", "video") == 0
+    out = capsys.readouterr().out
+    assert "wan22" in out and "Also uses: sd15" in out and "sdxl" not in out
+    assert run("packs", "list", "--json") == 0 and json.loads(capsys.readouterr().out)["packs"]
+    assert run("packs", "install", "nope") == 1
+
+
+def test_cli_voices_clone_and_status(gui, cli, state, tmp_path, capsys):
+    run = lambda *a: cli.main(["--state-dir", str(state), *a])  # noqa: E731
+    assert run("voices", "install", "not a voice") == 1
+    assert run("voices", "remove", "fr_FR-siwis-medium") == 1 and "Not on this machine" in capsys.readouterr().err
+    clip = tmp_path / "clip.wav"
+    import wave
+    with wave.open(str(clip), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+        w.writeframes(b"\0\0" * 16000 * 5)
+    assert run("clone", "add", str(clip), "anna") == 1 and "permission" in capsys.readouterr().err
+    assert run("clone", "add", str(clip), "anna", "--language", "fr", "--consent") == 0
+    assert "clone:anna added" in capsys.readouterr().out
+    assert run("clone", "list", "--json") == 0 and json.loads(capsys.readouterr().out)["voices"][0]["name"] == "anna"
+    assert run("clone", "remove", "anna", "-y") == 0
+    assert run("status") == 0 and "laptop-test: disconnected" in capsys.readouterr().out
+    assert cli.main(["--state-dir", str(tmp_path / "none"), "status"]) == 1
+    assert run("join") == 1 and "join code" in capsys.readouterr().err

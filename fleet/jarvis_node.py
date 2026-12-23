@@ -72,7 +72,7 @@ TARGET = {"llm": "api", "comfy": "api", "tts": "audio", "stt": "audio", "clone":
 SNAPSHOT_ITEMS = ("jarvis", "workflows", "requirements", "Dockerfile")
 SNAPSHOT_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "static")
 # ComfyUI nodes whose file choices are inputs, not installed models (checked by the job itself)
-NOT_MODEL_LOADERS = {"LoadImage", "LoadImageMask", "VHS_LoadVideo", "VHS_LoadAudio"}
+NOT_MODEL_LOADERS = {"LoadImage", "LoadImageMask", "LoadAudio", "VHS_LoadVideo", "VHS_LoadAudio"}
 WINDOWS = os.name == "nt"
 # Windows: what a process needs of the environment to start at all (sockets, temp files, the user)
 WINDOWS_ENV = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "USERNAME",
@@ -359,10 +359,14 @@ class Redis:
         raise RuntimeError(f"Redis: unexpected reply {line!r}")
 
     def busy(self, node: str) -> int:
-        """Jobs the worker `node` runs (its heartbeats, jarvis/worker.py), expired ones dropped."""
+        """How many jobs the worker `node` runs (its heartbeats, jarvis/worker.py)."""
+        return len(self.busy_jobs(node))
+
+    def busy_jobs(self, node: str) -> list[str]:
+        """The ids of the jobs the worker `node` runs, expired heartbeats dropped."""
         key = BUSY_KEY.format(node=node)
         self.call("ZREMRANGEBYSCORE", key, "-inf", f"{time.time():.3f}")
-        return int(self.call("ZCARD", key) or 0)
+        return list(self.call("ZRANGE", key, "0", "-1") or [])
 
 
 def redis_from_url(url: str, host: str | None = None, port: int | None = None) -> Redis:
@@ -577,6 +581,25 @@ def pid_alive(pid: int, marker: str) -> bool:
         return marker in cmdline.read_bytes().replace(b"\0", b" ").decode(errors="replace")
     out = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
     return marker in out.stdout
+
+
+NODE_UNIT = Path("/etc/systemd/system/jarvis-node.service")
+
+
+def node_service_for(config_path: Path) -> bool:
+    """The agent of this configuration runs as the system service in the CPU ceiling
+    (scripts/fleet-worker.sh limit-cpu): systemd starts it, not cron."""
+    try:
+        return not WINDOWS and f"-c {config_path}" in NODE_UNIT.read_text()
+    except OSError:
+        return False
+
+
+def jarvis_slice() -> str | None:
+    """The systemd slice with JARVIS's CPU ceiling (scripts/lib.sh: jarvis_slice_install), when it exists."""
+    if WINDOWS or not Path("/etc/systemd/system/jarvis.slice").exists():
+        return None
+    return "jarvis.slice"
 
 
 def start_detached(args: list, log_path: Path, env: dict = None, cwd: str = None) -> int:
@@ -1039,6 +1062,8 @@ class DockerBackend(Backend):
             args += ["-v", os.path.expanduser(volume)]
         if unit.spec.get("cpus"):
             args += ["--cpus", str(unit.spec["cpus"])]
+        if jarvis_slice():  # the CPU ceiling shared by every JARVIS process (scripts/lib.sh)
+            args += ["--cgroup-parent", jarvis_slice()]
         if unit.spec.get("memory"):
             args += ["--memory", str(unit.spec["memory"])]
         networks = list(self.config.docker.get("networks") or [])
@@ -1300,7 +1325,8 @@ class Agent:
         for label, unit in self.units.items():
             pending = sum(int(redis.call("LLEN", q) or 0) for q in unit.queues)
             mine = [w for w in workers if w["unit"] == label]
-            busy = {w["node"]: redis.busy(w["node"]) for w in mine if w.get("node")}
+            jobs = {w["node"]: redis.busy_jobs(w["node"]) for w in mine if w.get("node")}
+            busy = {node: len(ids) for node, ids in jobs.items()}
             if pending:
                 self.pending_since.setdefault(label, now)
             else:
@@ -1366,6 +1392,7 @@ class Agent:
                 "queues": unit.queues, "offers": unit.offer, "note": unit.note or None, "max": unit.max,
                 "always_on": unit.always_on, "start_delay_s": unit.start_delay_s, "pending": pending,
                 "status": status, "busy": sum(busy.values()),
+                "jobs": sorted({i for ids in jobs.values() for i in ids}),   # the node window's Jobs page
             }
 
         workers = self.backend.workers()
@@ -1466,6 +1493,9 @@ def agent_pidfile(config: Config) -> Path:
 def command_ensure(config: Config, config_path: Path) -> int:
     pidfile = agent_pidfile(config)
     if pidfile.exists() and pid_alive(int(pidfile.read_text()), "jarvis_node.py"):
+        return 0
+    if node_service_for(config_path):   # an old cron entry: systemd starts it (or it left the fleet)
+        print(f"started by {NODE_UNIT.name}, not here")
         return 0
     rotate_logs(config.state_dir / "logs", config.log_max_mb)
     python = sys.executable
@@ -1845,6 +1875,8 @@ def main() -> int:
             print("an agent already runs for this state_dir", file=sys.stderr)
             return 1
         pidfile.write_text(str(os.getpid()))
+        if os.getenv("INVOCATION_ID"):   # started by systemd: no ensure to rotate the logs first
+            rotate_logs(config.state_dir / "logs", config.log_max_mb)
         if WINDOWS:   # Ctrl-C stops it (stop_process), whoever started it
             import ctypes
             ctypes.windll.kernel32.SetConsoleCtrlHandler(None, 0)

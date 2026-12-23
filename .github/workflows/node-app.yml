@@ -1,0 +1,125 @@
+# The JARVIS fleet node app (the window, its agent and its first-run setup) for Windows and Linux:
+# built on every change to it, published as a GitHub release when a tag node-vX.Y.Z is pushed.
+#   git tag node-v0.1.0 && git push origin node-v0.1.0
+# Separate from deploy.yml: a tag deploys nothing to the hub.
+name: node-app
+on:
+  push:
+    tags: ["node-v*"]
+  pull_request:
+    paths: ["fleet/jarvis_node.py", "fleet/jarvis_node_gui.py", "packaging/**", ".github/workflows/node-app.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYINSTALLER: pyinstaller==6.22.3
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/node-v* ]]; then v="${GITHUB_REF_NAME#node-v}"
+          else v="0.0.0-dev.${GITHUB_RUN_NUMBER}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-22.04   # the oldest glibc it runs on: Ubuntu 22.04, Debian 12 and newer
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update -q && sudo apt-get install -yq tcl8.6 tk8.6
+      - run: pip install "$PYINSTALLER"
+      - name: Build the folder and the .deb
+        run: python packaging/build_node_app.py --version "$VERSION" --deb
+      - name: Build the single file
+        run: |
+          python packaging/build_node_app.py --version "$VERSION" --onefile
+          cp dist/onefile/JARVIS-Fleet-Node "dist/installers/JARVIS-Fleet-Node-$VERSION-linux-x86_64"
+      - name: Smoke test (no display needed)
+        run: |
+          for app in dist/JARVIS-Fleet-Node/JARVIS-Fleet-Node "dist/installers/JARVIS-Fleet-Node-$VERSION-linux-x86_64"; do
+            out="$("$app" -c "import jarvis_node_gui as g, tkinter; tkinter.Tcl(); assert g.FROZEN and g.AGENT_PATH.is_file(); print(g.APP_VERSION)")"
+            [ "$out" = "$VERSION" ] || { echo "unexpected version: $out"; exit 1; }
+            "$app" dist/JARVIS-Fleet-Node/_internal/jarvis_node.py --help >/dev/null
+          done
+          dpkg-deb -I dist/installers/*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/installers/*
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install "$env:PYINSTALLER"
+      - name: Build the folder
+        run: python packaging/build_node_app.py --version "$env:VERSION"
+      - name: Smoke test
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "smoke.txt"
+          $p = Start-Process -Wait -PassThru dist\JARVIS-Fleet-Node\JARVIS-Fleet-Node.exe -ArgumentList @("-c", "`"import jarvis_node_gui as g, tkinter; tkinter.Tcl(); open(r'$out', 'w').write(g.APP_VERSION)`"")
+          if ($p.ExitCode -ne 0) { throw "the app exited with $($p.ExitCode)" }
+          if ((Get-Content $out) -ne $env:VERSION) { throw "unexpected version: $(Get-Content $out)" }
+      - name: Installer (Inno Setup)
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE) { throw "choco install innosetup" } }
+          & $iscc "/DAppVersion=$env:VERSION" packaging\windows\jarvis-fleet-node.iss
+          if ($LASTEXITCODE) { throw "iscc failed" }
+          Compress-Archive -Path dist\JARVIS-Fleet-Node -DestinationPath "dist\installers\JARVIS-Fleet-Node-$env:VERSION-windows-x64-portable.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/installers/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/node-v')
+    needs: [version, linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: assets, merge-multiple: true }
+      - name: Checksums
+        run: cd assets && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Release
+        run: |
+          cat > notes.md <<EOF
+          The JARVIS fleet node app $VERSION: a window that sets a machine up as an AI server of a JARVIS hub
+          (paste the join code made on the hub with \`scripts/fleet-hub.sh add-worker NAME\`), then manages what
+          it offers. No Python needed to open it; the setup installs what the node needs.
+
+          - **Windows 10/11 (x64):** \`JARVIS-Fleet-Node-Setup-$VERSION.exe\` (for your user, no administrator
+            rights). Not code-signed: Windows SmartScreen may warn ("More info", then "Run anyway").
+            Portable: the \`.zip\`.
+          - **Ubuntu / Debian (22.04+, x64):** \`jarvis-fleet-node_*_amd64.deb\`: open it, or
+            \`sudo apt install ./jarvis-fleet-node_*_amd64.deb\`; then "JARVIS fleet node" in the applications.
+            Any other Linux: \`JARVIS-Fleet-Node-$VERSION-linux-x86_64\`, then \`chmod +x\` it and run it.
+          - macOS: not available.
+
+          Checksums: \`SHA256SUMS.txt\`.
+          EOF
+          gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
+            --title "JARVIS fleet node $VERSION" --notes-file notes.md

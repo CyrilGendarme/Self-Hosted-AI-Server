@@ -77,11 +77,12 @@ class ImageGenerateRequest(BaseModel):
 
 
 class VideoGenerateRequest(ImageGenerateRequest):
-    template: str | None = Field(None, description="Default animatediff_txt2vid, or the profile's")
-    frames: int | None = Field(None, ge=2, le=128)
+    template: str | None = Field(None, description="Default animatediff_txt2vid, or the profile's; wan22_5b when the "
+                                                   "profile has a reference image (its character as the first frame)")
+    frames: int | None = Field(None, ge=2, le=128, description="wan22_5b: 4n+1 (49 = 2 s, 121 = 5 s at 24 fps)")
     fps: int | None = Field(None, ge=1, le=60)
-    width: int | None = Field(None, ge=64, le=1024)
-    height: int | None = Field(None, ge=64, le=1024)
+    width: int | None = Field(None, ge=64, le=1280, description="wan22_5b: a multiple of 32, native 1280x704")
+    height: int | None = Field(None, ge=64, le=1280)
 
 
 KEYS = [f"{root} {mode}" for mode in ("major", "minor")
@@ -134,6 +135,54 @@ class MusicGenerateRequest(BaseModel):
         if "time_signature" in fixed:
             fixed["time_signature"] = str(fixed["time_signature"])  # a ComfyUI choice: "2", "3", "4", "6"
         return {**self.params, **fixed}
+
+
+class ShortVideoRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=2000, description="What the video shows: the character, the "
+                                                                       "action, the camera (used by every clip unless scenes is given)")
+    scenes: list[str] | None = Field(None, max_length=60, description="Prompts in order, spread over the clips "
+                                                                     "(e.g. 3 scenes over 9 clips: 3 clips each)")
+    seconds: float = Field(15, ge=2, le=300, description="Length; longer when the voice-over needs it")
+    script: str | None = Field(None, max_length=4000, description="Voice-over text; empty: no voice")
+    style: str | None = Field(None, max_length=300, description="Look of the whole video, added to the character and every "
+                                                                 "clip: \"simple flat 2D cartoon\", \"Roblox-style blocky 3D "
+                                                                 "avatar, plastic toy look\"...")
+    character: str | None = Field(None, max_length=1000, description="The character, drawn first with Qwen-Image when the "
+                                                                     "profile has no image: a clean first frame gives much "
+                                                                     "better faces than starting from text")
+    voice: str | None = Field(None, description="Voice of the voice-over (GET /api/v1/audio/voices, or clone:<name>); "
+                                                "default the voice profile's first voice")
+    voice_profile: str | None = Field(None, description="A tts profile: its voices (clone:<name>) and settings")
+    language: str | None = Field(None, description="Language of the script (fr, en...)")
+    music: bool = Field(True, description="Background music (ACE-Step 1.5 on the same ComfyUI)")
+    music_prompt: str | None = Field(None, max_length=512, description="Music style; default calm instrumental "
+                                                                       "background music")
+    music_profile: str | None = Field(None, description="A music profile: its style and reference track")
+    music_db: int = Field(-14, ge=-40, le=0, description="Music level under the voice, in dB")
+    width: int | None = Field(None, ge=256, le=1280, description="Generation width, a multiple of 32; default 480")
+    height: int | None = Field(None, ge=256, le=1280, description="Generation height; default 832 (vertical)")
+    output_width: int = Field(1080, ge=256, le=2160, description="Width of the MP4 (scaled, cropped to fit)")
+    output_height: int = Field(1920, ge=256, le=3840)
+    steps: int | None = Field(None, ge=1, le=50, description="Diffusion steps per clip; default 20 (fewer: faster)")
+    shot_clips: int = Field(2, ge=0, le=150, description="Clips chained in one shot (2 = 4 s); then, and at each new "
+                                                         "scene, a shot starts again from the character. Longer shots "
+                                                         "drift (colours, details); 0: one continuous shot")
+    seed: int | None = Field(None, description="-1 or empty: random; clip n uses seed + n")
+    template: str | None = Field(None, description="Video template; default wan22_5b, or the profile's")
+    params: dict[str, Any] = Field(default_factory=dict, description="Extra parameters of the video template")
+    profile: str | None = Field(None, description="A video profile: its character image (the first frame), "
+                                                  "its style (prompt_template)")
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.scenes is not None:
+            self.scenes = [s for s in self.scenes if s.strip()] or None
+        if self.script is not None and not self.script.strip():
+            self.script = None
+        for side in ("width", "height"):
+            if getattr(self, side) is not None and getattr(self, side) % 32:
+                raise ValueError(f"{side}: a multiple of 32")
+        return self
 
 
 class SpeechLine(BaseModel):
@@ -225,7 +274,10 @@ class ImageSettings(_Settings):
 
 
 class VideoSettings(_Settings):
-    template: str | None = None
+    template: str | None = Field(None, description="Default animatediff_txt2vid, or wan22_5b when the profile has "
+                                                   "a reference image")
+    prompt_template: str | None = Field(
+        None, description="Wraps every prompt, \"{prompt}\" marks where it goes: the fixed look of the profile")
     params: dict[str, Any] = Field(default_factory=dict, description="frames, fps, steps, negative_prompt...")
 
 
@@ -295,7 +347,8 @@ class ProfileOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     feedback: dict[str, int] | None = Field(None, description="Counts of ok / nok (GET one profile)")
-    references: list[dict[str, Any]] = Field(default_factory=list, description="Reference images: name, url")
+    references: list[dict[str, Any]] = Field(default_factory=list, description="References: name, url (and a voice's language). "
+                                                                             "Images (image, video), a track (music), voices (tts)")
 
 
     model_config = {"from_attributes": True}

@@ -7,20 +7,23 @@ Linux and Windows (Tk, standard library only; Linux needs the python3-tk package
                  Connect (joins: agent + autostart) / Disconnect (leaves: running jobs finish
                  first, autostart removed); join another hub with a join code
   Models         Ollama models installed here: pull, delete, choose which ones are offered;
-                 ComfyUI model packs (sd15, sdxl, animatediff, qwen21, ace15) and Piper voices: download
+                 ComfyUI model packs (sd15, sdxl, animatediff, qwen21, ace15, wan22) and Piper voices: download
   Capabilities   llm / comfy / tts / stt: on or off, jobs at once, always on, ComfyUI templates
                  (Save writes the configuration; the running agent reloads it by itself)
   Log            the agent's log, and the output of what this window ran
 
-Started by scripts/fleet-gui.sh / scripts/fleet-gui.ps1. The server must have been set up once
-(scripts/fleet-worker.sh / .ps1 install --join CODE ...): this window manages that setup.
+Started by scripts/fleet-gui.sh / scripts/fleet-gui.ps1, or as the standalone app
+(packaging/build_node_app.py). On a machine not set up yet it offers the first-run setup: a join code,
+then git, a clone and scripts/fleet-worker.sh / .ps1 install, which this window manages afterwards.
 """
 
+import base64
 import importlib.util
 import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -33,10 +36,16 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
+FROZEN = bool(getattr(sys, "frozen", False))  # the standalone app (packaging/build_node_app.py)
+HERE = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)  # the app: its bundle folder
+APP_HOME = Path(os.path.expanduser(os.getenv("JARVIS_NODE_STATE") or "~/.jarvis-node"))
+# The clone the scripts, engines and pins come from when no configuration names one: this checkout, or for
+# the app the one its first-run setup makes in the agent's folder.
+ROOT = APP_HOME / "repository" if FROZEN else HERE.parent
 AGENT_PATH = HERE / "jarvis_node.py"
 WINDOWS = os.name == "nt"
+REPOSITORY_URL = os.getenv("JARVIS_REPOSITORY_URL") or "https://github.com/CyrilGendarme/Self-Hosted-AI-Server.git"
+APP_VERSION = (HERE / "app_version.txt").read_text().strip() if (HERE / "app_version.txt").is_file() else "source"
 REFRESH_MS = 5000
 COMFY_PACKS = {  # scripts/download-comfy-models.*: name -> (versions.env file key, what for)
     "sd15": ("SD15_FILE", "SD 1.5, ~2 GB: images, edits (txt2img_sd15, img2img_sd15)"),
@@ -44,7 +53,246 @@ COMFY_PACKS = {  # scripts/download-comfy-models.*: name -> (versions.env file k
     "animatediff": ("ANIMATEDIFF_FILE", "AnimateDiff, ~1.8 GB + SD 1.5: video (animatediff_*)"),
     "qwen21": (None, "Qwen-Image 2.1 Turbo, ~17 GB: storyboards (qwen21, qwen21_edit)"),
     "ace15": (None, "ACE-Step 1.5 Turbo, ~10 GB: music, background tracks and songs (ace15_music)"),
+    "wan22": (None, "Wan 2.2 TI2V 5B, ~18 GB: video from text or a character image (wan22_5b)"),
+    "wan22_14b": (None, "Wan 2.2 I2V A14B, ~31 GB: better character video, NVIDIA 24 GB+ (wan22_14b_i2v)"),
 }
+
+CAPABILITY_INFO = {  # capability -> (title, what it does)
+    "llm": ("Chat", "Answers chat and completion requests with the Ollama models offered below."),
+    "comfy": ("Images, video and music", "Runs ComfyUI templates: pictures, short videos and background "
+              "music. One setting for the Images, Video and Music pages."),
+    "tts": ("Text to speech", "Reads text aloud with the Piper voices installed on this machine."),
+    "stt": ("Speech to text", "Transcribes audio with Whisper. The model downloads itself on the first job."),
+    "clone": ("Voice cloning", "Heavy: ~3.2 GB of models and PyTorch (~1 GB) on the first job, ~8 GB of RAM, "
+                               "slow without a GPU."),
+}
+PAGE_CAPABILITIES = {"chat": ("llm",), "images": ("comfy",), "video": ("comfy",), "music": ("comfy",), "tts": ("tts",), "stt": ("stt",), "clone": ("clone",)}
+
+JOB_KEY = "jarvis:fleet:job:{id}"   # the hub's card of a job (jarvis/fleet.py job_card)
+JOBS_LISTED = 200                   # waiting jobs read per queue (the oldest ones)
+LOG_ONLY_S = 120                    # a job the hub does not show yet: started this recently (worker log)
+
+
+def celery_job_id(raw: str) -> str | None:
+    """The job id of a Celery message waiting in a queue (jarvis.run_job's first argument). Its other
+    arguments (the lease token, the storage grants) are never read."""
+    try:
+        message = json.loads(raw)
+        if (message.get("headers") or {}).get("task") != "jarvis.run_job":
+            return None
+        body = message["body"]
+        if (message.get("properties") or {}).get("body_encoding") == "base64":
+            body = base64.b64decode(body).decode()
+        args = json.loads(body)[0]
+        return str(args[0]) if args else None
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+WORKER_TASK_LINE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[,.]\d+: \w+/[\w-]+\] "
+                              r"Task jarvis\.run_job\[([^\]]+)\] (\w+)")
+
+
+def open_tasks(log: Path, tail_bytes: int = 256 * 1024) -> list[float]:
+    """When the jobs a worker runs now started (epoch seconds, oldest first), from its Celery log: the
+    tasks received and not finished since the worker last started ("ready")."""
+    return [when for _, when in open_task_list(log, tail_bytes)]
+
+
+def open_task_list(log: Path, tail_bytes: int = 256 * 1024) -> list[tuple[str, float]]:
+    """open_tasks with the Celery task ids: [(task id, started)], oldest first."""
+    try:
+        with open(log, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - tail_bytes))
+            lines = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return []
+    started = {}
+    for line in lines:
+        if line.endswith(" ready."):
+            started.clear()
+            continue
+        m = WORKER_TASK_LINE.match(line)
+        if not m:
+            continue
+        when, task, event = m.groups()
+        if event == "received":
+            started[task] = time.mktime(time.strptime(when, "%Y-%m-%d %H:%M:%S"))
+        else:   # succeeded, raised, failed, retry, rejected, revoked
+            started.pop(task, None)
+    return sorted(started.items(), key=lambda kv: kv[1])
+
+
+def clock(timestamp, now: float | None = None) -> str:
+    """09:52:32 (1 min) today; 22/12 23:10 (10 h 42) before."""
+    if not timestamp:
+        return ""
+    now = now or time.time()
+    same_day = time.strftime("%Y%m%d", time.localtime(timestamp)) == time.strftime("%Y%m%d", time.localtime(now))
+    text = time.strftime("%H:%M:%S" if same_day else "%d/%m %H:%M", time.localtime(timestamp))
+    return f"{text} ({ago(timestamp, now)})"
+
+
+# The files of each pack under ComfyUI's models folder, as scripts/download-comfy-models.sh --list prints them
+PACK_FILE_KEYS = {
+    "sd15": ("checkpoints/", ("SD15_FILE",)),
+    "sdxl": ("checkpoints/", ("SDXL_FILE",)),
+    "animatediff": ("animatediff_models/", ("ANIMATEDIFF_FILE",)),
+    "qwen21": ("", ("QWEN21_UNET_FILE", "QWEN21_TE_FILE", "QWEN21_VAE_FILE")),
+    "ace15": ("", ("ACE15_UNET_FILE", "ACE15_TE1_FILE", "ACE15_TE2_FILE", "ACE15_VAE_FILE")),
+    "wan22": ("", ("WAN22_UNET_FILE", "WAN22_TE_FILE", "WAN22_VAE_FILE")),
+    "wan22_14b": ("", ("WAN22_14B_HIGH_FILE", "WAN22_14B_LOW_FILE", "WAN22_14B_LORA_HIGH_FILE",
+                       "WAN22_14B_LORA_LOW_FILE", "WAN22_14B_VAE_FILE", "WAN22_TE_FILE")),
+}
+PACK_NEEDS = {"animatediff": "sd15"}
+
+# The ComfyUI pages of the window: key -> (title, side bar, blurb, its packs, its templates' name prefixes).
+# One capability (comfy) and one card for the three; each page lists its own packs and templates.
+COMFY_PAGES = {
+    "images": ("Images", "Images", "ComfyUI pictures: from text, edits of a picture, storyboards with a "
+               "recurring character.", ("sd15", "sdxl", "qwen21"), ("txt2img", "img2img", "qwen21")),
+    "video": ("Video", "Video", "ComfyUI videos: short clips from text, from a character image, and short "
+              "videos with a voice-over and music.", ("animatediff", "wan22", "wan22_14b"),
+              ("animatediff", "wan22")),
+    "music": ("Music", "Music", "ComfyUI music: background tracks and songs.", ("ace15",), ("ace15",)),
+}
+# Packs one page lists that another page's work uses too: (pack, the other page) -> what for
+PACK_CROSSOVER = {
+    ("sd15", "video"): "AnimateDiff video runs on it",
+    ("qwen21", "video"): "short videos draw their character with it",
+    ("ace15", "video"): "short videos take their background music from it",
+}
+
+
+def comfy_page(name: str, kind: str = "pack") -> str:
+    """The page a pack or a template belongs on (Images when unknown)."""
+    for key, (*_, packs, prefixes) in COMFY_PAGES.items():
+        if name in packs if kind == "pack" else name.startswith(prefixes):
+            return key
+    return "images"
+
+
+def crossover(pack: str) -> str:
+    """'Also Video: ...' for a pack another page needs; '' otherwise."""
+    return "; ".join(f"Also {COMFY_PAGES[page][0]}: {why}" for (name, page), why in PACK_CROSSOVER.items()
+                     if name == pack)
+
+# Weak, medium, strong: a rough guide to pick by, not a benchmark (the window says so)
+LEVELS = ("strong", "medium", "weak")
+PACK_LEVEL = {"sd15": "weak", "animatediff": "weak", "sdxl": "medium", "ace15": "medium", "wan22": "medium",
+              "qwen21": "strong", "wan22_14b": "strong"}
+VOICE_LEVEL = {"x_low": "weak", "low": "weak", "medium": "medium", "high": "strong"}
+
+
+# Chat models to install from the window: (Ollama name, level, download size in GB, what it is). The sizes come
+# from registry.ollama.ai (2026-12-23); the levels follow chat_level (gemma4:e4b: Ollama reports 7.5 B).
+CHAT_CATALOG = [
+    ("qwen3:0.6b", "weak", 0.52, "Qwen3, tiny: quick tests"),
+    ("qwen3:1.7b", "weak", 1.36, "Qwen3, small"),
+    ("llama3.2:3b", "weak", 2.02, "Meta Llama 3.2"),
+    ("qwen3:4b-instruct", "weak", 2.5, "Qwen3, answers directly"),
+    ("qwen3:4b", "weak", 2.5, "Qwen3, thinks before answering: better reasoning, slower"),
+    ("gemma4:e2b", "weak", 4.59, "Google Gemma 4"),
+    ("qwen3:8b", "medium", 5.23, "Qwen3"),
+    ("gemma4:e4b", "medium", 6.58, "Google Gemma 4"),
+    ("qwen3:14b", "medium", 9.28, "Qwen3"),
+    ("mistral-small3.2:24b", "strong", 15.18, "Mistral Small 3.2"),
+    ("qwen3:30b", "strong", 18.56, "Qwen3"),
+    ("gemma4:26b", "strong", 18.73, "Google Gemma 4"),
+    ("qwen3:32b", "strong", 20.2, "Qwen3"),
+    ("gemma4:31b", "strong", 20.39, "Google Gemma 4"),
+]
+
+
+def chat_level(parameter_size: str) -> str:
+    """By size: under 5 B parameters weak, up to 15 B medium, more strong ("" unknown)."""
+    m = re.match(r"^([\d.]+)\s*([BM])", parameter_size or "", re.I)
+    if not m:
+        return ""
+    billions = float(m.group(1)) / (1000 if m.group(2).upper() == "M" else 1)
+    return "weak" if billions < 5 else "medium" if billions <= 15 else "strong"
+
+
+def whisper_level(name: str) -> str:
+    """tiny and base weak, small and medium medium, large and turbo strong (by size, not a benchmark)."""
+    known = next((level for n, _, level, *_ in WHISPER_CATALOG if n == name), None)
+    if known:
+        return known
+    base = name.rsplit("/", 1)[-1].removeprefix("faster-whisper-").removeprefix("distil-")
+    if base.startswith(("tiny", "base")):
+        return "weak"
+    if base.startswith(("small", "medium")):
+        return "medium"
+    return "strong" if base.startswith(("large", "turbo")) else ""
+
+
+WHISPER_REPO = "models--Systran--faster-whisper-"  # faster-whisper's own models in the Hugging Face cache
+# Whisper sizes a client can ask for: (name, Hugging Face repository, level, download GB, what for).
+# GB: model.bin + tokenizer and config files, from huggingface.co/api/models on 2026-12-23.
+WHISPER_CATALOG = [
+    ("tiny", "Systran/faster-whisper-tiny", "weak", 0.08, "Fastest, rough transcripts"),
+    ("base", "Systran/faster-whisper-base", "weak", 0.15, "Fast, rough transcripts"),
+    ("small", "Systran/faster-whisper-small", "medium", 0.49, "Good balance on a CPU"),
+    ("medium", "Systran/faster-whisper-medium", "medium", 1.53, "Better, about 3 times slower than small"),
+    ("turbo", "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "strong", 1.62, "Large v3 with a faster decoder"),
+    ("distil-large-v3", "Systran/faster-distil-whisper-large-v3", "strong", 1.52, "English only, fast"),
+    ("large-v3", "Systran/faster-whisper-large-v3", "strong", 3.09, "Best, slowest: a GPU helps"),
+]
+
+
+def whisper_name(repo: str) -> str:
+    """The cache folder's model name: models--Systran--faster-whisper-small -> small; another -> org/name."""
+    for name, hf_repo, *_ in WHISPER_CATALOG:
+        if repo == "models--" + hf_repo.replace("/", "--"):
+            return name
+    if repo.startswith(WHISPER_REPO):
+        return repo[len(WHISPER_REPO):]
+    return repo.removeprefix("models--").replace("--", "/")
+
+
+PACK_GB = re.compile(r",?\s*~([\d.]+) GB")  # "SD 1.5, ~2 GB: images" -> the download size, out of the text
+
+
+def cache_files(repo: Path) -> set[Path]:
+    """The files a model of a Hugging Face cache holds: its links resolved (to its blobs or the shared ones)."""
+    return {f.resolve() for f in repo.rglob("*") if f.is_file()}
+
+
+def level_order(level: str) -> int:
+    return LEVELS.index(level) if level in LEVELS else len(LEVELS)   # AnimateDiff animates the SD 1.5 checkpoint
+
+
+def pack_files(name: str, versions: dict) -> list[str]:
+    folder, keys = PACK_FILE_KEYS[name]
+    return [folder + versions[k].removeprefix("split_files/") for k in keys if versions.get(k)]
+
+
+def describe_queue(name: str) -> str:
+    """What a queue's jobs need, in words: llm.qwen3_14b -> chat with qwen3_14b."""
+    family, _, rest = name.partition(".")
+    if family == "llm":
+        return f"chat with {rest}" if rest else "chat"
+    if family == "comfy":
+        return f"ComfyUI {rest}" if rest else "ComfyUI workflow"
+    if family == "tts":
+        return f"cloned voice {rest[6:]}" if rest.startswith("clone.") else "voice cloning" if rest == "clone" \
+            else "text to speech"
+    if family == "stt":
+        return "speech to text"
+    return name
+
+
+def ago(timestamp, now: float | None = None) -> str:
+    """3 s, 12 min, 2 h 05: how long since timestamp (epoch seconds); "" when unknown."""
+    if not timestamp:
+        return ""
+    seconds = max(0, int((now or time.time()) - float(timestamp)))
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {seconds % 3600 // 60:02d}"
+
 
 VOICE_NAME = re.compile(r"^(([a-z]{2,3})_[A-Z]{2})-([^-/\\\s]+)-(x_low|low|medium|high)$")  # locale, family, speaker, quality
 VOICE_LANGUAGES = ("fr_FR", "en_US", "en_GB")  # listed first, in this order; the others after
@@ -121,6 +369,93 @@ class Controller:
         jn.write_config(path, raw, header)
         return path
 
+    # -- Settings: the window and the command line (jarvis_node_cli.py) change them the same way
+
+    @staticmethod
+    def capability_spec(cap: str, old=None, max_jobs: int | None = None, always_on: bool | None = None) -> dict:
+        """A capability's settings with the defaults of a new one: chat offers every model, ComfyUI every
+        template it can run, speech gets 4 GB of memory, voice cloning 10 GB."""
+        spec = {"max": old} if isinstance(old, int) else dict(old or {})
+        if max_jobs is not None:
+            spec["max"] = max(1, int(max_jobs))
+        spec["max"] = int(spec.get("max", 1))
+        spec["min"] = min(int(spec.get("min", 1)), spec["max"])
+        if always_on is True:
+            spec["always_on"] = True
+        elif always_on is False:
+            spec.pop("always_on", None)
+        if cap == "llm":
+            spec.setdefault("models", "auto")
+        if cap == "comfy":
+            spec.setdefault("templates", "auto")
+            spec.setdefault("raw", False)
+        if cap in ("tts", "stt"):
+            spec.setdefault("memory", "4g")
+        if cap == "clone":
+            spec.setdefault("memory", "10g")
+        return spec
+
+    def set_capability(self, cap: str, on: bool, max_jobs: int | None = None, always_on: bool | None = None) -> dict:
+        """Offer a capability (with these settings) or stop offering it; the capabilities saved."""
+        if cap not in CAPABILITY_INFO:
+            raise ValueError(f"No such capability: {cap!r} (one of {', '.join(CAPABILITY_INFO)})")
+        raw = self.raw_config()
+        caps = raw.setdefault("capabilities", {})
+        if on:
+            caps[cap] = self.capability_spec(cap, caps.get(cap), max_jobs, always_on)
+        else:
+            caps.pop(cap, None)
+        if not caps:
+            raise ValueError("This would offer nothing. To stop working for the hub, disconnect instead.")
+        self.save_raw_config(raw)
+        return caps
+
+    def set_llm_models(self, models) -> None:
+        """models: a list or "auto"; written to capabilities.llm.models (chat turned on if off)."""
+        raw = self.raw_config()
+        caps = raw.setdefault("capabilities", {})
+        spec = self.capability_spec("llm", caps.get("llm", {"max": 1}))
+        spec["models"] = models
+        caps["llm"] = spec
+        self.save_raw_config(raw)
+
+    def set_templates(self, templates=None, raw_workflows: bool | None = None) -> dict:
+        """templates: "auto" or a list (None: unchanged); raw_workflows: also raw ComfyUI workflows."""
+        raw = self.raw_config()
+        caps = raw.setdefault("capabilities", {})
+        if "comfy" not in caps:
+            raise ValueError("ComfyUI is not offered: offer it first (images, video and music).")
+        spec = self.capability_spec("comfy", caps["comfy"])
+        if templates is not None:
+            spec["templates"] = templates if templates == "auto" else sorted(set(templates))
+        if raw_workflows is not None:
+            spec["raw"] = bool(raw_workflows)
+        if spec["templates"] == [] and not spec["raw"]:
+            raise ValueError("ComfyUI would offer no template: choose some, or every template (auto).")
+        caps["comfy"] = spec
+        self.save_raw_config(raw)
+        return spec
+
+    def set_speakers(self, voice: str, speakers) -> None:
+        """The speakers of a multi-speaker Piper voice this server offers: "all" or a list of names."""
+        raw = self.raw_config()
+        caps = raw.setdefault("capabilities", {})
+        if "tts" not in caps:
+            raise ValueError("Text to speech is not offered: offer it first.")
+        spec = self.capability_spec("tts", caps["tts"])
+        voices = spec.get("voices", "auto")
+        voices = dict(voices) if isinstance(voices, dict) else {}
+        if speakers == "all":
+            voices.pop(voice, None)
+        else:
+            voices[voice] = list(speakers)
+        if voices:
+            spec["voices"] = voices
+        else:
+            spec.pop("voices", None)
+        caps["tts"] = spec
+        self.save_raw_config(raw)
+
     # -- Agent and tunnel
 
     def agent_pid(self, config) -> int | None:
@@ -132,17 +467,119 @@ class Controller:
         return pid if jn.pid_alive(pid, "jarvis_node.py") else None
 
     def autostart(self) -> bool | None:
-        """The cron entry (Linux) / scheduled task (Windows) that keeps the agent running."""
+        """The system service in the CPU ceiling, or the cron entry (Linux) / scheduled task (Windows) that
+        keeps the agent running."""
         try:
+            path = self.config_path()
+            if path and jn.node_service_for(path):
+                out = subprocess.run(["systemctl", "is-enabled", jn.NODE_UNIT.name], capture_output=True,
+                                     text=True, timeout=10)
+                return out.stdout.strip() == "enabled" and not (path.parent / "left").exists()
             if WINDOWS:
                 out = jn.run(["schtasks", "/Query", "/TN", "JARVIS fleet agent"], 30)
                 return out.returncode == 0
             if not shutil.which("crontab"):
                 return None
             out = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
-            return str(AGENT_PATH) in out.stdout and " ensure" in out.stdout
+            return bool(path) and f" ensure -c {path}" in out.stdout  # from any clone
         except (OSError, subprocess.SubprocessError):
             return None
+
+    def jobs(self) -> dict:
+        """The Jobs page: the jobs this server runs now, and those waiting in the queues it offers (the first
+        free server offering a queue takes its next job: this one or another). From the hub's Redis: the
+        agent's published state, the Celery queues, the hub's job cards (kind, times, progress; never a
+        job's content)."""
+        config = self.config()
+        r = self.redis(config)
+        try:
+            node = json.loads(r.call("GET", jn.NODE_KEY.format(name=config.name)) or "null") or {}
+            running = [{"id": job_id, "capability": label}
+                       for label, unit in sorted((node.get("units") or {}).items())
+                       for job_id in unit.get("jobs") or []]
+            # The workers' own heartbeats (jarvis:fleet:busy:<unit>-<tag>@<server>, scored by expiry): what an
+            # agent publishing no job ids (older versions) runs, and a job started since its last tick
+            known, now, cursor = {j["id"] for j in running}, time.time(), "0"
+            while True:
+                cursor, keys = r.call("SCAN", cursor, "MATCH", jn.BUSY_KEY.format(node=f"*@{config.name}"),
+                                      "COUNT", "500")
+                for key in keys:
+                    worker = key.rsplit(":", 1)[-1]
+                    pairs = r.call("ZRANGE", key, "0", "-1", "WITHSCORES") or []
+                    for job_id, expires in zip(pairs[::2], pairs[1::2]):
+                        if float(expires) > now and job_id not in known:
+                            known.add(job_id)
+                            running.append({"id": job_id, "capability": worker.split("-")[0], "node": worker})
+                if cursor == "0":
+                    break
+            waiting, more = [], {}
+            for queue_name in node.get("queues") or []:
+                total = int(r.call("LLEN", queue_name) or 0)
+                # Celery on Redis: LPUSH, workers BRPOP: the oldest message is the last one
+                entries = r.call("LRANGE", queue_name, str(-JOBS_LISTED), "-1") or []
+                for position, raw in enumerate(reversed(entries), start=1):
+                    job_id = celery_job_id(raw)
+                    if job_id:
+                        waiting.append({"id": job_id, "queue": queue_name, "position": position})
+                if total > len(entries):
+                    more[queue_name] = total - len(entries)
+            jobs = running + waiting
+            cards = r.call("MGET", *[JOB_KEY.format(id=j["id"]) for j in jobs]) if jobs else []
+        finally:
+            r.close()
+        for job, card in zip(jobs, cards):
+            try:
+                job.update(json.loads(card) if card else {})
+            except ValueError:
+                pass
+            job["card"] = bool(card)
+        # This machine's worker logs (process mode): when the jobs the hub shows started (it has no start time
+        # before its next version), and the jobs it does not show yet: a worker of that version marks a job
+        # busy at its first heartbeat, 20 s in, so a short job may never appear there
+        for capability in sorted({*(node.get("units") or {}), *(j["capability"] for j in running)}):
+            tasks = open_task_list(self.state_dir / "logs" / f"{capability}.log")
+            if not tasks:
+                continue
+            known = [j for j in running if j["capability"] == capability]  # older: marked busy after 20 s
+            untimed = [j for j in known if not j.get("started")]
+            if len(tasks) >= len(known):
+                for job, (_, when) in zip(untimed, tasks[:len(untimed)]):
+                    job["started"], job["started_from"] = when, "worker log"
+            for task_id, when in tasks[len(known):]:
+                if time.time() - when < LOG_ONLY_S:
+                    running.append({"id": task_id, "capability": capability, "started": when, "card": False,
+                                    "from_log": True, "node": f"{capability} worker (not on the hub yet)"})
+        return {"online": bool(node), "queues": node.get("queues") or [], "running": running,
+                "waiting": sorted(waiting, key=lambda j: (j.get("submitted") or float("inf"), j["position"])), "more": more}
+
+    def cpu_ceiling(self) -> dict | None:
+        """The CPU ceiling (jarvis.slice, Linux with systemd): its share of the CPU, and which of the
+        agent, ComfyUI and Ollama run inside it. None: no such thing here (Windows, macOS)."""
+        if WINDOWS or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
+            return None
+        out = {"percent": None, "cores": os.cpu_count() or 1, "inside": [], "outside": []}
+        try:
+            quota, period = Path("/sys/fs/cgroup/jarvis.slice/cpu.max").read_text().split()
+            if quota != "max":
+                out["percent"] = round(int(quota) / int(period) * 100 / out["cores"])
+        except (OSError, ValueError):
+            pass
+        markers = {"agent": ("jarvis_node.py", " run "), "ComfyUI": ("ComfyUI", "main.py"),
+                   "Ollama": ("ollama", " serve")}
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                cmd = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                group = (proc / "cgroup").read_text()
+            except OSError:
+                continue
+            for name, words in markers.items():
+                if all(w in cmd for w in words) and "jarvis_node_gui" not in cmd:
+                    (out["inside"] if "/jarvis.slice/" in group else out["outside"]).append(name)
+        out["inside"] = sorted(set(out["inside"]))
+        out["outside"] = sorted(set(out["outside"]) - set(out["inside"]))
+        return out
 
     def hub_env(self, config) -> dict:
         raw = jn.read_env_file(config.hub_env) if config.hub_env.exists() else {}
@@ -165,7 +602,7 @@ class Controller:
         return r
 
     def status(self) -> dict:
-        """Everything the Connection tab shows; never raises."""
+        """Everything the Overview shows; never raises."""
         out = {"configured": False, "state_dir": str(self.state_dir)}
         try:
             config = self.config()
@@ -180,6 +617,7 @@ class Controller:
                    repository=str(config.repository))
         out["agent_pid"] = self.agent_pid(config)
         out["autostart"] = self.autostart()
+        out["cpu"] = self.cpu_ceiling()
         if config.tunnel:
             port = int(config.tunnel["redis_port"])
             try:
@@ -206,12 +644,104 @@ class Controller:
 
     # -- Commands (each returns the command line; the window runs it and shows its output)
 
+    def repository(self) -> Path:
+        """The clone this node runs from (its configuration's node.repository): its engines, models, pins and
+        scripts. Not necessarily the clone of this window's code (another checkout, a worktree)."""
+        try:
+            configured = (self.raw_config().get("node") or {}).get("repository")
+        except Exception:
+            configured = None
+        if configured and (Path(configured) / "scripts").is_dir():
+            return Path(configured)
+        return ROOT
+
     def platform_script(self, *args) -> list:
         """scripts/fleet-worker.sh / .ps1: they also set up or remove the agent's autostart."""
         if WINDOWS:
             return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                    str(ROOT / "scripts" / "fleet-worker.ps1"), *args]
-        return ["bash", str(ROOT / "scripts" / "fleet-worker.sh"), *args]
+                    str(self.repository() / "scripts" / "fleet-worker.ps1"), *args]
+        return ["bash", str(self.repository() / "scripts" / "fleet-worker.sh"), *args]
+
+    def script_env(self) -> dict:
+        """For the scripts this window runs: the agent's folder this window manages (--state-dir), not the
+        default one; on Linux, sudo's password asked in a window (SUDO_ASKPASS)."""
+        return {"JARVIS_NODE_STATE": str(self.state_dir), **self.askpass_env()}
+
+    def askpass_env(self) -> dict:
+        """SUDO_ASKPASS: a small script that runs this window in --askpass mode (sudo calls it with no terminal)."""
+        if WINDOWS or not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+            return {}
+        if FROZEN:
+            program = [os.getenv("APPIMAGE") or sys.executable]
+        else:
+            program = [sys.executable, str(Path(__file__).resolve())]
+        wrapper = self.state_dir / "askpass.sh"
+        text = "#!/bin/sh\nexec " + " ".join(shlex.quote(p) for p in program) + ' --askpass "$@"\n'
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            if not wrapper.is_file() or wrapper.read_text() != text:
+                wrapper.write_text(text)
+            wrapper.chmod(0o700)
+        except OSError:
+            return {}
+        return {"SUDO_ASKPASS": str(wrapper)}
+
+    # -- First-run setup (the app: nothing but this window on the machine yet)
+
+    def setup_repository(self) -> Path:
+        """Where the first-run setup puts the code: the agent's folder for the app, else this checkout."""
+        return self.state_dir / "repository" if FROZEN else ROOT
+
+    def git(self) -> str | None:
+        found = shutil.which("git")
+        if found or not WINDOWS:
+            return found
+        for base in (os.getenv("ProgramFiles", r"C:\Program Files"), os.path.join(os.getenv("LOCALAPPDATA", ""), "Programs")):
+            exe = Path(base) / "Git" / "cmd" / "git.exe"  # installed a moment ago: not in this PATH yet
+            if exe.is_file():
+                return str(exe)
+        return None
+
+    @staticmethod
+    def git_install_command() -> list:
+        if WINDOWS:
+            return ["winget", "install", "--id", "Git.Git", "-e", "--source", "winget", "--silent",
+                    "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"]
+        for tool, command in (("apt-get", ["sudo", "apt-get", "install", "-y", "git"]),
+                              ("dnf", ["sudo", "dnf", "install", "-y", "git"]),
+                              ("pacman", ["sudo", "pacman", "-S", "--noconfirm", "git"]),
+                              ("zypper", ["sudo", "zypper", "--non-interactive", "install", "git"])):
+            if shutil.which(tool):
+                return command
+        raise RuntimeError("git is missing and no known package manager is: install git, then Set up again")
+
+    def clone_command(self) -> list:
+        """The JARVIS code: cloned the first time (blobs fetched as needed), updated after."""
+        git = self.git()
+        if not git:
+            raise RuntimeError("git is not installed")
+        repo = self.setup_repository()
+        if (repo / ".git").is_dir():
+            return [git, "-C", str(repo), "pull", "--ff-only"]
+        return [git, "clone", "--filter=blob:none", REPOSITORY_URL, str(repo)]
+
+    def install_command(self, code_file: Path, offers: dict) -> list:
+        """scripts/fleet-worker.sh / .ps1 install of the setup's clone, without questions.
+        offers: {"llm", "tts", "stt", "images"} -> bool."""
+        scripts = self.setup_repository() / "scripts"
+        if WINDOWS:
+            args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    str(scripts / "fleet-worker.ps1"), "install", "-JoinFile", str(code_file), "-Yes"]
+            flags = {"llm": ["-Llm", "default"], "tts": ["-Tts"], "stt": ["-Stt"], "images": ["-Images", "sd15"]}
+        else:
+            args = ["bash", str(scripts / "fleet-worker.sh"), "install", "--join-file", str(code_file), "--yes"]
+            flags = {"llm": ["--llm", "default"], "tts": ["--tts"], "stt": ["--stt"], "images": ["--images", "sd15"]}
+        for key, extra in flags.items():
+            if offers.get(key):
+                args += extra
+        if args[-1] in ("-Yes", "--yes"):
+            raise ValueError("Choose at least one thing this machine offers")
+        return args
 
     def connect_command(self) -> list:
         return self.platform_script("start")
@@ -220,7 +750,23 @@ class Controller:
         return self.platform_script("leave")
 
     def agent_command(self, *args) -> list:
-        return [sys.executable, str(AGENT_PATH), *args]
+        """The agent of the node's clone with the node's Python; the app's own copy when there is neither."""
+        if not FROZEN:
+            return [sys.executable, str(AGENT_PATH), *args]
+        agent = self.repository() / "fleet" / "jarvis_node.py"
+        python = self.agent_python()
+        if agent.is_file() and python:
+            return [python, str(agent), *args]
+        return [sys.executable, str(AGENT_PATH), *args]  # the app runs a .py file it is given (main)
+
+    def agent_python(self) -> str | None:
+        try:
+            configured = (self.raw_config().get("process") or {}).get("python")
+        except Exception:
+            configured = None
+        if configured and Path(configured).exists():
+            return configured
+        return None if WINDOWS else shutil.which("python3")
 
     def join_command(self, code_file: Path, raw: dict) -> list:
         """join with this server's current capabilities (fine-tuning is put back after: apply_capabilities)."""
@@ -307,26 +853,58 @@ class Controller:
     # -- ComfyUI and voices
 
     def engines_dir(self) -> Path:
-        return Path(os.getenv("JARVIS_ENGINES_DIR") or ROOT / "engines")
+        return Path(os.getenv("JARVIS_ENGINES_DIR") or self.repository() / "engines")
+
+    def pins(self) -> dict:
+        """versions.env: the node's clone wins; this window's pins name packs it may not know yet."""
+        versions = {}
+        for pins in dict.fromkeys((ROOT / "versions.env", self.repository() / "versions.env")):
+            if pins.exists():
+                versions.update(jn.read_env_file(pins))
+        return versions
+
+    def comfy_models_dir(self) -> Path:
+        return self.engines_dir() / "ComfyUI" / "models"
 
     def comfy_packs(self) -> list[dict]:
-        """The model packs of scripts/download-comfy-models.*, and whether this machine has them."""
-        versions = jn.read_env_file(ROOT / "versions.env") if (ROOT / "versions.env").exists() else {}
-        models = self.engines_dir() / "ComfyUI" / "models"
+        """The model packs of scripts/download-comfy-models.*: whether this machine has them (all their
+        files; None: some of them), and the disk space their files take here."""
+        versions, models = self.pins(), self.comfy_models_dir()
+        files = {name: pack_files(name, versions) for name in COMFY_PACKS}
+        present = {f for fs in files.values() for f in fs if (models / f).is_file()}
+        complete = {name for name, fs in files.items() if fs and all(f in present for f in fs)}
         out = []
-        for name, (key, what) in COMFY_PACKS.items():
-            installed = None
-            filename = versions.get(key) if key else None
-            if filename:
-                installed = any((models / sub / filename).is_file()
-                                for sub in ("checkpoints", "animatediff_models"))
-            elif name == "qwen21":
-                installed = any(models.glob("**/*qwen*image*")) if models.is_dir() else False
-            elif name == "ace15":
-                unet = versions.get("ACE15_UNET_FILE", "").removeprefix("split_files/")
-                installed = bool(unet) and (models / unet).is_file()
-            out.append({"name": name, "what": what, "installed": installed})
+        for name, (_, what) in COMFY_PACKS.items():
+            # its own files here: not those another complete pack uses (they stay when it goes)
+            shared = {f for f in files[name] if any(f in files[o] for o in complete if o != name)}
+            own = [f for f in files[name] if f in present and f not in shared]
+            installed = True if name in complete else None if own else False
+            out.append({"name": name, "what": what, "installed": installed, "files": files[name],
+                        "size": sum((models / f).stat().st_size for f in own),   # what removing it frees
+                        "shared": sorted(shared & present)})
         return out
+
+    def remove_pack(self, name: str) -> dict:
+        """Deletes a pack's files from this machine, except those another pack here still uses (the Wan text
+        encoder of the 5B and the 14B) when it is complete. {"removed": [paths], "kept": {path: [the packs using it]}, "freed": bytes}"""
+        packs = {p["name"]: p for p in self.comfy_packs()}
+        if name not in packs:
+            raise ValueError(f"no pack {name}")
+        models = self.comfy_models_dir()
+        # a file another complete pack uses stays (a half-removed pack keeps nothing)
+        others = {other: set(p["files"]) for other, p in packs.items() if other != name and p["installed"] is True}
+        out = {"removed": [], "kept": {}, "freed": 0}
+        for f in packs[name]["files"]:
+            users = sorted(other for other, files in others.items() if f in files)
+            path = models / f
+            if users:
+                out["kept"][f] = users
+            elif path.is_file():
+                out["freed"] += path.stat().st_size
+                path.unlink()
+                out["removed"].append(f)
+        return out
+
 
     def comfy_installed(self) -> bool:
         return (self.engines_dir() / "ComfyUI").is_dir()
@@ -337,7 +915,7 @@ class Controller:
             config = self.config()
             url, root = config.comfyui_url, config.repository
         except Exception:
-            url, root = "http://127.0.0.1:8188", ROOT
+            url, root = "http://127.0.0.1:8188", self.repository()
         names = sorted(jn.load_templates(root))
         try:
             runnable, lacking = jn.comfy_templates(url, root)
@@ -356,8 +934,98 @@ class Controller:
         folder = self.voices_dir()
         return sorted(p.name[:-5] for p in folder.glob("*.onnx")) if folder.is_dir() else []
 
+    def remove_voice(self, name: str) -> int:
+        """Deletes a Piper voice from this machine (its .onnx and .onnx.json) and its saved choice of speakers;
+        the bytes freed. The agent stops offering it at its next look."""
+        if not VOICE_NAME.match(name):
+            raise ValueError(f"Not a Piper voice name: {name!r}")
+        freed = 0
+        for path in (self.voices_dir() / f"{name}.onnx", self.voices_dir() / f"{name}.onnx.json"):
+            if path.is_file():
+                freed += path.stat().st_size
+                path.unlink()
+        raw = self.raw_config()
+        spec = (raw.get("capabilities") or {}).get("tts")
+        if isinstance(spec, dict) and isinstance(spec.get("voices"), dict) and name in spec["voices"]:
+            spec["voices"].pop(name)
+            if not spec["voices"]:
+                spec.pop("voices")
+            self.save_raw_config(raw)
+        return freed
+
+    def default_voice(self) -> str | None:
+        """The hub's default Piper voice (JARVIS_PIPER_DEFAULT_VOICE of the hub env)."""
+        try:
+            return self.hub_env(self.config()).get("JARVIS_PIPER_DEFAULT_VOICE") or None
+        except Exception:
+            return None
+
+    def whisper_dir(self) -> Path:
+        """Where workers keep Whisper models: models_dir/whisper (a Hugging Face cache)."""
+        try:
+            return self.config().models_dir / "whisper"
+        except Exception:
+            return ROOT / "models" / "whisper"
+
+    def whisper_settings(self) -> dict:
+        """What the hub gives its workers: the default model, the device and the precision."""
+        try:
+            env = self.hub_env(self.config())
+        except Exception:
+            env = {}
+        return {"model": env.get("JARVIS_WHISPER_MODEL") or "small",
+                "device": env.get("JARVIS_WHISPER_DEVICE") or "cpu",
+                "compute": env.get("JARVIS_WHISPER_COMPUTE_TYPE") or "int8"}
+
+    def whisper_models(self) -> list[dict]:
+        """The Whisper models downloaded here: {name, repo, size}, strongest first."""
+        folder = self.whisper_dir()
+        out = []
+        for repo in folder.glob("models--*") if folder.is_dir() else []:
+            if repo.is_dir():
+                out.append({"name": whisper_name(repo.name), "repo": repo.name,
+                            "size": sum(f.stat().st_size for f in cache_files(repo))})
+        return sorted(out, key=lambda m: (level_order(whisper_level(m["name"])), m["name"]))
+
+    def whisper_download_command(self, name: str) -> list:
+        """Downloads a Whisper model into the agent's models folder with the node's own Python (faster-whisper
+        is in its virtualenv), capped like every download of this window."""
+        python = self.state_dir / "venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
+        if not python.exists():
+            raise RuntimeError("The node has no Python environment yet: a worker downloads the model on its "
+                               "first job instead.")
+        if not re.fullmatch(r"[\w.\-/]+", name):
+            raise ValueError(f"Not a Whisper model name: {name!r}")
+        revision = self.pins().get("WHISPER_SMALL_REVISION", "") if name == "small" else ""
+        code = ("import sys; from faster_whisper.utils import download_model; "
+                "print(download_model(sys.argv[1], cache_dir=sys.argv[2], revision=sys.argv[3] or None))")
+        return [*([] if WINDOWS else self.capped()), str(python), "-c", code, name, str(self.whisper_dir()), revision]
+
+    def remove_whisper(self, name: str) -> int:
+        """Deletes a downloaded Whisper model (its folder, and its blobs no other model uses); the bytes freed.
+        A job that asks for it downloads it again."""
+        folder = self.whisper_dir()
+        model = next((m for m in self.whisper_models() if m["name"] == name), None)
+        if model is None:
+            raise ValueError(f"No Whisper model {name!r} here")
+        repo = folder / model["repo"]
+        others = set()
+        for other in folder.glob("models--*"):
+            if other.is_dir() and other.name != repo.name:
+                others |= cache_files(other)
+        freed = 0
+        for f in cache_files(repo) - others:
+            if folder.resolve() in f.parents:  # never outside the cache
+                freed += f.stat().st_size
+                f.unlink()
+                for extra in (f.with_name(f.name + ".refs"), f.with_name(f.name + ".lock")):
+                    extra.unlink(missing_ok=True)
+        shutil.rmtree(repo)
+        shutil.rmtree(folder / ".locks" / repo.name, ignore_errors=True)
+        return freed
+
     def voices_revision(self) -> str:
-        path = ROOT / "versions.env"
+        path = self.repository() / "versions.env"
         return (jn.read_env_file(path).get("PIPER_VOICES_REVISION") or "main") if path.exists() else "main"
 
     def voices_index(self) -> dict | None:
@@ -385,7 +1053,7 @@ class Controller:
 
     def pinned_voices(self) -> set[str]:
         """requirements/piper-voices.lock: the voices whose download is checksum-verified."""
-        lock = ROOT / "requirements" / "piper-voices.lock"
+        lock = self.repository() / "requirements" / "piper-voices.lock"
         if not lock.is_file():
             return set()
         return {line.split()[0] for line in lock.read_text(encoding="utf-8").splitlines()
@@ -520,12 +1188,28 @@ class Controller:
 
     def download_script(self, kind: str, *args) -> list:
         name = {"comfy": "download-comfy-models", "voice": "download-piper-voice"}[kind]
+        if not WINDOWS:  # outside jarvis.slice (only root puts a process there): under one core, lowest priority
+            return [*self.capped(), "bash", str(self.repository() / "scripts" / f"{name}.sh"),
+                    *((*args, str(self.voices_dir())) if kind == "voice" else args)]
         if kind == "voice":
             args = (*args, str(self.voices_dir()))  # into the agent's models folder, not this clone's
         if WINDOWS:
             return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                    str(ROOT / "scripts" / f"{name}.ps1"), *args]
-        return ["bash", str(ROOT / "scripts" / f"{name}.sh"), *args]
+                    str(self.repository() / "scripts" / f"{name}.ps1"), *args]
+        return ["bash", str(self.repository() / "scripts" / f"{name}.sh"), *args]
+
+    @staticmethod
+    def capped() -> list:
+        """A prefix for a command this window runs: at most 90 % of one core (a user scope), idle priority."""
+        prefix = []
+        if shutil.which("systemd-run") and os.getenv("XDG_RUNTIME_DIR"):
+            prefix += ["systemd-run", "--user", "--scope", "--quiet", "-p",
+                       f"CPUQuota={int(os.getenv('JARVIS_CPU_PERCENT') or 90)}%"]
+        if shutil.which("nice"):
+            prefix += ["nice", "-n", "19"]
+        if shutil.which("ionice"):
+            prefix += ["ionice", "-c", "3"]
+        return prefix
 
     def agent_log(self, lines: int = 300) -> str:
         path = self.state_dir / "logs" / "agent.log"
@@ -587,14 +1271,16 @@ def play_audio(path: Path) -> None:
 # region Window
 
 
-def run_streaming(cmd: list, emit) -> int:
-    """Runs cmd, sending each output line to emit(line); its exit code."""
+def run_streaming(cmd: list, emit, env: dict | None = None) -> int:
+    """Runs cmd (env: added variables), sending each output line to emit(line); its exit code."""
     kwargs = {}
     if WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    env = {**os.environ, "PYTHONUNBUFFERED": "1", "ASSUME_YES": "1"}
+    else:  # no controlling terminal: sudo asks for the password with SUDO_ASKPASS (a window), never unseen
+        kwargs["start_new_session"] = True
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "ASSUME_YES": "1", **(env or {})}
     process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               cwd=str(ROOT), env=env, **kwargs)
+                               cwd=str(ROOT if ROOT.is_dir() else Path.home()), env=env, **kwargs)
     for raw in process.stdout:
         emit(raw.decode(errors="replace").rstrip())
     return process.wait()
@@ -611,44 +1297,551 @@ class App:
         self.events: queue.Queue = queue.Queue()
         self.busy = set()          # names of the long tasks running (one at a time per name)
         self.raw = {}              # the configuration as last read
-        self.dirty = False         # Capabilities edited, not saved
+        self.loading = False       # load_capabilities is setting the controls: no save
+        self.save_job = None       # the pending autosave (after id)
+        self.units = {}            # capability -> its unit as the agent published it ({} offline)
+        self.online = False
+        self.summary = {}          # capability -> one line on its models, templates or voices
+        self.pages = {}            # page key -> frame
+        self.page = tk.StringVar(value="overview")
+        self.installed_models: list = []
 
-        root.title("JARVIS fleet node")
-        root.geometry("980x680")
-        root.minsize(820, 560)
-        style = ttk.Style()
-        if "clam" in style.theme_names() and not WINDOWS:
-            style.theme_use("clam")
-        style.configure("Big.TLabel", font=("TkDefaultFont", 13, "bold"))
-        style.configure("Good.TLabel", foreground="#1a7f37")
-        style.configure("Bad.TLabel", foreground="#b42318")
-        style.configure("Warn.TLabel", foreground="#9a6700")
+        root.title("JARVIS fleet node" + (f" {APP_VERSION}" if FROZEN else ""))
+        root.geometry("1120x760")
+        root.minsize(940, 640)
+        self.styles()
 
-        header = ttk.Frame(root, padding=(12, 10))
+        header = ttk.Frame(root, padding=(16, 12, 16, 10))
         header.pack(fill="x")
-        self.headline = ttk.Label(header, text="…", style="Big.TLabel")
-        self.headline.pack(side="left")
-        self.connect_btn = ttk.Button(header, text="Connect", command=self.connect)
+        titles = ttk.Frame(header)
+        titles.pack(side="left", fill="x", expand=True)
+        self.headline = ttk.Label(titles, text="\u2026", style="Big.TLabel")
+        self.headline.pack(anchor="w")
+        self.subline = ttk.Label(titles, text="", style="Hint.TLabel")
+        self.subline.pack(anchor="w")
+        self.connect_btn = ttk.Button(header, text="Connect", style="Accent.TButton", command=self.connect)
         self.disconnect_btn = ttk.Button(header, text="Disconnect", command=self.disconnect)
-        ttk.Button(header, text="Refresh", command=self.refresh).pack(side="right")
-        self.disconnect_btn.pack(side="right", padx=4)
-        self.connect_btn.pack(side="right", padx=4)
+        ttk.Button(header, text="\u21bb Refresh", command=self.refresh_all).pack(side="right")
+        self.disconnect_btn.pack(side="right", padx=6)
+        self.connect_btn.pack(side="right")
+        ttk.Separator(root).pack(fill="x")
 
-        self.tabs = ttk.Notebook(root)
-        self.tabs.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        self.build_connection()
-        self.build_models()
-        self.build_capabilities()
-        self.build_log()
-
-        self.status_bar = ttk.Label(root, text="", anchor="w", padding=(10, 2))
+        self.status_bar = ttk.Label(root, text="", anchor="w", padding=(14, 4), style="Hint.TLabel")
         self.status_bar.pack(fill="x", side="bottom")
+        ttk.Separator(root).pack(fill="x", side="bottom")
+
+        body = ttk.Frame(root)
+        body.pack(fill="both", expand=True)
+        self.nav = ttk.Frame(body, style="Side.TFrame", padding=(8, 12))
+        self.nav.pack(side="left", fill="y")
+        ttk.Separator(body, orient="vertical").pack(side="left", fill="y")
+        self.content = ttk.Frame(body)
+        self.content.pack(side="left", fill="both", expand=True)
+
+        self.nav_buttons = {}
+        self.build_overview()
+        self.build_jobs()
+        self.nav_heading("Capabilities")
+        self.build_chat()
+        for key in COMFY_PAGES:
+            self.build_comfy(key)
+        self.build_tts()
+        self.build_stt()
+        self.build_clone()
+        self.nav_heading("")
+        self.build_log()
+        self.show_page()
 
         root.after(100, self.pump)
         self.refresh()
         self.load_capabilities()
         self.refresh_models()
         root.after(REFRESH_MS, self.tick)
+
+    def styles(self):
+        ttk = self.ttk
+        style = ttk.Style()
+        if "clam" in style.theme_names() and not WINDOWS:
+            style.theme_use("clam")
+        base = style.lookup("TFrame", "background") or "#dcdad5"
+        card, side = "#ffffff", "#e9e7e2"
+        colours = {"Good": "#1a7f37", "Bad": "#b42318", "Warn": "#9a6700"}
+        style.configure("Big.TLabel", font=("TkDefaultFont", 15, "bold"))
+        for tone, colour in colours.items():
+            style.configure(f"{tone}.TLabel", foreground=colour)
+            style.configure(f"Head{tone}.TLabel", font=("TkDefaultFont", 15, "bold"), foreground=colour)
+            style.configure(f"Card{tone}.TLabel", foreground=colour, background=card)
+        style.configure("Hint.TLabel", foreground="#666")
+        style.configure("Key.TLabel", foreground="#555")
+        style.configure("Page.TLabel", font=("TkDefaultFont", 16, "bold"))
+        style.configure("Section.TLabel", font=("TkDefaultFont", 11, "bold"))
+        style.configure("Card.TFrame", background=card, relief="solid", borderwidth=1)
+        style.configure("Card.TLabel", background=card)
+        style.configure("CardTitle.TLabel", background=card, font=("TkDefaultFont", 12, "bold"))
+        style.configure("CardHint.TLabel", background=card, foreground="#666")
+        style.configure("Card.TCheckbutton", background=card)
+        style.map("Card.TCheckbutton", background=[("active", card)])
+        style.configure("Side.TFrame", background=side)
+        style.configure("SideHead.TLabel", background=side, foreground="#777", font=("TkDefaultFont", 9, "bold"))
+        style.configure("Nav.Toolbutton", anchor="w", padding=(12, 7), background=side, relief="flat",
+                        font=("TkDefaultFont", 10))
+        style.map("Nav.Toolbutton", background=[("selected", card), ("active", "#f4f3f0")],
+                  relief=[("selected", "flat")])
+        style.configure("Treeview", rowheight=24)
+        style.configure("Accent.TButton", font=("TkDefaultFont", 10, "bold"))
+        style.configure("Link.TButton", padding=(8, 2))
+        self.card_bg, self.base_bg = card, base
+
+    # -- Navigation
+
+    def nav_heading(self, text: str):
+        label = self.ttk.Label(self.nav, text=text.upper(), style="SideHead.TLabel", padding=(12, 14, 0, 4))
+        label.pack(fill="x")
+
+    def add_page(self, key: str, title: str, nav: str, blurb: str = ""):
+        """A page of the window and its button in the side bar; returns the frame to fill."""
+        ttk = self.ttk
+        page = ttk.Frame(self.content, padding=(18, 14, 18, 12))
+        self.pages[key] = page
+        button = ttk.Radiobutton(self.nav, text=nav, value=key, variable=self.page, style="Nav.Toolbutton",
+                                 command=self.show_page, width=22)
+        button.pack(fill="x", pady=1)
+        self.nav_buttons[key] = (button, nav)
+        ttk.Label(page, text=title, style="Page.TLabel").pack(anchor="w")
+        if blurb:
+            ttk.Label(page, text=blurb, style="Hint.TLabel", wraplength=820, justify="left").pack(anchor="w")
+        ttk.Frame(page, height=10).pack()
+        return page
+
+    def show_page(self, key: str | None = None):
+        if key:
+            self.page.set(key)
+        for name, page in self.pages.items():
+            if name != self.page.get():
+                page.pack_forget()
+        self.pages[self.page.get()].pack(fill="both", expand=True)
+        if self.page.get() == "log":
+            self.background("log", self.c.agent_log, self.show_agent_log)
+        if self.page.get() == "jobs":
+            self.refresh_jobs()
+
+    def current_tab(self) -> str:
+        return self.page.get()
+
+    def go(self, key: str):
+        return lambda: self.show_page(key)
+
+    # -- Building blocks
+
+    def section(self, parent, title: str, expand: bool = False, action=None, **pack):
+        """A titled group: returns the frame to fill. action: (text, command) at the right of the title."""
+        ttk = self.ttk
+        outer = ttk.Frame(parent)
+        outer.pack(fill="both" if expand else "x", expand=expand, **{"pady": (0, 12), **pack})
+        head = ttk.Frame(outer)
+        head.pack(fill="x", pady=(0, 4))
+        ttk.Label(head, text=title, style="Section.TLabel").pack(side="left")
+        if action:
+            ttk.Button(head, text=action[0], command=action[1], style="Link.TButton").pack(side="right")
+        body = ttk.Frame(outer)
+        body.pack(fill="both", expand=True)
+        body.outer = outer
+        return body
+
+    def hint(self, parent, text: str, wrap: int = 820, style: str = "Hint.TLabel"):
+        label = self.ttk.Label(parent, text=text, style=style, wraplength=wrap, justify="left")
+        label.pack(anchor="w", pady=(4, 0))
+        return label
+
+    def tree(self, parent, columns, height: int, **kw):
+        """A Treeview with a vertical scrollbar; columns: (id, title, width, stretch), "#0" first."""
+        box = self.ttk.Frame(parent)
+        box.pack(fill="both", expand=True, pady=(0, 6))
+        view = self.ttk.Treeview(box, columns=[c[0] for c in columns[1:]], height=height, **kw)
+        for col, title, width, stretch in columns:
+            view.heading(col, text=title, anchor="w")
+            view.column(col, width=width, stretch=stretch, anchor="center" if title == "\U0001F50A" else "w")
+        view.pack(side="left", fill="both", expand=True)
+        bar = self.ttk.Scrollbar(box, orient="vertical", command=view.yview)
+        view.configure(yscrollcommand=bar.set)
+        bar.pack(side="left", fill="y")
+        return view
+
+    def model_tabs(self, parent, title: str, name: str, download, remove, extra_here=(), extra_more=(),
+                   height: int = 7, listen: bool = False, here_options: bool = False, more_options: bool = False):
+        """The one shape of every list of models: a status line, then two tabs. 'On this machine' (Remove from
+        this machine) and 'Install more' (Download selected), both Name | (\U0001F50A) | Level | Size | extra |
+        What for. Returns its parts: here, more (the lists), *_options, *_buttons, note, box, tabs."""
+        ttk = self.ttk
+        box = self.section(parent, title, expand=True, pady=0, action=("\u21bb Refresh", self.refresh_models))
+        note = ttk.Label(box, text="", wraplength=820, justify="left")
+        note.pack(anchor="w", pady=(0, 4))
+        tabs = ttk.Notebook(box)
+        tabs.pack(fill="both", expand=True)
+        parts = {"box": box, "note": note, "tabs": tabs}
+        for key, label, size, extra, command, button, options in (
+                ("here", "On this machine", "Size", extra_here, remove, "Remove from this machine\u2026",
+                 here_options),
+                ("more", "Install more", "Download", extra_more, download, "Download selected", more_options)):
+            frame = ttk.Frame(tabs, padding=(8, 6))
+            tabs.add(frame, text=label)
+            if options:
+                parts[f"{key}_options"] = ttk.Frame(frame)
+                parts[f"{key}_options"].pack(fill="x", pady=(0, 4))
+            columns = [("#0", name, 210, False), *([("listen", "\U0001F50A", 40, False)] if listen else []),
+                       ("level", "Level", 70, False), ("size", size, 85, False), *extra,
+                       ("what", "What for", 260, True)]
+            parts[key] = self.tree(frame, columns, height, selectmode="extended")
+            buttons = ttk.Frame(frame)
+            buttons.pack(fill="x")
+            parts[f"{key}_button"] = ttk.Button(buttons, text=button, command=command)
+            parts[f"{key}_button"].pack(side="left", padx=(0, 6))
+            parts[f"{key}_buttons"] = buttons
+        return parts
+
+    def fill_tabs(self, parts: dict, here: list, more: list):
+        """here, more: [(iid, values)]; the tabs' titles count them."""
+        self.fill(parts["here"], here)
+        self.fill(parts["more"], more)
+        parts["tabs"].tab(0, text=f"On this machine ({len(here)})")
+        parts["tabs"].tab(1, text=f"Install more ({len(more)})")
+
+    def by_name(self, parent, command, width: int = 22):
+        """'Another, by name: [   ] Download' at the right of an options line; returns its text variable."""
+        ttk, tk = self.ttk, self.tk
+        var = tk.StringVar()
+        ttk.Button(parent, text="Download", command=command).pack(side="right")
+        entry = ttk.Entry(parent, textvariable=var, width=width)
+        entry.pack(side="right", padx=4)
+        entry.bind("<Return>", lambda e: command())
+        ttk.Label(parent, text="Another, by name:").pack(side="right")
+        return var
+
+    def capability_card(self, parent, cap: str):
+        """Offer it or not, how many jobs at once, a worker kept running; its live state from the hub."""
+        ttk, tk = self.ttk, self.tk
+        title, blurb = CAPABILITY_INFO[cap]
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(14, 10))
+        card.pack(fill="x", pady=(0, 12))
+        top = ttk.Frame(card, style="Card.TFrame", borderwidth=0)
+        top.pack(fill="x")
+        ttk.Label(top, text=title, style="CardTitle.TLabel").pack(side="left")
+        state = ttk.Label(top, text="", style="CardHint.TLabel")
+        state.pack(side="right")
+        self.hint(card, blurb, wrap=780, style="CardHint.TLabel")
+        row = ttk.Frame(card, style="Card.TFrame", borderwidth=0)
+        row.pack(fill="x", pady=(8, 0))
+        v = self.cap_vars.get(cap) or {"on": tk.BooleanVar(), "max": tk.IntVar(value=1),
+                                       "always_on": tk.BooleanVar()}   # a card on several pages: one setting
+        ttk.Checkbutton(row, text="Offer to the hub", variable=v["on"], style="Card.TCheckbutton").pack(side="left")
+        ttk.Label(row, text="Jobs at once", style="Card.TLabel").pack(side="left", padx=(24, 6))
+        ttk.Spinbox(row, from_=1, to=16, width=4, textvariable=v["max"]).pack(side="left")
+        ttk.Checkbutton(row, text="Keep a worker running (faster first job, holds memory)",
+                        variable=v["always_on"], style="Card.TCheckbutton").pack(side="left", padx=(24, 0))
+        offers = ttk.Label(card, text="", style="CardHint.TLabel", wraplength=780, justify="left")
+        offers.pack(anchor="w", pady=(6, 0))
+        if cap not in self.cap_vars:
+            for var in v.values():
+                var.trace_add("write", lambda *_: self.mark_dirty())
+        self.cap_vars[cap] = v
+        self.cap_state.setdefault(cap, []).append((state, offers))
+
+    # -- Overview
+
+    def build_overview(self):
+        ttk = self.ttk
+        self.cap_vars, self.cap_state, self.overview_cards = {}, {}, {}
+        page = self.add_page("overview", "Overview", "\u2302  Overview",
+                             "What this server offers to the hub, and how it is doing. Each capability has "
+                             "its own page on the left.")
+        grid = ttk.Frame(page)
+        grid.pack(fill="x", pady=(0, 14))
+        for i, (cap, key) in enumerate((("llm", "chat"), ("comfy", "images"), ("tts", "tts"),
+                                        ("stt", "stt"), ("clone", "clone"))):
+            card = ttk.Frame(grid, style="Card.TFrame", padding=(14, 10))
+            card.grid(row=i // 3, column=i % 3, sticky="nsew", padx=(0 if i % 3 == 0 else 6, 0), pady=(0, 8))
+            grid.columnconfigure(i % 3, weight=1, uniform="cards")
+            top = ttk.Frame(card, style="Card.TFrame", borderwidth=0)
+            top.pack(fill="x")
+            ttk.Button(top, text="Open \u203a", style="Link.TButton", width=7, command=self.go(key)).pack(
+                side="right")  # packed first: the title gives way, not the button
+            ttk.Label(top, text=CAPABILITY_INFO[cap][0], style="CardTitle.TLabel").pack(side="left")
+            state = ttk.Label(card, text="", style="Card.TLabel", wraplength=250, justify="left")
+            state.pack(anchor="w", pady=(4, 0))
+            detail = ttk.Label(card, text="", style="CardHint.TLabel", wraplength=250, justify="left")
+            detail.pack(anchor="w", pady=(2, 0))
+            self.overview_cards[cap] = (state, detail)
+
+        bottom = ttk.Frame(page)
+        bottom.pack(fill="both", expand=True)
+        box = self.section(bottom, "Connection", side="left", padx=(0, 14))
+        box.outer.pack_configure(fill="both", expand=True)
+        self.fields = {}
+        rows = [("name", "Server"), ("hub", "Hub"), ("agent", "Agent"), ("autostart", "Autostart"),
+                ("tunnel", "Tunnel"), ("redis", "Hub reachable"), ("version", "Code version"),
+                ("queues", "Offered queues"), ("cpu", "CPU ceiling"), ("config", "Configuration")]
+        box.columnconfigure(1, weight=1)
+        for i, (key, label) in enumerate(rows):
+            ttk.Label(box, text=label, style="Key.TLabel").grid(row=i, column=0, sticky="nw", pady=2)
+            value = ttk.Label(box, text="\u2026", anchor="w", wraplength=560, justify="left")
+            value.grid(row=i, column=1, sticky="w", padx=(14, 0), pady=2)
+            self.fields[key] = value
+        actions = self.section(bottom, "Actions", side="left")
+        actions.outer.pack_configure(fill="y")
+        self.join_btn = ttk.Button(actions, text="Join a hub with a join code\u2026", command=self.join_dialog)
+        self.join_btn.pack(fill="x")
+        ttk.Button(actions, text="Check tunnel, hub and engines", command=self.check).pack(fill="x", pady=6)
+        ttk.Button(actions, text="Open the log", command=self.go("log")).pack(fill="x")
+
+    def check(self):
+        self.run_command("check", self.c.agent_command("check", "-c", str(self.c.config_path())), title="Check")
+        self.show_page("log")
+
+    def update_overview(self):
+        """The cards, the capability pages' state lines and the side bar, from the saved configuration and
+        what the agent published."""
+        caps = self.raw.get("capabilities") or {}
+        for cap in CAPABILITY_INFO:
+            on = cap in caps
+            unit = self.units.get(cap)
+            if not on:
+                text, style, offers = "Off", "Hint", ""
+            elif unit:
+                status = str(unit.get("status") or "?")
+                text = f"On \u00b7 {status}"
+                if unit.get("busy"):
+                    text += f" \u00b7 {unit['busy']} busy"
+                if unit.get("pending"):
+                    text += f" \u00b7 {unit['pending']} waiting"
+                style = "Bad" if status.startswith("failed") else "Good"
+                offers = ", ".join(unit.get("offers") or [])
+                offers = ("Offers " + offers if offers else "Offers nothing yet") + (
+                    f"  ({unit['note']})" if unit.get("note") else "")
+            else:
+                text = "On \u00b7 agent not connected" if not self.online else "On \u00b7 starting"
+                style, offers = "Warn", ""
+            state, detail = self.overview_cards[cap]
+            state.config(text=text, style=f"Card{style}.TLabel" if style != "Hint" else "CardHint.TLabel")
+            detail.config(text=self.summary.get(cap, ""))
+            for label, offers_label in self.cap_state[cap]:
+                label.config(text=text, style=f"Card{style}.TLabel" if style != "Hint" else "CardHint.TLabel")
+                offers_label.config(text=offers)
+                if offers:
+                    offers_label.pack(anchor="w", pady=(6, 0))
+                else:
+                    offers_label.pack_forget()
+        for key, (button, text) in self.nav_buttons.items():
+            group = PAGE_CAPABILITIES.get(key)
+            if group:
+                button.config(text=("\u25cf  " if any(c in caps for c in group) else "\u25cb  ") + text)
+
+    # -- Jobs
+
+    def build_jobs(self):
+        ttk = self.ttk
+        page = self.add_page("jobs", "Jobs", "\u25b6  Jobs",
+                             "What this server works on now, and the jobs waiting that it can take. A waiting "
+                             "job goes to the first free server offering its queue: this one or another.")
+        self.jobs_note = ttk.Label(page, text="", style="Hint.TLabel", wraplength=820, justify="left")
+        self.jobs_note.pack(anchor="w", pady=(0, 8))
+        box = self.section(page, "Working on now", expand=True)
+        self.running_view = self.tree(box, (("#0", "Job", 110, False), ("kind", "Kind", 150, False),
+                                            ("what", "Needs", 180, True), ("started", "Started", 140, False),
+                                            ("progress", "Progress", 70, False), ("worker", "Worker", 170, False)), 4)
+        box = self.section(page, "Waiting, that this server can take", expand=True, pady=0)
+        self.waiting_view = self.tree(box, (("#0", "Job", 110, False), ("kind", "Kind", 150, False),
+                                            ("what", "Needs", 200, True), ("waiting", "Waiting since", 140, False),
+                                            ("place", "Place in its queue", 130, False)), 6)
+        row = ttk.Frame(box)
+        row.pack(fill="x")
+        ttk.Button(row, text="Copy the job id", command=self.copy_job_id).pack(side="left")
+        self.jobs_more = ttk.Label(row, text="", style="Hint.TLabel")
+        self.jobs_more.pack(side="left", padx=10)
+        for view in (self.running_view, self.waiting_view):
+            view.bind("<Double-1>", lambda e: self.copy_job_id())
+
+    def refresh_jobs(self):
+        self.background("jobs", self.c.jobs, self.show_jobs)
+
+    def show_jobs(self, result):
+        for view in (self.running_view, self.waiting_view):
+            view.delete(*view.get_children())
+        if isinstance(result, Exception):
+            self.jobs_note.config(text=f"The hub's queues cannot be read: {result}", style="Bad.TLabel")
+            self.set_jobs_count(None)
+            return
+        now = time.time()
+        for job in result["running"]:
+            progress = job.get("progress")
+            self.running_view.insert("", "end", iid=f"r{job['id']}", text=job["id"][:8], values=(
+                (job.get("kind") or "?").replace("_", " "), describe_queue(job.get("queue") or job["capability"]),
+                clock(job.get("started"), now), f"{progress * 100:.0f} %" if isinstance(progress, (int, float)) else "",
+                job.get("node") or job["capability"]))
+        for job in result["waiting"]:
+            self.waiting_view.insert("", "end", iid=f"w{job['id']}", text=job["id"][:8], values=(
+                (job.get("kind") or "?").replace("_", " "), describe_queue(job["queue"]),
+                clock(job.get("submitted"), now), job["position"]))
+        if not result["online"]:
+            note, style = "This server is not connected: it takes no job (Connect, at the top).", "Warn.TLabel"
+        elif not result["queues"]:
+            note, style = "This server offers nothing to the hub yet, so no job can come to it.", "Warn.TLabel"
+        else:
+            note, style = f"Queues offered: {', '.join(result['queues'])}", "Hint.TLabel"
+            if any(not j["card"] for j in result["running"] + result["waiting"]):
+                note += ". Kind and times unknown (?): the hub publishes them from its next version on."
+        self.jobs_note.config(text=note, style=style)
+        self.jobs_more.config(text="; ".join(f"{n} more waiting in {q}" for q, n in result["more"].items()))
+        if not result["running"]:
+            self.running_view.insert("", "end", iid="none", text="", values=("", "nothing right now", "", "", ""))
+        self.set_jobs_count((len(result["running"]), len(result["waiting"]) + sum(result["more"].values())))
+
+    def set_jobs_count(self, counts):
+        button, text = self.nav_buttons["jobs"]
+        button.config(text=text if not counts else f"{text}   {counts[0]} \u00b7 {counts[1]}")
+
+    def copy_job_id(self):
+        for view in (self.running_view, self.waiting_view):
+            selected = [i for i in view.selection() if i != "none"]
+            if selected:
+                job_id = selected[0][1:]
+                self.root.clipboard_clear()
+                self.root.clipboard_append(job_id)
+                self.say(f"Copied the job id {job_id}")
+                return
+        self.say("Select a job first")
+
+    # -- Capability pages
+
+    def build_chat(self):
+        ttk, tk = self.ttk, self.tk
+        page = self.add_page("chat", "Chat", "Chat", "Language models served by Ollama on this machine.")
+        self.capability_card(page, "llm")
+        parts = self.chat_parts = self.model_tabs(
+            page, "Models", "Model", self.pull_selected, self.delete_model,
+            extra_here=(("offered", "Offered", 80, False),), here_options=True, more_options=True)
+        self.ollama_note, self.models_here, self.models_more = parts["note"], parts["here"], parts["more"]
+        self.pull_btn = parts["more_button"]
+        self.models_here.bind("<Double-1>", lambda e: self.toggle_offered())
+        self.models_more.bind("<Double-1>", lambda e: self.pull_selected())
+        self.offer_all = tk.BooleanVar()
+        ttk.Checkbutton(parts["here_options"], text="Offer every installed model", variable=self.offer_all,
+                        command=self.set_offer_all).pack(side="left")
+        ttk.Button(parts["here_buttons"], text="Offer / stop offering", command=self.toggle_offered).pack(side="left")
+        self.pull_offer = tk.BooleanVar(value=True)
+        ttk.Checkbutton(parts["more_options"], text="Offer what I download", variable=self.pull_offer).pack(
+            side="left")
+        self.pull_name = self.by_name(parts["more_options"], self.pull_model)
+        self.pull_progress = ttk.Label(parts["more_buttons"], text="", style="Hint.TLabel")
+        self.pull_progress.pack(side="left", padx=4)
+        self.hint(parts["box"], "Level, a rough guide by size, not a benchmark: under 5 B parameters weak, up to "
+                                "15 B medium, above strong. A model needs about its size in memory. "
+                                "Names as on ollama.com/library.")
+
+    def build_comfy(self, key: str):
+        ttk, tk = self.ttk, self.tk
+        title, nav, blurb, packs, _ = COMFY_PAGES[key]
+        page = self.add_page(key, title, nav, blurb)
+        self.capability_card(page, "comfy")
+        if not hasattr(self, "comfy_pages"):
+            self.comfy_pages, self.template_choice, self.template_runnable = {}, set(), set()
+            self.templates_auto, self.raw_var = tk.BooleanVar(value=True), tk.BooleanVar()
+            for var in (self.templates_auto, self.raw_var):
+                var.trace_add("write", lambda *_: self.mark_dirty())
+        panes = ttk.Frame(page)
+        panes.pack(fill="both", expand=True)
+        parts = self.model_tabs(panes, "Model packs", "Pack", lambda: self.download_pack(key),
+                                lambda: self.remove_pack(key), height=3)
+        parts["box"].outer.pack_configure(pady=(0, 12))
+        shared = sorted({name for (name, other) in PACK_CROSSOVER if name in packs})
+        borrowed = {}
+        for (name, other) in PACK_CROSSOVER:
+            if other == key:
+                borrowed.setdefault(COMFY_PAGES[comfy_page(name)][0], []).append(name)
+        crossing = ((f"Shared: {', '.join(shared)} also serve{'s' if len(shared) == 1 else ''} other pages "
+                     "(What for says which). ") if shared else "") + (
+            "Also uses " + "; ".join(f"{', '.join(n)} from the {page} page" for page, n in borrowed.items()) + ". "
+            if borrowed else "")
+        self.hint(parts["box"], crossing + "Size: what removing frees. Level: a rough guide.")
+
+        box = self.section(panes, "Templates offered", expand=True, pady=0,
+                           action=("Check against ComfyUI", self.refresh_templates))
+        opts = ttk.Frame(box)
+        opts.pack(fill="x", pady=(0, 4))
+        ttk.Checkbutton(opts, text="Every template this ComfyUI can run (all pages)",
+                        variable=self.templates_auto).pack(side="left")
+        ttk.Checkbutton(opts, text="Also raw workflows (admin keys)", variable=self.raw_var).pack(side="left",
+                                                                                                padx=16)
+        view = self.tree(box, (("#0", "Template", 230, False), ("offered", "Chosen", 90, False),
+                               ("here", "Runnable here", 440, True)), 3, selectmode="extended")
+        view.bind("<Double-1>", lambda e: self.toggle_template(key))
+        self.hint(box, "To offer only some templates, double-click them: this turns 'every template' off.")
+        self.comfy_pages[key] = {"parts": parts, "templates": view}
+
+    def build_tts(self):
+        ttk, tk = self.ttk, self.tk
+        page = self.add_page("tts", "Text to speech", "Text to speech", "Piper voices: fast, light, run on the CPU.")
+        self.capability_card(page, "tts")
+        parts = self.voice_parts = self.model_tabs(
+            page, "Voices", "Voice", self.download_selected_voices, self.remove_voices, listen=True,
+            extra_here=(("speakers", "Speakers offered", 120, False),), extra_more=(("speakers", "Speakers", 80, False),),
+            more_options=True)
+        self.voices_note, self.voices_here, self.voices_more = parts["note"], parts["here"], parts["more"]
+        for view in (self.voices_here, self.voices_more):
+            view.bind("<ButtonRelease-1>", lambda e, v=view: self.voice_clicked(v, e))
+        self.voices_here.bind("<Double-1>", lambda e: self.open_speakers())
+        self.voices_more.bind("<Double-1>", lambda e: self.download_selected_voices())
+        ttk.Button(parts["here_buttons"], text="\U0001F50A Listen",
+                   command=lambda: self.listen_selected_voice(self.voices_here)).pack(side="left")
+        ttk.Button(parts["here_buttons"], text="Speakers\u2026", command=self.open_speakers).pack(side="left", padx=6)
+        ttk.Button(parts["more_buttons"], text="\U0001F50A Listen",
+                   command=lambda: self.listen_selected_voice(self.voices_more)).pack(side="left")
+        options = parts["more_options"]
+        ttk.Label(options, text="Language").pack(side="left")
+        self.voice_language = tk.StringVar()
+        self.voice_filter = ttk.Combobox(options, textvariable=self.voice_language, values=[], state="readonly",
+                                         width=22)
+        self.voice_filter.pack(side="left", padx=6)
+        self.voice_filter.bind("<<ComboboxSelected>>", lambda e: self.show_voices())
+        self.voice_language_codes = {}  # dropdown text -> language code ("" for all)
+        ttk.Label(options, text="Search").pack(side="left", padx=(8, 4))
+        self.voice_search = tk.StringVar()
+        self.voice_search.trace_add("write", lambda *_: self.show_voices())
+        ttk.Entry(options, textvariable=self.voice_search, width=10).pack(side="left")
+        self.voice_name = self.by_name(options, self.download_voice, width=16)
+        self.hint(parts["box"], "Every voice here is offered. Click \U0001F50A to hear a sample. Level follows "
+                                "Piper's quality: x_low and low weak, medium medium, high strong.")
+        self.voice_rows = []
+
+    def build_stt(self):
+        page = self.add_page("stt", "Speech to text", "Speech to text",
+                             "Whisper (faster-whisper): transcripts and subtitles, in about 100 languages.")
+        self.capability_card(page, "stt")
+        parts = self.whisper_parts = self.model_tabs(
+            page, "Models", "Model", self.download_whisper, self.remove_whisper,
+            extra_here=(("use", "Used", 90, False),), extra_more=(("use", "Used", 90, False),))
+        self.whisper_note, self.whisper_here_view, self.whisper_more = parts["note"], parts["here"], parts["more"]
+        self.whisper_more.bind("<Double-1>", lambda e: self.download_whisper())
+        self.hint(parts["box"], "Downloading ahead is optional: a worker downloads the hub's default on its first "
+                                "job, and any other size a client asks for. Level: by size, not a benchmark.")
+
+    def build_clone(self):
+        ttk = self.ttk
+        page = self.add_page("clone", "Voice cloning", "Voice cloning",
+                             "Speech in the voice of a short reference clip, with Chatterbox. Clients ask "
+                             "for the voice clone:<name>.")
+        self.capability_card(page, "clone")
+        box = self.section(page, "Reference voices", expand=True, pady=0)
+        self.clone_view = self.tree(box, (("#0", "Name (clone:<name>)", 300, True),
+                                          ("listen", "\U0001F50A", 40, False), ("language", "Language", 100, False),
+                                          ("length", "Length", 80, False)), 5)
+        self.clone_view.bind("<ButtonRelease-1>", self.clone_clicked)
+        row = ttk.Frame(box)
+        row.pack(fill="x")
+        ttk.Button(row, text="Add from a WAV file\u2026", command=self.add_clone_voice).pack(side="left")
+        ttk.Button(row, text="Delete\u2026", command=self.delete_clone_voice).pack(side="left", padx=6)
+        self.clone_note = ttk.Label(row, text="", style="Hint.TLabel")
+        self.clone_note.pack(side="left", padx=6)
+        self.hint(box, "Only with the person's permission: anyone using the hub can then speak with their voice.")
 
     # -- Plumbing: background work, results back on the Tk thread
 
@@ -692,19 +1885,19 @@ class App:
         self.append_output(text)
 
     def run_command(self, name: str, cmd: list, then=None, title: str = ""):
-        """A command whose output goes to the Log tab; then(exit code) after."""
+        """A command whose output goes to the log; then(exit code) after."""
         self.append_output(f"$ {' '.join(cmd)}")
         self.status_bar.config(text=f"{title or name}…")
 
         def work():
-            return run_streaming(cmd, lambda line: self.call_soon(self.append_output, line))
+            return run_streaming(cmd, lambda line: self.call_soon(self.append_output, line), self.c.script_env())
 
         def done(code):
             if isinstance(code, Exception):
                 self.say(f"{title or name}: failed to run ({code})")
                 code = -1
             else:
-                self.say(f"{title or name}: {'done' if code == 0 else f'failed (exit {code}), see the Log tab'}")
+                self.say(f"{title or name}: {'done' if code == 0 else f'failed (exit {code}), see the log'}")
             if then:
                 then(code)
             self.refresh()
@@ -712,62 +1905,35 @@ class App:
         self.background(name, work, done)
 
     def tick(self):
-        if self.tabs.index("current") in (0, 3):
+        if self.current_tab() in ("overview", "chat", *COMFY_PAGES, "tts", "stt", "clone"):
             self.refresh()
+        self.refresh_jobs()   # its count in the side bar, wherever the window is
         self.root.after(REFRESH_MS, self.tick)
 
+    def refresh_all(self):
+        self.refresh()
+        self.load_capabilities()
+        self.refresh_models()
+
     def update_buttons(self):
-        connecting = bool(self.busy & {"connect", "disconnect", "join"})
+        connecting = bool(self.busy & {"connect", "disconnect", "join", "git", "clone", "install"})
         for button in (self.connect_btn, self.disconnect_btn, self.join_btn):
             button.state(["disabled"] if connecting else ["!disabled"])
         self.pull_btn.state(["disabled"] if "pull" in self.busy else ["!disabled"])
 
-    # -- Connection tab
-
-    def build_connection(self):
-        ttk = self.ttk
-        tab = ttk.Frame(self.tabs, padding=12)
-        self.tabs.add(tab, text="Connection")
-        grid = ttk.Frame(tab)
-        grid.pack(fill="x")
-        self.fields = {}
-        rows = [("name", "Server"), ("hub", "Hub"), ("agent", "Agent"), ("autostart", "Autostart"),
-                ("tunnel", "Tunnel"), ("redis", "Hub reachable"), ("version", "Code version"),
-                ("queues", "Offered queues"), ("config", "Configuration")]
-        for i, (key, label) in enumerate(rows):
-            ttk.Label(grid, text=label + ":", width=16, anchor="e").grid(row=i, column=0, sticky="e", pady=2)
-            value = ttk.Label(grid, text="…", anchor="w", wraplength=700, justify="left")
-            value.grid(row=i, column=1, sticky="w", padx=8, pady=2)
-            self.fields[key] = value
-
-        actions = ttk.Frame(tab)
-        actions.pack(fill="x", pady=(10, 6))
-        self.join_btn = ttk.Button(actions, text="Join a hub with a join code…", command=self.join_dialog)
-        self.join_btn.pack(side="left")
-        ttk.Button(actions, text="Check (tunnel, hub, engines)",
-                   command=lambda: self.run_command("check", self.c.agent_command(
-                       "check", "-c", str(self.c.config_path())), title="Check")).pack(side="left", padx=6)
-
-        ttk.Label(tab, text="What this server does now", style="Big.TLabel").pack(anchor="w", pady=(10, 4))
-        columns = ("status", "offers", "pending", "busy", "note")
-        self.units_view = ttk.Treeview(tab, columns=columns, height=6)
-        self.units_view.heading("#0", text="Capability")
-        self.units_view.column("#0", width=110, stretch=False)
-        for col, width in zip(columns, (90, 330, 70, 60, 300)):
-            self.units_view.heading(col, text=col.capitalize())
-            self.units_view.column(col, width=width, stretch=col in ("offers", "note"))
-        self.units_view.pack(fill="both", expand=True)
+    # -- Connection state
 
     def refresh(self):
         self.background("status", self.c.status, self.show_status)
 
     def show_status(self, s):
         if isinstance(s, Exception):
-            self.headline.config(text=f"Error: {s}")
+            self.headline.config(text=f"Error: {s}", style="HeadBad.TLabel")
             return
         f = self.fields
         if not s.get("configured"):
-            self.headline.config(text="Not set up", style="Bad.TLabel")
+            self.headline.config(text="Not set up", style="HeadBad.TLabel")
+            self.subline.config(text="Join a hub with a join code (Overview) to start.")
             f["name"].config(text=s.get("error", ""))
             for key in f:
                 if key != "name":
@@ -778,14 +1944,18 @@ class App:
         running = bool(s.get("agent_pid"))
         online = running and s.get("redis") == "ok" and bool(node)
         if online and node.get("version_ok"):
-            self.headline.config(text=f"● {s['name']}: connected, working for the hub", style="Good.TLabel")
+            self.headline.config(text=f"● {s['name']}: connected, working for the hub", style="HeadGood.TLabel")
         elif online:
             self.headline.config(text=f"● {s['name']}: connected, waiting for the hub's code version",
-                                 style="Warn.TLabel")
+                                 style="HeadWarn.TLabel")
         elif running:
-            self.headline.config(text=f"● {s['name']}: agent running, hub not reached yet", style="Warn.TLabel")
+            self.headline.config(text=f"● {s['name']}: agent running, hub not reached yet", style="HeadWarn.TLabel")
         else:
-            self.headline.config(text=f"○ {s['name']}: disconnected", style="Bad.TLabel")
+            self.headline.config(text=f"○ {s['name']}: disconnected", style="HeadBad.TLabel")
+        units = node.get("units") or {}
+        self.subline.config(text=f"Hub {s.get('hub') or '?'}  \u00b7  " + (
+            f"{len(units)} capabilit{'y' if len(units) == 1 else 'ies'} published, "
+            f"{sum(int(u.get('busy') or 0) for u in units.values())} job(s) running" if node else "not published"))
         f["name"].config(text=f"{s['name']}  (workers: {node.get('mode') or s.get('mode')})")
         f["hub"].config(text=s.get("hub", ""))
         f["agent"].config(text=f"running (pid {s['agent_pid']})" if running else "not running")
@@ -803,14 +1973,23 @@ class App:
             text += f"  ({node['update']})"
         f["version"].config(text=text)
         f["queues"].config(text=", ".join(node.get("queues") or []) or "none")
+        cpu = s.get("cpu")
+        if cpu is None:
+            f["cpu"].config(text="not available on this system", style="TLabel")
+        elif not cpu["percent"]:
+            f["cpu"].config(text="off: nothing caps the AI work. In a terminal: scripts/fleet-worker.sh limit-cpu "
+                                 "(once, sudo)", style="Bad.TLabel")
+        else:
+            text = f"{cpu['percent']} % of {cpu['cores']} cores"
+            if cpu["inside"]:
+                text += f" for {', '.join(cpu['inside'])}"
+            if cpu["outside"]:
+                text += f"; outside it: {', '.join(cpu['outside'])} (scripts/fleet-worker.sh limit-cpu)"
+            f["cpu"].config(text=text, style="Warn.TLabel" if cpu["outside"] else "Good.TLabel")
         f["config"].config(text=s.get("config", ""))
-        self.units_view.delete(*self.units_view.get_children())
-        for label, unit in sorted((node.get("units") or {}).items()):
-            self.units_view.insert("", "end", text=label, values=(
-                unit.get("status"), ", ".join(unit.get("offers") or []) or "nothing",
-                unit.get("pending"), unit.get("busy"), unit.get("note") or ""))
-        if not node:
-            self.units_view.insert("", "end", text="—", values=("offline", "", "", "", "not published to the hub"))
+        self.online = bool(node)
+        self.units = {label.split(":")[0]: unit for label, unit in units.items()}
+        self.update_overview()
 
     def connect(self):
         if not self.c.config_path():
@@ -827,6 +2006,9 @@ class App:
         self.run_command("disconnect", self.c.disconnect_command(), title="Disconnect")
 
     def join_dialog(self):
+        if not self.c.config_path():
+            self.setup_dialog()
+            return
         tk, ttk = self.tk, self.ttk
         dialog = tk.Toplevel(self.root)
         dialog.title("Join a hub")
@@ -851,6 +2033,100 @@ class App:
         ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right", padx=6)
         text.focus_set()
 
+    def setup_dialog(self, code: str = ""):
+        """First run: a join code and what to offer; then git, the code and the install script, in the log."""
+        tk, ttk = self.tk, self.ttk
+        from tkinter import messagebox
+        if "install" in self.busy:
+            self.show_page("log")
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Set up this machine")
+        dialog.transient(self.root)
+        ttk.Label(dialog, padding=(12, 12, 12, 4), wraplength=560, justify="left", text=(
+            "This machine is not part of a JARVIS fleet yet. Paste the join code made for it on the hub "
+            "(scripts/fleet-hub.sh add-worker NAME), choose what it offers, then Set up.\n\n"
+            "The setup installs what is missing (git, the JARVIS code, Python, Ollama, voices...) and asks for "
+            "your password when a step needs it. It can take a while: follow it on the Log page. Everything "
+            "else (more models, voices, images) is added afterwards from this window.")).pack(fill="x")
+        text = tk.Text(dialog, height=6, width=72, wrap="char")
+        text.pack(fill="both", expand=True, padx=12)
+        if code:
+            text.insert("1.0", code)
+        offers = ttk.Frame(dialog, padding=(12, 8))
+        offers.pack(fill="x")
+        choices = {}
+        for key, label, on in (("llm", "Chat: Ollama with the hub's default model", True),
+                               ("tts", "Text to speech: Piper, the hub's default voice", True),
+                               ("stt", "Speech to text: Whisper", True),
+                               ("images", "Images: ComfyUI with SD 1.5 (~2 GB, slow without a GPU)", False)):
+            choices[key] = tk.BooleanVar(value=on)
+            ttk.Checkbutton(offers, text=label, variable=choices[key]).pack(anchor="w")
+        buttons = ttk.Frame(dialog, padding=12)
+        buttons.pack(fill="x")
+
+        def start():
+            value = "".join(text.get("1.0", "end").split())
+            try:
+                jn.decode_join(value)
+            except Exception as e:
+                messagebox.showerror("Set up", f"Not a join code: {e}", parent=dialog)
+                return
+            chosen = {k: v.get() for k, v in choices.items()}
+            if not any(chosen.values()):
+                messagebox.showerror("Set up", "Choose at least one thing this machine offers.", parent=dialog)
+                return
+            dialog.destroy()
+            self.setup(value, chosen)
+
+        ttk.Button(buttons, text="Set up", command=start).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right", padx=6)
+        text.focus_set()
+
+    def setup(self, code: str, offers: dict):
+        from tkinter import messagebox
+        self.c.state_dir.mkdir(parents=True, exist_ok=True)
+        code_file = self.c.state_dir / "join_code.txt"
+        code_file.write_text(code)
+        try:
+            os.chmod(code_file, 0o600)
+        except OSError:
+            pass
+        steps = []
+        if FROZEN:
+            if not self.c.git():
+                steps.append(("git", self.c.git_install_command, "Install git"))
+            steps.append(("clone", self.c.clone_command, "Get the JARVIS code"))
+        steps.append(("install", lambda: self.c.install_command(code_file, offers), "Set up this machine"))
+        self.show_page("log")
+
+        def finish(code):
+            code_file.unlink(missing_ok=True)
+            if code == 0:
+                self.load_capabilities()
+                self.refresh_all()
+                self.show_page("overview")
+                messagebox.showinfo("Set up", "This machine is set up and connected to the hub. Its pages manage "
+                                              "what it offers from now on.")
+            else:
+                messagebox.showerror("Set up", "The setup stopped: the Log page shows why. Set up again carries "
+                                               "on from there.")
+
+        def run(i):
+            if i == len(steps):
+                finish(0)
+                return
+            name, make, title = steps[i]
+            try:
+                command = make()
+            except Exception as e:
+                self.append_output(f"{title}: {e}")
+                finish(1)
+                return
+            self.run_command(name, command, lambda code: run(i + 1) if code == 0 else finish(code), title=title)
+
+        run(0)
+
     def join(self, code: str):
         from tkinter import messagebox
         try:
@@ -859,9 +2135,7 @@ class App:
             messagebox.showerror("Join", f"Configuration unreadable: {e}")
             return
         if not self.c.config_path():
-            messagebox.showinfo("Join", "This server is not set up yet: the first time, run "
-                                "scripts/fleet-worker.sh (Windows: .ps1) install --join CODE with what it "
-                                "offers; it installs the engines too. This window manages it afterwards.")
+            self.setup_dialog(code)
             return
         capabilities = raw.get("capabilities") or {}
         self.c.state_dir.mkdir(parents=True, exist_ok=True)
@@ -885,122 +2159,7 @@ class App:
 
         self.run_command("join", self.c.join_command(code_file, raw), after_join, title="Join")
 
-    # -- Models tab
-
-    def build_models(self):
-        ttk, tk = self.ttk, self.tk
-        tab = ttk.Frame(self.tabs, padding=12)
-        self.tabs.add(tab, text="Models")
-
-        top = ttk.Frame(tab)
-        top.pack(fill="both", expand=True)
-        ttk.Label(top, text="Chat models (Ollama)", style="Big.TLabel").pack(anchor="w")
-        self.ollama_note = ttk.Label(top, text="")
-        self.ollama_note.pack(anchor="w")
-        self.models_view = ttk.Treeview(top, columns=("offered", "size", "params"), height=5)
-        self.models_view.heading("#0", text="Model")
-        self.models_view.column("#0", width=300)
-        for col, width, title in (("offered", 150, "Offered to the hub"), ("size", 100, "Size"),
-                                  ("params", 100, "Parameters")):
-            self.models_view.heading(col, text=title)
-            self.models_view.column(col, width=width, stretch=False)
-        self.models_view.pack(fill="both", expand=True, pady=4)
-        self.models_view.bind("<Double-1>", lambda e: self.toggle_offered())
-
-        row = ttk.Frame(top)
-        row.pack(fill="x")
-        ttk.Button(row, text="Offer / stop offering", command=self.toggle_offered).pack(side="left")
-        ttk.Button(row, text="Delete from this machine", command=self.delete_model).pack(side="left", padx=6)
-        ttk.Button(row, text="Refresh", command=self.refresh_models).pack(side="left")
-        self.offer_all = tk.BooleanVar()
-        ttk.Checkbutton(row, text="Offer every installed model (auto)", variable=self.offer_all,
-                        command=self.set_offer_all).pack(side="right")
-
-        pull = ttk.Frame(top)
-        pull.pack(fill="x", pady=(8, 0))
-        ttk.Label(pull, text="Install a model:").pack(side="left")
-        self.pull_name = tk.StringVar()
-        entry = ttk.Entry(pull, textvariable=self.pull_name, width=32)
-        entry.pack(side="left", padx=6)
-        entry.bind("<Return>", lambda e: self.pull_model())
-        self.pull_btn = ttk.Button(pull, text="Pull", command=self.pull_model)
-        self.pull_btn.pack(side="left")
-        self.pull_offer = tk.BooleanVar(value=True)
-        ttk.Checkbutton(pull, text="and offer it", variable=self.pull_offer).pack(side="left", padx=6)
-        self.pull_progress = ttk.Label(pull, text="")
-        self.pull_progress.pack(side="left", padx=6)
-        ttk.Label(top, text="Names as on ollama.com/library, e.g. qwen3:4b-instruct, qwen3:14b, gemma4:e4b",
-                  foreground="#666").pack(anchor="w")
-
-        ttk.Separator(tab).pack(fill="x", pady=10)
-        bottom = ttk.Frame(tab)
-        bottom.pack(fill="x")
-        left = ttk.Frame(bottom)
-        left.pack(side="left", fill="both", expand=True)
-        ttk.Label(left, text="Image and video models (ComfyUI)", style="Big.TLabel").pack(anchor="w")
-        self.packs_view = ttk.Treeview(left, columns=("state", "what"), height=4)
-        self.packs_view.heading("#0", text="Pack")
-        self.packs_view.column("#0", width=110, stretch=False)
-        self.packs_view.heading("state", text="Here")
-        self.packs_view.column("state", width=100, stretch=False)
-        self.packs_view.heading("what", text="What for")
-        self.packs_view.column("what", width=300)
-        self.packs_view.pack(fill="x", pady=4)
-        ttk.Button(left, text="Download selected pack", command=self.download_pack).pack(anchor="w")
-
-        ttk.Label(left, text="Cloned voices (Chatterbox)", style="Big.TLabel").pack(anchor="w", pady=(10, 0))
-        self.clone_view = ttk.Treeview(left, columns=("listen", "language", "length"), height=3)
-        for col, text, width in (("#0", "Reference voice (clone:<name>)", 220), ("listen", "\U0001F50A", 34),
-                                 ("language", "Language", 80), ("length", "Length", 70)):
-            self.clone_view.heading(col, text=text)
-            self.clone_view.column(col, width=width, stretch=col == "#0", anchor="center" if col == "listen" else "w")
-        self.clone_view.pack(fill="x", pady=4)
-        self.clone_view.bind("<ButtonRelease-1>", self.clone_clicked)
-        crow = ttk.Frame(left)
-        crow.pack(fill="x")
-        ttk.Button(crow, text="Add from a WAV file\u2026", command=self.add_clone_voice).pack(side="left")
-        ttk.Button(crow, text="Delete", command=self.delete_clone_voice).pack(side="left", padx=4)
-        self.clone_note = ttk.Label(crow, text="", foreground="#666")
-        self.clone_note.pack(side="left", padx=6)
-
-        right = ttk.Frame(bottom, padding=(16, 0, 0, 0))
-        right.pack(side="left", fill="y")
-        head = ttk.Frame(right)
-        head.pack(fill="x")
-        ttk.Label(head, text="Voices (Piper)", style="Big.TLabel").pack(side="left")
-        self.voice_language = tk.StringVar()
-        self.voice_filter = ttk.Combobox(head, textvariable=self.voice_language, values=[], state="readonly", width=26)
-        self.voice_filter.pack(side="right")
-        self.voice_filter.bind("<<ComboboxSelected>>", lambda e: self.show_voices())
-        self.voice_language_codes = {}  # dropdown text -> language code ("" for all)
-        box = ttk.Frame(right)
-        box.pack(fill="y", pady=4)
-        self.voices_view = ttk.Treeview(box, columns=("listen", "quality", "speakers", "size", "here"), height=6)
-        for col, text, width in (("#0", "Voice", 175), ("listen", "\U0001F50A", 34), ("quality", "Quality", 56),
-                                 ("speakers", "Speakers", 62), ("size", "Size", 58), ("here", "Installed", 58)):
-            self.voices_view.heading(col, text=text)
-            self.voices_view.column(col, width=width, stretch=col == "#0", anchor="center" if col == "listen" else "w")
-        scroll = ttk.Scrollbar(box, orient="vertical", command=self.voices_view.yview)
-        self.voices_view.configure(yscrollcommand=scroll.set)
-        self.voices_view.pack(side="left", fill="y")
-        scroll.pack(side="left", fill="y")
-        self.voices_view.bind("<ButtonRelease-1>", self.voice_clicked)
-        self.voices_view.bind("<Double-1>", lambda e: self.open_speakers())
-        self.voice_rows = []
-        vrow = ttk.Frame(right)
-        vrow.pack(fill="x")
-        ttk.Button(vrow, text="\U0001F50A Listen", command=self.listen_selected_voice).pack(side="left")
-        ttk.Button(vrow, text="Download selected", command=self.download_selected_voices).pack(side="left", padx=4)
-        ttk.Button(vrow, text="Speakers\u2026", command=self.open_speakers).pack(side="left")
-        ttk.Label(vrow, text="or:").pack(side="left", padx=(6, 4))
-        self.voice_name = tk.StringVar()
-        entry = ttk.Entry(vrow, textvariable=self.voice_name, width=18)
-        entry.pack(side="left")
-        entry.bind("<Return>", lambda e: self.download_voice())
-        ttk.Button(vrow, text="Download", command=self.download_voice).pack(side="left", padx=4)
-        ttk.Label(right, text="Click \U0001F50A to hear a voice; several speakers: double-click to hear and choose "
-                  "them. Installed voices are offered when Text to speech is on.", foreground="#666",
-                  wraplength=470, justify="left").pack(anchor="w")
+    # -- Chat models, packs, voices
 
     def llm_spec(self) -> dict | None:
         spec = (self.raw.get("capabilities") or {}).get("llm")
@@ -1015,7 +2174,7 @@ class App:
             except Exception as e:
                 models, error = [], e
             return (models, error, self.c.comfy_packs(), self.c.comfy_installed(), self.c.voice_catalog(),
-                    self.c.clone_voices())
+                    self.c.clone_voices(), self.c.whisper_models(), self.c.whisper_settings())
 
         self.background("models", work, self.show_models)
 
@@ -1023,7 +2182,7 @@ class App:
         if isinstance(result, Exception):
             self.say(f"models: {result}")
             return
-        models, error, packs, comfy, voices, clones = result
+        models, error, packs, comfy, voices, clones, whisper, settings = result
         self.installed_models = [m["name"] for m in models]
         try:
             self.raw = self.c.raw_config()
@@ -1035,58 +2194,189 @@ class App:
         if error:
             self.ollama_note.config(text=f"Ollama not answering at {self.c.ollama_url()}: {error}", style="Bad.TLabel")
         elif spec is None:
-            self.ollama_note.config(text="Chat is off for this server (Capabilities tab)", style="Warn.TLabel")
+            self.ollama_note.config(text="Chat is not offered: tick 'Offer to the hub' above", style="Warn.TLabel")
         else:
-            self.ollama_note.config(text=f"Ollama at {self.c.ollama_url()}: {len(models)} model(s)", style="TLabel")
-        self.models_view.delete(*self.models_view.get_children())
+            pass  # written with the list below
+        notes = {name: what for name, _, _, what in CHAT_CATALOG}
+        rows = []
         for m in models:
-            is_offered = offered == "auto" or (isinstance(offered, list) and m["name"] in offered)
-            self.models_view.insert("", "end", iid=m["name"], text=m["name"], values=(
-                "yes" if is_offered and spec is not None else "no", human_size(m["size"]), m["family"]))
-        if isinstance(offered, list):
-            for name in offered:
-                if name not in self.installed_models:
-                    self.models_view.insert("", "end", iid=name, text=name,
-                                            values=("yes (not pulled here)", "", ""))
-        self.packs_view.delete(*self.packs_view.get_children())
-        for p in packs:
-            state = "no ComfyUI" if not comfy else {True: "yes", False: "no", None: "?"}[p["installed"]]
-            self.packs_view.insert("", "end", iid=p["name"], text=p["name"], values=(state, p["what"]))
+            is_offered = spec is not None and (offered == "auto" or (isinstance(offered, list) and m["name"] in offered))
+            rows.append((0, chat_level(m["family"]), m["size"], m["name"], (
+                chat_level(m["family"]), human_size(m["size"]), "yes" if is_offered else "no",
+                notes.get(m["name"]) or f"{m['family']} parameters")))
+        for name in offered if isinstance(offered, list) else []:
+            if name not in self.installed_models:
+                rows.append((1, "", 0, name, ("", "", "Offered to the hub but not here: download it")))
+        for name, level, gb, what in CHAT_CATALOG:
+            if name not in self.installed_models and not any(r[3] == name for r in rows):
+                rows.append((1, level, gb * 1e9, name, (level, human_size(gb * 1e9), what)))
+        rows.sort(key=lambda r: (r[0], level_order(r[1]), r[2], r[3]))
+        self.fill_tabs(self.chat_parts, [(r[3], r[4]) for r in rows if r[0] == 0],
+                       [(r[3], r[4]) for r in rows if r[0] == 1])
+        total = sum(m["size"] for m in models)
+        if not error:
+            self.ollama_note.config(text=f"Ollama at {self.c.ollama_url()}: {len(models)} model(s) here, "
+                                         f"{human_size(total)}." + (" Chat is not offered: tick 'Offer to the hub' "
+                                                                    "above." if spec is None else ""),
+                                    style="Warn.TLabel" if spec is None else "TLabel")
+
+        def pack_row(p, here: bool):
+            gb = PACK_GB.search(p["what"])
+            what = PACK_GB.sub("", p["what"], count=1)
+            if crossover(p["name"]):
+                what += " \u2013 " + crossover(p["name"])
+            if p["installed"] is None:  # some of its files: in both tabs
+                what = ("Incomplete: " if here else "Complete it: ") + what
+            size = human_size(p["size"]) if here else (f"~{gb.group(1)} GB" if gb else "")
+            return p["name"], (PACK_LEVEL.get(p["name"], ""), size, what)
+
+        packs_sorted = sorted(packs, key=lambda p: (level_order(PACK_LEVEL.get(p["name"], "")), p["name"]))
+        self.pack_rows = {p["name"]: p for p in packs}
+        here = sum(p["size"] for p in packs) + sum(  # the shared files once
+            (self.c.comfy_models_dir() / f).stat().st_size for f in {f for p in packs for f in p["shared"]}
+            if (self.c.comfy_models_dir() / f).is_file())
+        for key, page in self.comfy_pages.items():
+            mine = [p for p in packs_sorted if comfy_page(p["name"]) == key]
+            self.fill_tabs(page["parts"],
+                           [pack_row(p, True) for p in mine if comfy and p["installed"] is not False],
+                           [pack_row(p, False) for p in mine if not comfy or p["installed"] is not True])
+            page["parts"]["note"].config(
+                text=f"{len([p for p in mine if p['installed']])} of these {len(mine)} pack(s) here. ComfyUI "
+                     f"models, every page: {human_size(here)} in {self.c.comfy_models_dir().name}/."
+                if comfy else "ComfyUI is not installed on this machine.")
         self.show_clone_voices(clones)
         self.voice_rows = voices
-        languages = self.c.voice_languages(voices)
+        languages = self.c.voice_languages([v for v in voices if not v["installed"]])
         current = self.voice_language_codes.get(self.voice_language.get(), "fr_FR")
-        self.voice_language_codes = {f"All languages ({len(languages)}, {len(voices)} voices)": ""}
+        self.voice_language_codes = {f"All languages ({len(languages)})": ""}
         for code, label, count in languages:
             self.voice_language_codes[f"{label} \u2013 {count}"] = code
         self.voice_filter.config(values=list(self.voice_language_codes))
         by_code = {code: text for text, code in self.voice_language_codes.items()}
         self.voice_language.set(by_code.get(current) or next(iter(self.voice_language_codes)))
         self.show_voices()
+        self.show_whisper(whisper, settings)
+
+        if error:
+            self.summary["llm"] = "Ollama not answering"
+        else:
+            count = len(models) if offered == "auto" else len([m for m in models if m["name"] in offered]) \
+                if isinstance(offered, list) else 0
+            self.summary["llm"] = f"{len(models)} model(s) installed, {count} offered"
+        ready = [p["name"] for p in packs if p["installed"]]
+        self.summary["comfy_packs"] = ("packs: " + ", ".join(ready)) if comfy and ready else \
+            "no model pack" if comfy else "ComfyUI not installed"
+        self.summary.setdefault("comfy", self.summary["comfy_packs"])
+        self.summary["tts"] = f"{len([v for v in voices if v['installed']])} Piper voice(s) installed"
+        self.summary["stt"] = (f"Whisper {settings['model']}" + (", downloaded" if any(
+            m["name"] == settings["model"] for m in whisper) else ", downloaded on the first job"))
+        self.summary["clone"] = f"{len(clones)} reference voice(s)"
+        self.update_overview()
 
     def show_voices(self):
-        selected = set(self.voices_view.selection())
+        """The voices of the chosen language (or those here), here first, then by language and level."""
+        default = self.c.default_voice()
+        installed = [v for v in self.voice_rows if v["installed"]]
+        spec = (self.raw.get("capabilities") or {}).get("tts")
+        note = f"Piper voices in {self.c.voices_dir()}: {len(installed)} here, " \
+               f"{human_size(sum(v['size'] for v in installed))}."
+        if spec is None:
+            self.voices_note.config(text=note + " Text to speech is not offered: tick 'Offer to the hub' above.",
+                                    style="Warn.TLabel")
+        else:
+            self.voices_note.config(text=note + (f" Jobs that name no voice use {default}." if default else ""),
+                                    style="TLabel")
         language = self.voice_language_codes.get(self.voice_language.get(), "")
-        self.voices_view.delete(*self.voices_view.get_children())
-        for v in self.voice_rows:
-            if language in ("", v["language"]):
-                self.voices_view.insert("", "end", iid=v["name"], text=v["name"], values=(
-                    "\U0001F50A", v["quality"], self.speakers_text(v), human_size(v["size"]) if v["size"] else "",
-                    "yes" if v["installed"] else "no"))
-        keep = [name for name in selected if self.voices_view.exists(name)]
+        search = self.voice_search.get().strip().casefold()
+        more = [v for v in self.voice_rows if not v["installed"] and language in ("", v["language"])
+                and (not search or search in v["name"].casefold() or search in v["language_name"].casefold())]
+
+        def row(v):
+            return v["name"], ("\U0001F50A", VOICE_LEVEL.get(v["quality"], v["quality"]),
+                               human_size(v["size"]) if v["size"] else "",
+                               self.speakers_text(v) if v["installed"] else str(len(v["speakers"]) or 1),
+                               v["language_name"] + ("  (the hub's default)" if v["name"] == default else ""))
+
+        self.fill_tabs(self.voice_parts, [row(v) for v in installed], [row(v) for v in more])
+
+    def fill(self, view, rows):
+        """Replaces a list's rows (iid, values), keeping the selection that still exists."""
+        selected = set(view.selection())
+        view.delete(*view.get_children())
+        for iid, values in rows:
+            view.insert("", "end", iid=iid, text=iid, values=values)
+        keep = [i for i in selected if view.exists(i)]
         if keep:
-            self.voices_view.selection_set(keep)
+            view.selection_set(keep)
+
+    def show_whisper(self, models: list[dict], settings: dict):
+        here = {m["name"]: m for m in models}
+        default = settings["model"]
+        self.whisper_note.config(text=f"Whisper models in {self.c.whisper_dir()}: {len(models)} here. The hub's "
+                                      f"default is {default}, on the {settings['device'].upper()} "
+                                      f"({settings['compute']}).")
+        rows = []
+        for name, _, level, gb, what in WHISPER_CATALOG:
+            m = here.pop(name, None)
+            rows.append((m is None, name, (level, human_size(m["size"] if m else gb * 1e9),
+                                           "default" if name == default else "if asked", what)))
+        for name, m in here.items():  # downloaded, not in the list above
+            rows.append((False, name, (whisper_level(name), human_size(m["size"]),
+                                       "default" if name == default else "if asked", "")))
+        if default not in {r[1] for r in rows}:
+            rows.append((True, default, (whisper_level(default), "", "default", "The hub's choice")))
+        self.fill_tabs(self.whisper_parts, [(name, values) for more, name, values in rows if not more],
+                       [(name, values) for more, name, values in rows if more])
+        self.whisper_here = {r[1] for r in rows if not r[0]}
+
+    def download_whisper(self):
+        from tkinter import messagebox
+        wanted = [n for n in self.whisper_more.selection() if n not in getattr(self, "whisper_here", set())]
+        if not wanted:
+            self.say("Select one or more models in 'Install more'")
+            return
+        try:
+            commands = [(name, self.c.whisper_download_command(name)) for name in wanted]
+        except (RuntimeError, ValueError) as e:
+            messagebox.showinfo("Download", str(e))
+            return
+
+        def step(rest):
+            if not rest:
+                return
+            (name, command), more = rest[0], rest[1:]
+            self.run_command("whisper", command, lambda code: (self.refresh_models(), code == 0 and step(more)),
+                             title=f"Download Whisper {name}" + (f" ({len(more)} more after)" if more else ""))
+
+        step(commands)
+
+    def remove_whisper(self):
+        from tkinter import messagebox
+        here = getattr(self, "whisper_here", set())
+        selected = [n for n in self.whisper_here_view.selection() if n in here]
+        if not selected:
+            self.say("Select one or more models in 'On this machine'")
+            return
+        default = self.c.whisper_settings()["model"]
+        text = f"Delete the Whisper model(s) {', '.join(selected)} from this machine?\n\nA job that asks for " \
+               "one downloads it again."
+        if default in selected:
+            text += f"\n\n{default} is the hub's default: the next transcription waits for its download."
+        if not messagebox.askyesno("Remove", text, icon="warning"):
+            return
+        freed = 0
+        for name in selected:
+            try:
+                freed += self.c.remove_whisper(name)
+            except (OSError, ValueError) as e:
+                messagebox.showerror("Remove", f"{name}: {e}")
+                break
+        self.say(f"Removed Whisper {', '.join(selected)}: {human_size(freed)} freed")
+        self.refresh_models()
 
     def save_llm_models(self, models):
         """models: a list or "auto"; written to capabilities.llm.models (chat turned on if off)."""
-        raw = self.c.raw_config()
-        caps = raw.setdefault("capabilities", {})
-        spec = caps.get("llm", {"max": 1})
-        spec = {"max": spec} if isinstance(spec, int) else dict(spec)
-        spec["models"] = models
-        caps["llm"] = spec
-        self.c.save_raw_config(raw)
-        self.raw = raw
+        self.c.set_llm_models(models)
         self.load_capabilities()
         self.say("Saved: the agent picks it up within a few seconds")
 
@@ -1103,10 +2393,12 @@ class App:
 
     def toggle_offered(self):
         from tkinter import messagebox
-        selected = self.models_view.selection()
-        if not selected:
-            return
         spec = self.llm_spec() or {}
+        listed = spec.get("models") if isinstance(spec.get("models"), list) else []
+        selected = [n for n in self.models_here.selection() if n in self.installed_models or n in listed]
+        if not selected:
+            self.say("Select a model here, or one offered but not here")
+            return
         current = spec.get("models", "auto") if spec else []
         offered = list(self.installed_models) if current == "auto" else list(current)
         for name in selected:
@@ -1130,7 +2422,7 @@ class App:
 
     def delete_model(self):
         from tkinter import messagebox
-        selected = [n for n in self.models_view.selection() if n in getattr(self, "installed_models", [])]
+        selected = [n for n in self.models_here.selection() if n in getattr(self, "installed_models", [])]
         if not selected or not messagebox.askyesno(
                 "Delete", f"Delete {', '.join(selected)} from this machine?\nIt has to be downloaded again to be used."):
             return
@@ -1151,14 +2443,23 @@ class App:
                 if result:
                     self.save_llm_models(result)
                 else:
-                    self.say("Deleted: chat offers nothing now (Capabilities tab to turn it off)")
+                    self.say("Deleted: chat offers nothing now")
             self.refresh_models()
 
         self.background("delete", work, done)
 
-    def pull_model(self):
+    def pull_selected(self):
+        installed = set(getattr(self, "installed_models", []))
+        wanted = [n for n in self.models_more.selection() if n not in installed]
+        if not wanted:
+            self.say("Select one or more models in 'Install more'")
+            return
+        self.pull_model(wanted[0], wanted[1:])
+
+    def pull_model(self, name: str | None = None, rest=()):
+        """Downloads a model through Ollama, then the next of rest."""
         from tkinter import messagebox
-        name = self.pull_name.get().strip()
+        name = (name or self.pull_name.get()).strip()
         if not name or "pull" in self.busy:
             return
         offer = self.pull_offer.get()
@@ -1183,12 +2484,15 @@ class App:
                     except Exception as e:
                         messagebox.showerror("Pull", str(e))
             self.refresh_models()
+            if rest:
+                self.pull_model(rest[0], rest[1:])
 
         self.background("pull", lambda: self.c.ollama_pull(name, progress), done)
 
-    def download_pack(self):
-        selected = self.packs_view.selection()
+    def download_pack(self, page: str = "images"):
+        selected = self.comfy_pages[page]["parts"]["more"].selection()
         if not selected:
+            self.say("Select one or more packs (Ctrl or Shift + click for several)")
             return
         if not self.c.comfy_installed():
             from tkinter import messagebox
@@ -1199,21 +2503,89 @@ class App:
         self.run_command("pack", self.c.download_script("comfy", *selected),
                          lambda code: self.refresh_models(), title=f"Download {', '.join(selected)}")
 
+    def remove_pack(self, page: str = "images"):
+        from tkinter import messagebox
+        from tkinter import messagebox as box
+        rows = getattr(self, "pack_rows", {})
+        selected = list(self.comfy_pages[page]["parts"]["here"].selection())
+        if not selected:
+            box.showinfo("Remove a model pack", "Select a pack first.")
+            return
+        if not rows.get(selected[0], {}).get("size"):
+            shared = rows.get(selected[0], {}).get("shared")
+            box.showinfo("Remove a model pack", f"{selected[0]} has nothing of its own on this machine" + (
+                f": what is left ({', '.join(shared)}) is used by another pack, removed with it." if shared else "."))
+            return
+        name = selected[0]
+        pack = self.pack_rows[name]
+        users = [other for other, need in PACK_NEEDS.items()
+                 if need == name and self.pack_rows.get(other, {}).get("installed")]
+        templates = pack["what"].rsplit("(", 1)[-1].rstrip(")")
+        text = (f"Delete the {name} pack from this machine ({human_size(pack['size'])})?\n\n"
+                f"Its templates ({templates}) stop being runnable here, and this server stops offering them "
+                "within a minute. A job running with it now fails. Download it again to get it back.")
+        if users:
+            text += f"\n\n{', '.join(users)} needs it too: those templates stop working as well."
+        if crossover(name):
+            text += f"\n\n{crossover(name)}."
+        if not messagebox.askyesno("Remove a model pack", text, icon="warning"):
+            return
+
+        def done(result):
+            if isinstance(result, Exception):
+                messagebox.showerror("Remove a model pack", str(result))
+            else:
+                kept = "\n".join(f"Kept {f}: {', '.join(u)} uses it." for f, u in result["kept"].items())
+                text = (f"{name}: {len(result['removed'])} file(s) removed, {human_size(result['freed'])} freed."
+                        if result["removed"] else f"{name}: nothing removed.") + (f"\n\n{kept}" if kept else "")
+                self.say(text.replace("\n\n", " ").replace("\n", " "))
+                messagebox.showinfo("Remove a model pack", text)
+            self.refresh_models()
+            self.refresh_templates()
+
+        self.background("remove", lambda: self.c.remove_pack(name), done)
+
+    def remove_voices(self):
+        from tkinter import messagebox
+        installed = {v["name"]: v for v in self.voice_rows if v["installed"]}
+        selected = [n for n in self.voices_here.selection() if n in installed]
+        if not selected:
+            self.say("Select one or more voices in 'On this machine'")
+            return
+        text = f"Delete {', '.join(selected)} from this machine?\n\nThis server stops offering " + (
+            "it" if len(selected) == 1 else "them") + " within a minute. Download again to get it back."
+        default = self.c.default_voice()
+        if default in selected:
+            text += f"\n\n{default} is the hub's default voice: the jobs that name no voice use it."
+        if not messagebox.askyesno("Remove voices", text, icon="warning"):
+            return
+        freed, removed = 0, []
+        for name in selected:
+            try:
+                freed += self.c.remove_voice(name)
+                removed.append(name)
+            except (OSError, ValueError) as e:
+                messagebox.showerror("Remove voices", f"{name}: {e}")
+                break
+        if removed:
+            self.say(f"Removed {', '.join(removed)}: {human_size(freed)} freed")
+        self.refresh_models()
+
     def download_voice(self):
         voice = self.voice_name.get().strip()
         if voice:
             self.download_voices([voice])
 
-    def voice_clicked(self, event):
-        if self.voices_view.identify_region(event.x, event.y) != "cell":
+    def voice_clicked(self, view, event):
+        if view.identify_region(event.x, event.y) != "cell":
             return
-        if self.voices_view.identify_column(event.x) == "#1":  # the speaker column
-            row = self.voices_view.identify_row(event.y)
+        if view.identify_column(event.x) == "#1":  # the speaker column
+            row = view.identify_row(event.y)
             if row:
                 self.listen(row)
 
-    def listen_selected_voice(self):
-        selected = self.voices_view.selection()
+    def listen_selected_voice(self, view):
+        selected = view.selection()
         if not selected:
             self.say("Select a voice to hear it")
             return
@@ -1226,7 +2598,7 @@ class App:
                 "\U0001F50A", v["language"] or "any", f"{v['seconds']:.1f} s" if v["seconds"] else "?"))
         on = "clone" in (self.raw.get("capabilities") or {})
         self.clone_note.config(text=("offered to the hub" if on else
-                                     "Voice cloning is off (Capabilities tab)") if clones else
+                                     "not offered: tick 'Offer to the hub' above") if clones else
                                "A clip of 5 to 30 s of one person speaking, with their permission")
 
     def clone_clicked(self, event):
@@ -1300,13 +2672,16 @@ class App:
 
     def open_speakers(self):
         """The speakers of a multi-speaker voice: hear each one, choose which ones this server offers."""
-        selected = self.voices_view.selection()
+        selected = self.voices_here.selection()
         voice = next((v for v in self.voice_rows if selected and v["name"] == selected[0]), None)
         if voice is None:
             self.say("Select a voice first")
             return
+        if not voice["installed"]:
+            self.say(f"Download {voice['name']} first: its speakers are chosen once it is here")
+            return
         if not voice["speakers"]:
-            self.say(f"{voice['name']} has a single speaker")
+            self.say(f"{voice['name']} has a single speaker: nothing to choose")
             return
         ttk, tk = self.ttk, self.tk
         speakers = voice["speakers"]
@@ -1358,8 +2733,8 @@ class App:
                 return
             caps = raw.setdefault("capabilities", {})
             if "tts" not in caps:
-                messagebox.showerror("Speakers", "Text to speech is off on this server: turn it on in the "
-                                     "Capabilities tab first.", parent=win)
+                messagebox.showerror("Speakers", "Text to speech is not offered: tick 'Offer to the hub' on "
+                                     "the Text to speech page first.", parent=win)
                 return
             spec = caps["tts"]
             spec = {"max": spec} if isinstance(spec, int) else dict(spec)
@@ -1413,9 +2788,9 @@ class App:
 
     def download_selected_voices(self):
         installed = {v["name"] for v in self.voice_rows if v["installed"]}
-        wanted = [name for name in self.voices_view.selection() if name not in installed]
+        wanted = [name for name in self.voices_more.selection() if name not in installed]
         if not wanted:
-            self.say("Select one or more voices not installed yet (Ctrl or Shift + click for several)")
+            self.say("Select one or more voices in 'Install more' (Ctrl or Shift + click for several)")
             return
         self.download_voices(wanted)
 
@@ -1431,95 +2806,90 @@ class App:
         self.run_command("voice", self.c.download_script("voice", voice), then,
                          title=f"Download voice {voice}" + (f" ({len(rest)} more after)" if rest else ""))
 
-    # -- Capabilities tab
-
-    def build_capabilities(self):
-        ttk, tk = self.ttk, self.tk
-        tab = ttk.Frame(self.tabs, padding=12)
-        self.tabs.add(tab, text="Capabilities")
-        ttk.Label(tab, wraplength=900, justify="left", text=(
-            "What this server offers to the hub. A worker starts when jobs wait (after the start delay) and "
-            "stops when idle; 'always on' keeps it running. Save: the running agent reloads within seconds "
-            "(running jobs finish first).")).pack(anchor="w", pady=(0, 8))
-        self.cap_vars = {}
-        grid = ttk.Frame(tab)
-        grid.pack(fill="x")
-        for col, title in enumerate(("Capability", "On", "Jobs at once", "Always on", "")):
-            ttk.Label(grid, text=title, font=("TkDefaultFont", 10, "bold")).grid(row=0, column=col, sticky="w", padx=6)
-        labels = {"llm": "Chat (Ollama)", "comfy": "Images / video (ComfyUI)",
-                  "tts": "Text to speech", "stt": "Speech to text", "clone": "Voice cloning (Chatterbox)"}
-        for row, cap in enumerate(jn.CAPABILITIES, start=1):
-            v = {"on": tk.BooleanVar(), "max": tk.IntVar(value=1), "always_on": tk.BooleanVar()}
-            ttk.Label(grid, text=labels[cap]).grid(row=row, column=0, sticky="w", padx=6, pady=3)
-            ttk.Checkbutton(grid, variable=v["on"], command=self.mark_dirty).grid(row=row, column=1, padx=6)
-            ttk.Spinbox(grid, from_=1, to=16, width=5, textvariable=v["max"], command=self.mark_dirty).grid(
-                row=row, column=2, padx=6, sticky="w")
-            ttk.Checkbutton(grid, variable=v["always_on"], command=self.mark_dirty).grid(row=row, column=3, padx=6)
-            self.cap_vars[cap] = v
-            for var in v.values():
-                var.trace_add("write", lambda *_: self.mark_dirty())
-        hints = {"llm": "models: Models tab",
-                 "clone": "heavy: ~3.2 GB of models + PyTorch (~1 GB) on first job, slow on CPU, "
-                          "~8 GB of RAM; reference voices: Models tab"}
-        for row, cap in enumerate(jn.CAPABILITIES, start=1):
-            if cap in hints:
-                ttk.Label(grid, text=hints[cap], foreground="#666").grid(row=row, column=4, sticky="w")
-
-        ttk.Label(tab, text="ComfyUI templates", style="Big.TLabel").pack(anchor="w", pady=(14, 2))
-        opts = ttk.Frame(tab)
-        opts.pack(fill="x")
-        self.templates_auto = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opts, text="Offer every template this ComfyUI can run (auto)", variable=self.templates_auto,
-                        command=self.mark_dirty).pack(side="left")
-        self.templates_auto.trace_add("write", lambda *_: self.mark_dirty())
-        self.raw_var = tk.BooleanVar()
-        ttk.Checkbutton(opts, text="Also raw workflows (admin keys)", variable=self.raw_var,
-                        command=self.mark_dirty).pack(side="left", padx=16)
-        ttk.Button(opts, text="Check templates against ComfyUI", command=self.refresh_templates).pack(side="right")
-        self.templates_view = ttk.Treeview(tab, columns=("offered", "here"), height=7, selectmode="extended")
-        self.templates_view.heading("#0", text="Template")
-        self.templates_view.column("#0", width=240)
-        self.templates_view.heading("offered", text="Offered (if not auto)")
-        self.templates_view.column("offered", width=150, stretch=False)
-        self.templates_view.heading("here", text="Runnable here")
-        self.templates_view.column("here", width=420)
-        self.templates_view.pack(fill="both", expand=True, pady=4)
-        self.templates_view.bind("<Double-1>", lambda e: self.toggle_template())
-        self.template_choice: set = set()
-
-        bottom = ttk.Frame(tab)
-        bottom.pack(fill="x", pady=(6, 0))
-        self.dirty_label = ttk.Label(bottom, text="", style="Warn.TLabel")
-        self.dirty_label.pack(side="left")
-        ttk.Button(bottom, text="Save", command=self.save_capabilities).pack(side="right")
-        ttk.Button(bottom, text="Revert", command=self.load_capabilities).pack(side="right", padx=6)
+    # -- Capability settings: saved by themselves, a moment after the last change
 
     def mark_dirty(self):
-        self.dirty = True
-        self.dirty_label.config(text="Not saved")
+        if self.loading:
+            return
+        if self.save_job:
+            self.root.after_cancel(self.save_job)
+        self.save_job = self.root.after(900, self.save_capabilities)
+        self.status_bar.config(text="Saving\u2026")
 
     def load_capabilities(self):
         try:
             self.raw = self.c.raw_config()
         except Exception as e:
-            self.dirty_label.config(text=str(e))
+            self.say(f"configuration: {e}")
             return
         caps = self.raw.get("capabilities") or {}
-        for cap, v in self.cap_vars.items():
-            spec = caps.get(cap)
-            spec = {"max": spec} if isinstance(spec, int) else (spec or {})
-            v["on"].set(cap in caps)
-            v["max"].set(int(spec.get("max", 1)))
-            v["always_on"].set(bool(spec.get("always_on", False)))
-        comfy = caps.get("comfy")
-        comfy = {"max": comfy} if isinstance(comfy, int) else (comfy or {})
-        templates = comfy.get("templates", "auto")
-        self.templates_auto.set(templates == "auto")
-        self.template_choice = set(templates) if isinstance(templates, list) else set()
-        self.raw_var.set(bool(comfy.get("raw", False)))
-        self.dirty = False
-        self.dirty_label.config(text="")
+        self.loading = True
+        try:
+            for cap, v in self.cap_vars.items():
+                spec = caps.get(cap)
+                spec = {"max": spec} if isinstance(spec, int) else (spec or {})
+                v["on"].set(cap in caps)
+                v["max"].set(int(spec.get("max", 1)))
+                v["always_on"].set(bool(spec.get("always_on", False)))
+            comfy = caps.get("comfy")
+            comfy = {"max": comfy} if isinstance(comfy, int) else (comfy or {})
+            templates = comfy.get("templates", "auto")
+            self.templates_auto.set(templates == "auto")
+            self.template_choice = set(templates) if isinstance(templates, list) else set()
+            self.raw_var.set(bool(comfy.get("raw", False)))
+        finally:
+            self.loading = False
+        self.update_overview()
         self.refresh_templates()
+
+    def save_capabilities(self):
+        """Writes the capability controls to the configuration; a refused change puts the controls back."""
+        from tkinter import messagebox
+        self.save_job = None
+        try:
+            raw = self.c.raw_config()
+        except Exception as e:
+            messagebox.showerror("Save", str(e))
+            return
+        old = raw.get("capabilities") or {}
+        caps = {}
+        problem = None
+        for cap, v in self.cap_vars.items():
+            if not v["on"].get():
+                continue
+            try:
+                max_jobs = max(1, int(v["max"].get()))
+            except (ValueError, self.tk.TclError):
+                max_jobs = 1
+            spec = self.c.capability_spec(cap, old.get(cap), max_jobs, bool(v["always_on"].get()))
+            if cap == "comfy":
+                spec["templates"] = "auto" if self.templates_auto.get() else sorted(self.template_choice)
+                spec["raw"] = bool(self.raw_var.get())
+                if spec["templates"] == [] and not spec["raw"]:
+                    problem = ("ComfyUI would offer no template: double-click the templates to offer, or tick "
+                               "'every template'.")
+            caps[cap] = spec
+        if not caps:
+            problem = "This would offer nothing. To stop working for the hub, use Disconnect instead."
+        if problem:
+            messagebox.showwarning("Not saved", problem)
+            self.load_capabilities()
+            self.say("Not saved")
+            return
+        if caps == old:
+            self.status_bar.config(text="")
+            return
+        raw["capabilities"] = caps
+        try:
+            self.c.save_raw_config(raw)
+        except Exception as e:
+            messagebox.showerror("Save", f"Not saved: {e}")
+            self.load_capabilities()
+            return
+        self.raw = raw
+        self.say("Saved: the agent reloads within a few seconds (running jobs finish first)")
+        self.update_overview()
+        self.refresh_models()
 
     def refresh_templates(self):
         self.background("templates", self.c.templates, self.show_templates)
@@ -1528,90 +2898,65 @@ class App:
         if isinstance(templates, Exception):
             self.say(f"templates: {templates}")
             return
-        self.templates_view.delete(*self.templates_view.get_children())
+        for page in self.comfy_pages.values():
+            page["templates"].delete(*page["templates"].get_children())
         names = {t["name"] for t in templates}
+        self.template_runnable = {t["name"] for t in templates if t["runnable"]}
+        auto = self.templates_auto.get()
         for t in templates + [{"name": n, "runnable": False, "missing": "no such template"}
                               for n in sorted(self.template_choice - names)]:
             here = ("ComfyUI not answering" if t["runnable"] is None else
                     "yes" if t["runnable"] else f"no: {t['missing']}")
-            self.templates_view.insert("", "end", iid=t["name"], text=t["name"],
-                                       values=("yes" if t["name"] in self.template_choice else "no", here))
+            chosen = "auto" if auto else "yes" if t["name"] in self.template_choice else "no"
+            self.comfy_pages[comfy_page(t["name"], "template")]["templates"].insert(
+                "", "end", iid=t["name"], text=t["name"], values=(chosen, here))
+        runnable = sum(1 for t in templates if t["runnable"])
+        packs = self.summary.get("comfy_packs", "")
+        if packs == "ComfyUI not installed":
+            self.summary["comfy"] = packs
+        elif any(t["runnable"] is None for t in templates):
+            self.summary["comfy"] = "ComfyUI not answering" + (f"; {packs}" if packs else "")
+        else:
+            self.summary["comfy"] = f"{runnable} of {len(templates)} templates runnable" + (
+                f"; {packs}" if packs else "")
+        self.update_overview()
 
-    def toggle_template(self):
-        for name in self.templates_view.selection():
+    def toggle_template(self, page: str = "images"):
+        selected = self.comfy_pages[page]["templates"].selection()
+        if not selected:
+            return
+        if self.templates_auto.get():  # from 'every template' (every page): start from the runnable ones
+            self.template_choice = set(self.template_runnable)
+        for name in selected:
             self.template_choice ^= {name}
-            self.templates_view.set(name, "offered", "yes" if name in self.template_choice else "no")
-        if self.templates_view.selection():
-            self.templates_auto.set(False)
-            self.mark_dirty()
+        self.templates_auto.set(False)
+        for view in (p["templates"] for p in self.comfy_pages.values()):
+            for name in view.get_children():
+                view.set(name, "offered", "yes" if name in self.template_choice else "no")
+        self.mark_dirty()
 
-    def save_capabilities(self):
-        from tkinter import messagebox
-        try:
-            raw = self.c.raw_config()
-        except Exception as e:
-            messagebox.showerror("Save", str(e))
-            return
-        old = raw.get("capabilities") or {}
-        caps = {}
-        for cap, v in self.cap_vars.items():
-            if not v["on"].get():
-                continue
-            spec = old.get(cap)
-            spec = {"max": spec} if isinstance(spec, int) else dict(spec or {})
-            try:
-                spec["max"] = max(1, int(v["max"].get()))
-            except (ValueError, self.tk.TclError):
-                spec["max"] = 1
-            spec["min"] = min(int(spec.get("min", 1)), spec["max"])
-            if v["always_on"].get():
-                spec["always_on"] = True
-            else:
-                spec.pop("always_on", None)
-            if cap == "llm":
-                spec.setdefault("models", "auto")
-            if cap == "comfy":
-                spec["templates"] = "auto" if self.templates_auto.get() else sorted(self.template_choice)
-                spec["raw"] = bool(self.raw_var.get())
-                if spec["templates"] == [] and not spec["raw"]:
-                    messagebox.showerror("Save", "ComfyUI is on but offers no template: choose some, or auto")
-                    return
-            if cap in ("tts", "stt"):
-                spec.setdefault("memory", "4g")
-            if cap == "clone":
-                spec.setdefault("memory", "10g")
-            caps[cap] = spec
-        if not caps:
-            messagebox.showerror("Save", "Nothing offered. To stop working for the hub, use Disconnect instead.")
-            return
-        raw["capabilities"] = caps
-        try:
-            self.c.save_raw_config(raw)
-        except Exception as e:
-            messagebox.showerror("Save", f"Not saved: {e}")
-            return
-        self.raw = raw
-        self.dirty = False
-        self.dirty_label.config(text="")
-        self.say("Capabilities saved: the agent reloads them within a few seconds")
-        self.refresh_models()
-
-    # -- Log tab
+    # -- Log
 
     def build_log(self):
         ttk, tk = self.ttk, self.tk
-        tab = ttk.Frame(self.tabs, padding=8)
-        self.tabs.add(tab, text="Log")
-        panes = ttk.PanedWindow(tab, orient="vertical")
+        page = self.add_page("log", "Log", "\u2263  Log")
+        panes = ttk.PanedWindow(page, orient="vertical")
         panes.pack(fill="both", expand=True)
-        agent = ttk.Labelframe(panes, text="Agent log")
-        self.agent_log = tk.Text(agent, height=14, wrap="none", font=("TkFixedFont", 9))
-        self.agent_log.pack(fill="both", expand=True)
-        output = ttk.Labelframe(panes, text="Commands run from this window")
-        self.output = tk.Text(output, height=10, wrap="none", font=("TkFixedFont", 9))
-        self.output.pack(fill="both", expand=True)
-        panes.add(agent, weight=3)
-        panes.add(output, weight=2)
+        texts = []
+        for title in ("Agent log", "Commands run from this window"):
+            frame = ttk.Frame(panes)
+            ttk.Label(frame, text=title, style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+            box = ttk.Frame(frame)
+            box.pack(fill="both", expand=True)
+            text = tk.Text(box, height=12, wrap="none", font=("TkFixedFont", 9), relief="flat",
+                           background="#1e1e1e", foreground="#d4d4d4", insertbackground="#d4d4d4")
+            bar = ttk.Scrollbar(box, orient="vertical", command=text.yview)
+            text.configure(yscrollcommand=bar.set)
+            bar.pack(side="right", fill="y")
+            text.pack(fill="both", expand=True)
+            panes.add(frame, weight=3 if not texts else 2)
+            texts.append(text)
+        self.agent_log, self.output = texts
 
     def append_output(self, line: str):
         self.output.insert("end", line + "\n")
@@ -1627,7 +2972,91 @@ class App:
             self.agent_log.see("end")
 
 
+def askpass(prompt: str) -> int:
+    """SUDO_ASKPASS: sudo's question in a small window; the password on stdout (exit 1: cancelled)."""
+    import tkinter as tk
+    from tkinter import ttk
+    root = tk.Tk()
+    root.title("JARVIS fleet node: password")
+    root.attributes("-topmost", True)
+    frame = ttk.Frame(root, padding=14)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(frame, text="A setup step needs administrator rights.", wraplength=380).pack(anchor="w")
+    ttk.Label(frame, text=prompt.strip() or "Password:", wraplength=380).pack(anchor="w", pady=(6, 4))
+    value = tk.StringVar()
+    entry = ttk.Entry(frame, textvariable=value, show="\u2022", width=36)
+    entry.pack(fill="x")
+    result = {"ok": False}
+
+    def done(ok: bool):
+        result["ok"] = ok
+        root.destroy()
+
+    row = ttk.Frame(frame)
+    row.pack(fill="x", pady=(10, 0))
+    ttk.Button(row, text="OK", command=lambda: done(True)).pack(side="right")
+    ttk.Button(row, text="Cancel", command=lambda: done(False)).pack(side="right", padx=6)
+    entry.bind("<Return>", lambda e: done(True))
+    root.bind("<Escape>", lambda e: done(False))
+    entry.focus_force()
+    root.mainloop()
+    if not result["ok"]:
+        return 1
+    sys.stdout.write(value.get() + "\n")
+    return 0
+
+
+def run_like_python(args: list) -> int | None:
+    """The app stands in for Python where the agent's code expects sys.executable to be one: `-c CODE` and
+    `FILE.py ARGS`. None: not such a call."""
+    import runpy
+    for name in ("stdout", "stderr"):  # a windowed app (Windows) may have none: output to nowhere, no crash
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w"))
+    if args[:1] == ["-c"] and len(args) > 1:
+        sys.argv = ["-c", *args[2:]]
+        exec(compile(args[1], "<string>", "exec"), {"__name__": "__main__"})
+        return 0
+    if args and args[0].endswith(".py"):
+        sys.argv = list(args)
+        try:
+            runpy.run_path(args[0], run_name="__main__")
+        except SystemExit as e:
+            return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        return 0
+    return None
+
+
 def main() -> int:
+    if FROZEN and not WINDOWS:  # PyInstaller's library path is for the app itself, not what it starts
+        original = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+        if original is not None:
+            os.environ["LD_LIBRARY_PATH"] = original
+        else:
+            os.environ.pop("LD_LIBRARY_PATH", None)
+    if sys.argv[1:2] == ["--askpass"]:
+        return askpass(" ".join(sys.argv[2:]))
+    if sys.argv[1:2] == ["cli"]:  # the command line (jarvis_node_cli.py): machines without a screen
+        if FROZEN and WINDOWS:  # a windowed app has no console: write to the one it was started from
+            try:
+                import ctypes
+                if ctypes.windll.kernel32.AttachConsole(-1):
+                    sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+                    sys.stderr = sys.stdout
+                    sys.stdin = open("CONIN$", encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+        import jarvis_node_cli
+        return jarvis_node_cli.main(sys.argv[2:])
+    if FROZEN:
+        code = run_like_python(sys.argv[1:])
+        if code is not None:
+            return code
+    if not WINDOWS and sys.platform != "darwin" and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        print("No screen here (DISPLAY is not set). Manage this node from the terminal instead:\n  "
+              + (f"{Path(sys.argv[0]).name} cli --help" if FROZEN else f"{sys.executable} {HERE / 'jarvis_node_cli.py'} --help"),
+              file=sys.stderr)
+        return 1
     try:
         import tkinter as tk
     except ImportError:
@@ -1646,9 +3075,11 @@ def main() -> int:
             pass
     root = tk.Tk()
     app = App(root, Controller(args.state_dir))
+    if not app.c.config_path():
+        root.after(600, app.setup_dialog)
 
     def refresh_log():
-        if app.tabs.index("current") == 3:
+        if app.current_tab() == "log":
             app.background("log", app.c.agent_log, app.show_agent_log)
         root.after(3000, refresh_log)
 

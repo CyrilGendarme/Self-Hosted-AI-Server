@@ -11,4 +11,5 @@ models/piper/*
 !models/piper/.gitkeep
 /engines/
 dist/
+build/
 offline/

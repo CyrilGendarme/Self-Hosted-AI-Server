@@ -41,6 +41,7 @@
         <button class="tab active" data-panel="chat-panel" type="button">Chat</button>
         <button class="tab" data-panel="image-panel" type="button">Images</button>
         <button class="tab" data-panel="video-panel" type="button">Video</button>
+        <button class="tab" data-panel="short-panel" type="button">Short video</button>
         <button class="tab" data-panel="music-panel" type="button">Music</button>
         <button class="tab" data-panel="audio-panel" type="button">Audio</button>
         <button class="tab" data-panel="profiles-panel" type="button">Profiles</button>
@@ -110,6 +111,29 @@
           <div class="wide"><button type="submit">Generate video</button></div>
         </form>
         <div id="video-result" class="result" aria-live="polite"></div>
+      </section>
+
+      <section id="short-panel" class="panel">
+        <div class="section-heading"><div><p class="eyebrow">WAN 2.2 + VOICE + ACE-STEP 1.5</p><h2>Short video (1080x1920)</h2></div></div>
+        <form id="short-form" class="form-grid">
+          <label class="wide">Prompt<textarea name="prompt" rows="2" required placeholder="The fox character waves at the camera, flat 2D cartoon"></textarea></label>
+          <label class="wide">Scenes (optional, one per line, spread over the clips)<textarea name="scenes" rows="3" placeholder="The fox waves&#10;The fox dances"></textarea></label>
+          <label class="wide">Voice-over script (empty: no voice)<textarea name="script" rows="3" placeholder="Hello! Today I will show you…"></textarea></label>
+          <label>Character (video profile)<select name="profile" class="profile-select" data-engine="video"></select></label>
+          <label>Voice (tts profile)<select name="voice_profile" class="profile-select" data-engine="tts"></select></label>
+          <label>Voice id (optional)<input name="voice" placeholder="clone:narrator, kokoro:af_heart…"></label>
+          <label>Script language<input name="language" placeholder="en"></label>
+          <label>Length (s)<input name="seconds" type="number" min="2" max="300" placeholder="15"></label>
+          <label>Steps per clip<input name="steps" type="number" min="1" max="50" placeholder="20"></label>
+          <label>Music<select name="music"><option value="true">On</option><option value="false">Off</option></select></label>
+          <label>Music profile<select name="music_profile" class="profile-select" data-engine="music"></select></label>
+          <label class="wide">Music style<input name="music_prompt" placeholder="calm instrumental background music, soft, warm, steady"></label>
+          <label>Music level (dB)<input name="music_db" type="number" min="-40" max="0" placeholder="-14"></label>
+          <label>Seed<input name="seed" type="number" placeholder="random"></label>
+          <small class="wide">About 5 min per 2 s of video on an Intel Arc iGPU (measured); the voice-over can make the video longer.</small>
+          <div class="wide"><button type="submit">Make short video</button></div>
+        </form>
+        <div id="short-result" class="result" aria-live="polite"></div>
       </section>
 
       <section id="music-panel" class="panel">

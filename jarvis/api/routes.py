@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from jarvis.api.schemas import (
     SETTINGS_OF_ENGINE, ChatRequest, ChatResponse, FeedbackIn, FeedbackList, FeedbackOut, FeedbackSample,
     ImageGenerateRequest, JobList, JobOut, MusicGenerateRequest, ProfileCreate, ProfileList, ProfileOut, ProfileUpdate,
-    StoryboardRequest, SynthesizeRequest, VideoGenerateRequest,
+    ShortVideoRequest, StoryboardRequest, SynthesizeRequest, VideoGenerateRequest,
 )
 from jarvis import fleet
 from jarvis.auth import require_api_key
@@ -148,7 +148,8 @@ def use_profile(db: Session, key: ApiKey, ref: str | None, kind: JobKind) -> tup
 def profile_out(p: Profile, **extra) -> ProfileOut:
     from jarvis.storage import file_url
 
-    refs = [{"name": r["name"], "url": file_url(r["key"])} for r in (p.references or [])]
+    refs = [{"name": r["name"], "url": file_url(r["key"]), **({"language": r["language"]} if r.get("language") else {})}
+            for r in (p.references or [])]
     data = {c: getattr(p, c) for c in ProfileOut.model_fields if c not in ("references", "feedback")}
     return ProfileOut(**data, references=refs, **extra)
 
@@ -240,6 +241,8 @@ DEFAULT_TEMPLATE = {
     JobKind.storyboard: "qwen21",
     JobKind.music_generate: "ace15_music",
 }
+# A profile with references and no template of its own: the template that uses them
+REFERENCE_TEMPLATE = {JobKind.video_generate: "wan22_5b"}
 
 
 def _profile_params(prof: Profile | None, ps: dict) -> dict:
@@ -272,7 +275,9 @@ def _comfy_job(req: ImageGenerateRequest | MusicGenerateRequest, kind: JobKind, 
         if not key.is_admin:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Raw workflows need an admin key; use a template")
         return job_out(create_job(db, key, kind, {"workflow": req.workflow}, profile=prof))
-    template = req.template or ps.get("template") or DEFAULT_TEMPLATE[kind]
+    has_refs = bool(prof and prof.references)
+    template = (req.template or ps.get("template") or (has_refs and REFERENCE_TEMPLATE.get(kind))
+                or DEFAULT_TEMPLATE[kind])
     _check_template(template, kind)
     params = {**_profile_params(prof, ps), **req.template_params()}
     if "prompt" in get_template(template)["meta"].get("required", []) and not params.get("prompt"):
@@ -280,8 +285,13 @@ def _comfy_job(req: ImageGenerateRequest | MusicGenerateRequest, kind: JobKind, 
     params["prompt"] = _styled(params.get("prompt"), ps)
     job = {"template": template, "params": params}
     refs = _reference_keys(prof, template)
+    if has_refs and not refs and kind in (JobKind.video_generate, JobKind.music_generate):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Template {template!r} takes no reference: the profile's "
+                                                         f"would be ignored (use {REFERENCE_TEMPLATE.get(kind, DEFAULT_TEMPLATE[kind])})")
     if refs:
         job["input_keys"] = refs
+        if kind == JobKind.music_generate:
+            params.setdefault("audio_codes", False)  # ComfyUI's advice for ACE-Step with a reference track
     return job_out(create_job(db, key, kind, job, profile=prof))
 
 
@@ -335,6 +345,71 @@ def videos_generate(req: VideoGenerateRequest, key: ApiKey = Depends(require_api
     return _comfy_job(req, JobKind.video_generate, key, db)
 
 
+# ---------------------------------------------------------------- short videos (Wan 2.2 + voice + music)
+
+SHORT_MUSIC_PROMPT = "calm instrumental background music, soft, warm, steady"
+SHORT_CHARACTER_TEMPLATE = "qwen21"
+
+
+@router.post("/videos/short", response_model=JobOut, status_code=202, tags=["videos"])
+def videos_short(req: ShortVideoRequest, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
+    """A vertical short (1080x1920 MP4 by default): 2-second clips chained from the profile's character, a
+    voice-over of the script, background music. Returns one job; the voice-over is a speech job of its own
+    (result.voice_job). Takes minutes per clip: about 5 min per 2 s on an Intel Arc iGPU."""
+    from jarvis.engines.comfyui import template_placeholders
+
+    prof, ps = use_profile(db, key, req.profile, JobKind.short_video)
+    def chains(name):  # clips are chained by their last frame: the template must start from an image
+        return "reference_1" in template_placeholders(get_template(name)["workflow"])
+
+    template = req.template or ps.get("template") or REFERENCE_TEMPLATE[JobKind.video_generate]
+    _check_template(template, JobKind.video_generate)
+    if not req.template and not chains(template):  # the profile's template is for plain videos (AnimateDiff)
+        template = REFERENCE_TEMPLATE[JobKind.video_generate]
+    if not chains(template):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Template {template!r} cannot start from an image: clips "
+                                                         "are chained by their last frame (use wan22_5b)")
+    base = {**_profile_params(prof, ps), **req.params}
+    base.update({k: v for k, v in {"width": req.width, "height": req.height, "steps": req.steps}.items() if v is not None})
+    base.setdefault("width", 480)
+    base.setdefault("height", 832)
+    base["seed"] = req.seed if req.seed not in (None, -1) else random.randint(0, 2**31 - 1)
+    def look(prompt):  # the request's style, then the profile's prompt_template
+        return _styled(f"{prompt}, {req.style}" if req.style else prompt, ps)
+
+    job = {"template": template, "params": base, "scenes": [look(s) for s in (req.scenes or [req.prompt])],
+           "seconds": req.seconds, "output": [req.output_width, req.output_height], "music_db": req.music_db,
+           "shot_clips": req.shot_clips}
+    refs = {f"shot_{i}": r["key"] for i, r in enumerate((prof.references or []) if prof else [], 1)}
+    if refs:  # the profile's images, in order: each shot starts from the next one
+        job["input_keys"] = refs
+    elif req.character:  # drawn at the generation size's shape, in Qwen-Image's resolution
+        w, h = base["width"], base["height"]
+        scale = 1280 / max(w, h)
+        job["character"] = {"template": SHORT_CHARACTER_TEMPLATE, "params": {
+            "prompt": look(f"full body {req.character}, centered, facing the camera, space around, plain simple background"),
+            "width": round(w * scale / 32) * 32, "height": round(h * scale / 32) * 32}}
+    try:  # before the voice-over job: nothing left behind when no server can make the video
+        fleet.check_job(JobKind.short_video, job)
+    except fleet.Unavailable as e:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e)) from e
+    if req.music:
+        mprof, mps = use_profile(db, key, req.music_profile, JobKind.music_generate)
+        mtemplate = mps.get("template") or DEFAULT_TEMPLATE[JobKind.music_generate]
+        mparams = {**_profile_params(mprof, mps), "prompt": _styled(req.music_prompt or SHORT_MUSIC_PROMPT, mps)}
+        mrefs = _reference_keys(mprof, mtemplate)
+        job["music"] = {"template": mtemplate, "params": mparams}
+        if mrefs:
+            mparams.setdefault("audio_codes", False)
+            job["music"]["input_keys"] = mrefs
+    if req.script:
+        speech = SynthesizeRequest(text=req.script, voice=req.voice, language=req.language, profile=req.voice_profile)
+        params, vprof = _synthesize_params(speech, key, db)
+        voice_job = create_job(db, key, JobKind.audio_synthesize, params, profile=vprof)
+        job["voice_over"] = {"job": voice_job.id, "key": f"jobs/{voice_job.id}/speech.wav"}
+    return job_out(create_job(db, key, JobKind.short_video, job, profile=prof))
+
+
 # ---------------------------------------------------------------- music (ComfyUI + ACE-Step)
 
 
@@ -386,8 +461,17 @@ def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_k
 
     One voice: speech.wav. Several voices: the same text once per voice. Lines: a dialogue, one voice
     per line, joined into speech.wav."""
+    params, prof = _synthesize_params(req, key, db)
+    return job_out(create_job(db, key, JobKind.audio_synthesize, params, profile=prof))
+
+
+def _synthesize_params(req: SynthesizeRequest, key: ApiKey, db: Session) -> tuple[dict, Profile | None]:
+    """A speech job's parameters (and its profile): its voices, the profile's characters, cloned voices."""
     prof, ps = use_profile(db, key, req.profile, JobKind.audio_synthesize)
-    voice = req.voice or (prof.model if prof else None)
+    # A profile's reference voices (its characters): clone:<name>; the first is its voice
+    profile_voices = {f"clone:{r['name']}": {"key": r["key"], "language": r.get("language")}
+                      for r in ((prof.references or []) if prof else [])}
+    voice = req.voice or next(iter(profile_voices), None) or (prof.model if prof else None)
     language = req.language or ps.get("language")
     if not voice and language and not req.voices:
         from jarvis.engines import voices
@@ -405,14 +489,14 @@ def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_k
         params["pause_ms"] = req.pause_ms
     clones = [v for v in fleet.requested_voices(params) if v and v.startswith("clone:")]
     if clones:
-        _clone_params(key, params, clones, language, req.exaggeration, req.cfg_weight)
-    return job_out(create_job(db, key, JobKind.audio_synthesize, params, profile=prof))
+        _clone_params(key, params, clones, language, req.exaggeration, req.cfg_weight, profile_voices)
+    return params, prof
 
 
 def _clone_params(key: ApiKey, params: dict, clones: list[str], language: str | None,
-                  exaggeration: float | None, cfg_weight: float | None) -> None:
-    """Cloned voices: the caller's registered ones travel with the job (any clone server can speak
-    them); the others are kept by servers (one per request: the job goes to the servers that have it)."""
+                  exaggeration: float | None, cfg_weight: float | None, profile_voices: dict | None = None) -> None:
+    """Cloned voices: the profile's and the caller's registered ones travel with the job (any clone server
+    can speak them); the others are kept by servers (one per request: the job goes to the servers that have it)."""
     from jarvis.engines import chatterbox
 
     if len(clones) != len(fleet.requested_voices(params)):
@@ -423,7 +507,9 @@ def _clone_params(key: ApiKey, params: dict, clones: list[str], language: str | 
     references, held = {}, set()
     for voice in set(clones):
         name = voice[6:]
-        if name in registered:
+        if voice in (profile_voices or {}):
+            references[voice] = profile_voices[voice]
+        elif name in registered:
             references[voice] = {"key": _clone_key(key, name, "wav"), "language": registered[name].get("language")}
         else:
             held.add(name)
@@ -737,36 +823,84 @@ def delete_profile(ref: str, engine: ProfileEngine | None = None, key: ApiKey = 
     return Response(status_code=204)
 
 
-# ---------------------------------------------------------------- profile reference images
+# ---------------------------------------------------------------- profile references
 
 REF_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 MAX_REFERENCES = 4  # what the qwen21 templates take
+AUDIO_TYPES = {"audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav",
+               "audio/flac": "flac", "audio/x-flac": "flac", "audio/ogg": "ogg"}
+IMAGE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/bmp": "bmp"}
+# What each kind of profile keeps: (file kind, how many). image: the characters, objects or style its
+# images keep; video: the character or scene its videos start from; music: a track whose sound its music
+# takes; tts: voices of characters, spoken by cloning (Chatterbox), one clip each
+REFERENCES_OF_ENGINE = {
+    ProfileEngine.image: ("image", MAX_REFERENCES),
+    ProfileEngine.video: ("image", 8),   # the first: the character; all: start frames of a short video's shots
+    ProfileEngine.music: ("audio", 1),
+    ProfileEngine.tts: ("voice", 8),
+}
+
+
+def _reference_type(kind: str, ctype: str | None, data: bytes) -> str:
+    """The stored file's extension, or a refusal: images, audio tracks, voice clips (WAV, 3 to 30 s)."""
+    ctype = (ctype or "").split(";")[0].strip().lower()
+    if kind == "image":
+        if ctype not in IMAGE_EXT:
+            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"Image type {ctype} not supported")
+        return IMAGE_EXT[ctype]
+    if kind == "audio":
+        if ctype not in AUDIO_TYPES:
+            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"Audio type {ctype} not supported (MP3, WAV, FLAC, OGG)")
+        return AUDIO_TYPES[ctype]
+    from jarvis.engines import chatterbox
+
+    try:
+        chatterbox.check_reference(data)
+    except EngineError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e)) from e
+    return "wav"
 
 
 @router.post("/profiles/{ref}/references", response_model=ProfileOut, status_code=201, tags=["profiles"])
 async def add_reference(
     ref: str,
-    name: str = Form(..., description="Name of the reference (letters, digits, _ . -); same name = replaced"),
-    file: UploadFile | None = File(None, description="PNG / JPEG / WebP; transparency is kept"),
+    name: str = Form(..., description="Name of the reference (letters, digits, _ . -); same name = replaced. "
+                                      "Voices: the name a request gives as voice clone:<name>"),
+    file: UploadFile | None = File(None, description="Image (PNG / JPEG / WebP; transparency is kept) for image and "
+                                                     "video profiles; MP3 / WAV / FLAC / OGG for music; WAV of 3 to 30 s "
+                                                     "of one person speaking for speech (tts)"),
     from_file: str | None = Form(None, description="Or a stored file of one of your jobs: its key (jobs/<id>/...) "
-                                                   "or URL, e.g. the character you liked"),
+                                                   "or URL, e.g. the character or the track you liked"),
+    language: str | None = Form(None, description="Voices: the language the voice speaks (fr, en...)"),
+    consent: bool | None = Form(None, description="Voices: true, you have the speaker's permission to clone this voice"),
     engine: ProfileEngine | None = None,
     key: ApiKey = Depends(require_api_key),
     db: Session = Depends(get_db),
 ):
-    """Add a reference image to an image profile: the character (or object, style) its images keep.
-    Generation with the profile then passes the references to the model, in order (up to 4)."""
+    """Add a reference to a profile: what every generation with the profile keeps. Image profiles: up to 4
+    images (characters, objects, style), passed to the model in order. Video: one image, the first frame
+    the video animates (Wan 2.2). Music: one track whose sound the music takes. Speech (tts): up to 8
+    voices, each spoken by cloning; the first is the profile's voice, the others are clone:<name>."""
     p = _editable(db, key, ref, engine)
-    if p.engine not in (ProfileEngine.image, ProfileEngine.video):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Reference images are for image profiles")
+    if p.engine not in REFERENCES_OF_ENGINE:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"A {p.engine.value} profile takes no references")
+    kind, limit = REFERENCES_OF_ENGINE[p.engine]
     if not REF_NAME.match(name):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Invalid reference name")
     if (file is None) == (from_file is None):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Give 'file' or 'from_file'")
+    entry = {"name": name}
+    if kind == "voice":
+        from jarvis.engines import chatterbox
+
+        if not consent:
+            raise HTTPException(422, "Voice cloning needs the speaker's permission: send consent=true")
+        lang = chatterbox.language_of(language)
+        if not lang:
+            raise HTTPException(422, f"language: one of {', '.join(sorted(chatterbox.LANGUAGES))}")
+        entry["language"] = lang
     storage = get_storage()
     if file is not None:
-        if file.content_type not in IMAGE_TYPES:
-            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"Image type {file.content_type} not supported")
         data, ctype = await file.read(), file.content_type
         if not data or len(data) > get_settings().max_upload_bytes:
             raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Empty or too large")
@@ -780,17 +914,21 @@ async def add_reference(
         if len(parts) < 3 or parts[0] != "jobs" or not storage.exists(src):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
         owned_job(db, key, parts[1])
-        ctype = guess_type(src)
-        if ctype not in IMAGE_TYPES:
-            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"{ctype} is not an image")
-        data = storage.get_bytes(src)
-    ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/bmp": "bmp"}[ctype]
+        ctype, data = guess_type(src), storage.get_bytes(src)
+    ext = _reference_type(kind, ctype, data)
     refs = [r for r in (p.references or []) if r["name"] != name]
-    if len(refs) >= MAX_REFERENCES:
-        raise HTTPException(status.HTTP_409_CONFLICT, f"A profile holds up to {MAX_REFERENCES} references")
-    stored = storage.put_bytes(f"profiles/{p.id}/references/{name}.{ext}", data, ctype)
-    p.references = [*refs, {"name": name, "key": stored}]
+    if len(refs) >= limit:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"A {p.engine.value} profile holds up to {limit} reference"
+                                                      f"{'s' if limit > 1 else ''}")
+    old = [r["key"] for r in (p.references or []) if r["name"] == name and not r["key"].endswith(f".{ext}")]
+    stored = storage.put_bytes(f"profiles/{p.id}/references/{name}.{ext}", data, guess_type(f"x.{ext}"))
+    p.references = [*refs, {**entry, "key": stored}]
     db.commit()
+    for k in old:  # same name, another file type: the previous file goes
+        try:
+            storage.delete(k)
+        except Exception:
+            pass
     db.refresh(p)
     return profile_out(p)
 

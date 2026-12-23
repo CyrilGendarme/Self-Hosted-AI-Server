@@ -10,6 +10,7 @@ case "${1:-}" in
   install)
     [ -x "$ENGINES_DIR/ComfyUI/venv/bin/python" ] || die "ComfyUI not installed: scripts/install-comfyui.sh"
     command -v systemctl >/dev/null || die "systemd not found: start it yourself with scripts/start-comfyui.sh"
+    jarvis_slice_install
     info "Writing $FILE (sudo)"
     sudo tee "$FILE" >/dev/null <<UNIT
 [Unit]
@@ -19,6 +20,8 @@ After=docker.service network-online.target
 
 [Service]
 User=$(id -un)
+# With the other JARVIS processes, at most JARVIS_CPU_PERCENT % of the CPU (scripts/lib.sh)
+Slice=$JARVIS_SLICE
 $(g="$(for x in render video; do getent group "$x" >/dev/null && printf '%s ' "$x"; done)"; [ -n "$g" ] && echo "# GPU device access at boot, before anyone logs in"; [ -n "$g" ] && echo "SupplementaryGroups=${g% }")
 WorkingDirectory=$ROOT
 Environment=JARVIS_ENGINES_DIR=$ENGINES_DIR

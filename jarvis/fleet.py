@@ -27,6 +27,8 @@ from jarvis.db import QUEUE_OF_KIND, JobKind
 NODE_KEY = "jarvis:fleet:node:{name}"
 HUB_KEY = "jarvis:fleet:hub"
 BUSY_KEY = "jarvis:fleet:busy:{node}"
+JOB_KEY = "jarvis:fleet:job:{id}"   # a job's card for the fleet node windows (job_card)
+JOB_CARD_TTL = 24 * 3600
 REPOSITORY = Path(__file__).resolve().parent.parent
 
 
@@ -201,4 +203,17 @@ def mark_busy(node: str, job_id: str, ttl: float = 90) -> None:
 
 
 def unmark_busy(node: str, job_id: str) -> None:
-    redis_client().zrem(BUSY_KEY.format(node=node), job_id)
+    r = redis_client()
+    r.zrem(BUSY_KEY.format(node=node), job_id)
+    r.delete(JOB_KEY.format(id=job_id))   # done: off the windows' lists
+
+
+def job_card(job_id: str, fresh: bool = False, **fields) -> None:
+    """What a fleet node's window shows of a job: its kind, queue, times, worker and progress. Never
+    its content (prompt, files, client) nor its lease token: any server of the fleet can read it.
+    fresh: a new card (a job queued again); else the fields given (not None) are merged in."""
+    r = redis_client()
+    key = JOB_KEY.format(id=job_id)
+    card = {} if fresh else json.loads(r.get(key) or "{}")
+    card.update({k: v for k, v in fields.items() if v is not None})
+    r.set(key, json.dumps(card), ex=JOB_CARD_TTL)

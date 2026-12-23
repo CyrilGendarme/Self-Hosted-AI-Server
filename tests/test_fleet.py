@@ -48,6 +48,9 @@ class FakeRedis:
     def expire(self, key, seconds):
         pass
 
+    def delete(self, key):
+        self.data.pop(key, None)
+
 
 @pytest.fixture
 def fleet_on(monkeypatch):
@@ -394,6 +397,9 @@ class AgentRedis:
     def busy(self, node):
         return self.busy_nodes.get(node, 0)
 
+    def busy_jobs(self, node):
+        return [f"{node}-job-{i}" for i in range(self.busy_nodes.get(node, 0))]
+
 
 class FakeBackend:
     mode = "process"
@@ -643,3 +649,24 @@ def test_agent_offers_voice_cloning_with_its_own_venv(node, tmp_path):
     assert backend.model_paths()["JARVIS_CHATTERBOX_VOICES_DIR"].endswith("chatterbox-voices")
     tts = node.Unit("tts", {"max": 1, "min": 1, "always_on": False}, 0)
     assert backend.venv_of(tts).name == "venv" and "clone.lock" not in [p.name for p in backend._locks(tts, snapshot)]
+
+
+def test_job_cards_for_the_node_windows(fleet_on, monkeypatch):
+    """Queued: kind, queue, time; running: worker, progress; done: gone. Never the job's content."""
+    from jarvis import worker
+
+    class Sent:
+        id = "celery-1"
+
+    monkeypatch.setattr(worker.run_job, "apply_async", lambda *a, **k: Sent())
+    job = Job(id="job-1", kind=JobKind.chat, params={"model": "qwen3:14b", "messages": [{"content": "secret"}]},
+              lease_token="token-1", created_at=utcnow())
+    worker.enqueue(job)
+    card = json.loads(fleet_on.data[fleet.JOB_KEY.format(id="job-1")])
+    assert card["kind"] == "chat" and card["queue"] == "llm.qwen3_14b" and card["submitted"] > 0
+    assert "secret" not in json.dumps(card) and "token-1" not in json.dumps(card)
+    fleet.job_card("job-1", node="laptop-llm-1", progress=0.5, started=None)
+    card = json.loads(fleet_on.data[fleet.JOB_KEY.format(id="job-1")])
+    assert card["node"] == "laptop-llm-1" and card["progress"] == 0.5 and card["queue"] == "llm.qwen3_14b"
+    fleet.unmark_busy("laptop-llm-1", "job-1")
+    assert fleet.JOB_KEY.format(id="job-1") not in fleet_on.data

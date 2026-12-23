@@ -23,7 +23,8 @@ HOST_IP="${OLLAMA_LISTEN:-$(docker_host_ip)}"
 [ -n "$HOST_IP" ] || die "docker0 not found: start Docker Engine first, or set OLLAMA_LISTEN=127.0.0.1 (Docker Desktop)"
 info "Ollama will listen on $HOST_IP:11434 (containers reach it at host.docker.internal)"
 sudo mkdir -p /etc/systemd/system/ollama.service.d
-printf '[Service]\nEnvironment="OLLAMA_HOST=%s:11434"\n' "$HOST_IP" | sudo tee /etc/systemd/system/ollama.service.d/jarvis.conf >/dev/null
+jarvis_slice_install
+printf '[Service]\nEnvironment="OLLAMA_HOST=%s:11434"\nSlice=%s\n' "$HOST_IP" "$JARVIS_SLICE" | sudo tee /etc/systemd/system/ollama.service.d/jarvis.conf >/dev/null
 sudo systemctl daemon-reload && sudo systemctl restart ollama
 export OLLAMA_HOST="$HOST_IP:11434"
 for _ in $(seq 20); do curl -sf "http://$OLLAMA_HOST/api/version" >/dev/null && break; sleep 1; done

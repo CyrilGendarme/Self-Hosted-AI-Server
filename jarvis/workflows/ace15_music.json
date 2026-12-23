@@ -1,6 +1,6 @@
 {
   "meta": {
-    "description": "ACE-Step 1.5 Turbo (8 steps): music from a style description; instrumental by default (background music), or a song when lyrics are given. MP3. Models: scripts/download-comfy-models.sh ace15 (~10 GB)",
+    "description": "ACE-Step 1.5 Turbo (8 steps): music from a style description; instrumental by default (background music), or a song when lyrics are given. reference_1: a track whose sound (timbre, instruments) the music takes, e.g. a music profile's reference. MP3. Models: scripts/download-comfy-models.sh ace15 (~10 GB)",
     "kind": "music_generate",
     "required": ["prompt"],
     "defaults": {
@@ -18,7 +18,8 @@
       "steps": 8,
       "shift": 3.0,
       "quality": "V0",
-      "seed": -1
+      "seed": -1,
+      "reference_1": null
     }
   },
   "workflow": {
@@ -34,9 +35,12 @@
       "cfg_scale": 2.0, "temperature": 0.85, "top_p": 0.9, "top_k": 0, "min_p": 0.0}},
     "6": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["5", 0]}},
     "7": {"class_type": "EmptyAceStep1.5LatentAudio", "inputs": {"seconds": "{{duration}}", "batch_size": 1}},
+    "11": {"class_type": "LoadAudio", "inputs": {"audio": "{{reference_1}}"}},
+    "12": {"class_type": "VAEEncodeAudio", "inputs": {"audio": ["11", 0], "vae": ["3", 0]}},
+    "13": {"class_type": "ReferenceTimbreAudio", "inputs": {"conditioning": ["5", 0], "latent": ["12", 0]}},
     "8": {"class_type": "KSampler", "inputs": {
       "seed": "{{seed}}", "steps": "{{steps}}", "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
-      "denoise": 1.0, "model": ["4", 0], "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0]}},
+      "denoise": 1.0, "model": ["4", 0], "positive": ["13", 0], "negative": ["6", 0], "latent_image": ["7", 0]}},
     "9": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
     "10": {"class_type": "SaveAudioMP3", "inputs": {"audio": ["9", 0], "filename_prefix": "jarvis/music", "quality": "{{quality}}"}}
   }

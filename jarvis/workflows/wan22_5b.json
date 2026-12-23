@@ -1,0 +1,37 @@
+{
+  "meta": {
+    "description": "Wan 2.2 TI2V 5B: text to video, or reference_1 (an image, e.g. a video profile's character) animated as the first frame. MP4, 24 fps. Native size 1280x704 (121 frames = 5 s); the defaults are smaller to stay fast. Tiled decode: in one piece, 832x480x49 hangs on an Intel Arc iGPU. Core ComfyUI nodes only. Models: scripts/download-comfy-models.sh wan22 (~18 GB); a GPU with 8 GB or more",
+    "kind": "video_generate",
+    "required": ["prompt"],
+    "defaults": {
+      "unet": "wan2.2_ti2v_5B_fp16.safetensors",
+      "clip": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+      "vae": "wan2.2_vae.safetensors",
+      "negative_prompt": "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
+      "width": 832, "height": 480, "frames": 49, "fps": 24,
+      "steps": 20, "cfg": 5.0, "sampler": "uni_pc", "scheduler": "simple", "shift": 8.0,
+      "seed": -1,
+      "reference_1": null
+    }
+  },
+  "workflow": {
+    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{unet}}", "weight_dtype": "default"}},
+    "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "{{clip}}", "type": "wan", "device": "default"}},
+    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "{{vae}}"}},
+    "4": {"class_type": "ModelSamplingSD3", "inputs": {"shift": "{{shift}}", "model": ["1", 0]}},
+    "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{prompt}}", "clip": ["2", 0]}},
+    "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{negative_prompt}}", "clip": ["2", 0]}},
+    "10": {"class_type": "LoadImage", "inputs": {"image": "{{reference_1}}"}},
+    "7": {"class_type": "Wan22ImageToVideoLatent", "inputs": {
+      "vae": ["3", 0], "width": "{{width}}", "height": "{{height}}", "length": "{{frames}}", "batch_size": 1,
+      "start_image": ["10", 0]}},
+    "8": {"class_type": "KSampler", "inputs": {
+      "seed": "{{seed}}", "steps": "{{steps}}", "cfg": "{{cfg}}", "sampler_name": "{{sampler}}",
+      "scheduler": "{{scheduler}}", "denoise": 1.0,
+      "model": ["4", 0], "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0]}},
+    "9": {"class_type": "VAEDecodeTiled", "inputs": {
+      "samples": ["8", 0], "vae": ["3", 0], "tile_size": 512, "overlap": 64, "temporal_size": 32, "temporal_overlap": 8}},
+    "11": {"class_type": "CreateVideo", "inputs": {"images": ["9", 0], "fps": "{{fps}}"}},
+    "12": {"class_type": "SaveVideo", "inputs": {"video": ["11", 0], "filename_prefix": "jarvis/video", "format": "mp4"}}
+  }
+}
