@@ -237,6 +237,16 @@ def test_template_needs_its_nodes_and_model_files(node):
     assert "node CheckpointLoaderSimple" in node.template_missing(template, info)
 
 
+def test_template_without_any_checkpoint_installed(node):
+    """SD 1.5 names no file itself (the hub's default checkpoint): not offered once the folder is empty."""
+    template = {"4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "{{checkpoint}}"}},
+                "meta": {"defaults": {"steps": 20}}}
+    info = {"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [[], {}]}}}}
+    assert node.template_missing(template, info) == ["CheckpointLoaderSimple.ckpt_name (no file installed)"]
+    info["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"] = [["sd15.safetensors"], {}]
+    assert node.template_missing(template, info) == []
+
+
 def test_builtin_templates_checked_against_a_comfyui(node):
     """Every built-in template is runnable on a ComfyUI having all its nodes and files."""
     templates = node.load_templates(ROOT)

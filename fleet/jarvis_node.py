@@ -523,7 +523,10 @@ def template_missing(template: dict, object_info: dict) -> list[str]:
             if m:
                 value = defaults.get(m.group(1))
                 if not isinstance(value, str):
-                    continue  # no default: the request names it
+                    # no default here: the request or the hub's settings name it, among the files there are
+                    if not options:
+                        missing.append(f"{cls}.{name} (no file installed)")
+                    continue
             if value not in options:
                 missing.append(f"{cls}.{name} {value}")
     return missing
