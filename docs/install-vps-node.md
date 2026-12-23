@@ -2,7 +2,7 @@
 
 A node that runs one text model (`gemma4:e4b`) for the hub, one job at a time, on one CPU core.
 
-Fits a VPS with 8 GB RAM and no GPU. Needs Ubuntu or Debian with systemd and sudo.
+Fits a VPS with 8 GB RAM and no GPU. Needs Ubuntu or Debian with systemd and sudo, and Python 3.12 for the workers (step 2).
 
 ## Before you start
 
@@ -17,8 +17,11 @@ Fits a VPS with 8 GB RAM and no GPU. Needs Ubuntu or Debian with systemd and sud
 sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
-# 2. Tools and code
-sudo apt update && sudo apt install -y git curl openssh-client python3 python3-venv python3-pip
+# 2. Tools, Python 3.12 and code
+#    Workers need Python 3.11+; 3.12 is what the hub and the tests run (Ubuntu 22.04 has 3.10: deadsnakes PPA)
+sudo apt update && sudo apt install -y git curl openssh-client python3 python3-venv python3-pip software-properties-common
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || {
+  sudo add-apt-repository -y ppa:deadsnakes/ppa && sudo apt update && sudo apt install -y python3.12 python3.12-venv; }
 git clone https://github.com/CyrilGendarme/Self-Hosted-AI-Server.git ~/Self-Hosted-AI-Server
 cd ~/Self-Hosted-AI-Server
 
@@ -31,6 +34,8 @@ rm ~/join_code.txt
 JARVIS_CPU_PERCENT=$(( 100 / $(nproc) )) scripts/fleet-worker.sh limit-cpu
 sudo systemctl set-property jarvis.slice AllowedCPUs=0
 ```
+
+The install finds Python 3.12 by itself and stops with what to install if there is no 3.11+.
 
 ## Check
 
@@ -53,10 +58,21 @@ JARVIS_CPU_PERCENT=$(( 200 / $(nproc) )) scripts/fleet-worker.sh limit-cpu
 sudo systemctl set-property jarvis.slice AllowedCPUs=0-1
 ```
 
+## Node installed before Python 3.12 ("build failed ... annotated-doc")
+
+```bash
+sudo add-apt-repository -y ppa:deadsnakes/ppa && sudo apt update && sudo apt install -y python3.12 python3.12-venv
+cd ~/Self-Hosted-AI-Server && git pull
+rm -rf ~/.jarvis-node/venv
+# then step 3 again (a new join code), or set "process": {"python": "/usr/bin/python3.12"} in ~/.jarvis-node/jarvis_node.json
+sudo systemctl restart jarvis-node.service
+```
+
 ## Day to day
 
 ```bash
-python3 fleet/jarvis_node_cli.py jobs --watch   # what it is running
+python3 fleet/jarvis_node_cli.py status          # NOT OFFERED = the hub sends nothing here (reason shown)
+python3 fleet/jarvis_node_cli.py jobs --watch   # what it is running (Ctrl+C closes the view only)
 scripts/fleet-worker.sh drain                   # finish running jobs, take no new one, then leave
 scripts/fleet-worker.sh start                   # join again
 scripts/fleet-worker.sh leave                   # stop for good (models stay)

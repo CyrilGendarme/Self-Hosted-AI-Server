@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import time
 import uuid
 from datetime import timedelta
@@ -407,11 +409,16 @@ class FakeBackend:
     def __init__(self):
         self.running, self.started, self.stopped, self.builds = [], [], [], {}
 
+    problem = ""
+
     def ready(self, unit, snapshot):
         return "ready"
 
     def new_version(self):
         pass
+
+    def preflight(self):
+        return self.problem
 
     def workers(self):
         return list(self.running)
@@ -754,3 +761,62 @@ def test_a_server_that_left_is_not_started_again_until_by_hand(agent, node, monk
     assert "left the fleet" in capsys.readouterr().out
     assert node.command_ensure(agent.config, agent.config.path, rejoin=True) == 0 and len(started) == 1
     assert not node.left_file(agent.config).exists()
+
+
+def test_a_too_old_python_is_refused_before_any_job(node, tmp_path, monkeypatch):
+    """Workers' virtualenv on Python 3.10 (Ubuntu 22.04): said at once, not after a job waited for a build."""
+    assert node.python_problem(sys.executable) == ""              # this one (3.11+, with venv): fine
+    reply = {"out": "3.10\n", "code": 0}
+    monkeypatch.setattr(node, "run", lambda args, timeout=None, **kw: subprocess.CompletedProcess(
+        args, reply["code"], reply["out"], "No module named ensurepip" if reply["code"] else ""))
+    problem = node.python_problem("/usr/bin/python3")
+    assert "3.11 or newer" in problem and "3.10" in problem and "python3.12-venv" in problem
+    reply.update(out="3.12\n", code=1)
+    assert "python3.12-venv" in node.python_problem("/usr/bin/python3.12")
+    reply.update(code=0)
+    assert node.python_problem("/usr/bin/python3.12") == ""
+
+
+def test_units_not_offered_while_no_worker_can_be_built(agent, node):
+    agent.redis.data[node.HUB_KEY] = json.dumps({"version": "v1"})
+    agent.backend.problem = "workers need Python 3.11 or newer, /usr/bin/python3 is 3.10: install Python 3.12"
+    agent.redis.lists["llm.qwen3_14b"] = ["job"]
+    state = agent.tick()
+    assert all(u["status"].startswith("failed: workers need Python") for u in state["units"].values())
+    assert state["queues"] == [] and agent.backend.started == []   # the hub refuses at once (no offer)
+    agent.backend.problem = ""                                       # fixed: offered and started again
+    state = agent.tick()
+    assert "llm.qwen3_14b" in state["queues"] and agent.backend.started
+
+
+def test_a_half_open_tunnel_is_restarted(agent, node, monkeypatch, tmp_path):
+    """ssh alive without its Redis port (seen on a server after its install): replaced after TUNNEL_GAP_S."""
+    agent.config.tunnel = {"key": str(tmp_path / "key"), "target": "tunnel@hub", "redis_port": 26380,
+                           "postgres_port": 25432, "remote_redis": "127.0.0.1:16379",
+                           "remote_postgres": "127.0.0.1:15432", "known_hosts": str(tmp_path / "kh")}
+    alive, opened, killed = {111}, {"port": False}, []
+    (tmp_path / "run").mkdir(exist_ok=True)
+    (tmp_path / "run" / "tunnel.pid").write_text("111")
+    monkeypatch.setattr(node, "pid_alive", lambda pid, needle=None: pid in alive)
+    monkeypatch.setattr(node, "port_open", lambda port: opened["port"])
+    monkeypatch.setattr(node.time, "sleep", lambda s: None)
+    monkeypatch.setattr(node, "TUNNEL_GAP_S", 60)
+
+    def start(args, log_path):
+        alive.add(222)
+        opened["port"] = True
+        return 222
+
+    def kill(pid, sig):
+        killed.append(pid)
+        alive.discard(pid)
+
+    monkeypatch.setattr(node, "start_detached", start)
+    monkeypatch.setattr(node.os, "kill", kill)
+    agent.ensure_tunnel()
+    assert killed == [] and agent.tunnel_gap_since                 # within the grace time: left alone
+    agent.tunnel_gap_since -= 61
+    agent.ensure_tunnel()
+    assert killed == [111] and (tmp_path / "run" / "tunnel.pid").read_text() == "222"
+    agent.ensure_tunnel()
+    assert killed == [111] and agent.tunnel_gap_since is None      # whole again: kept

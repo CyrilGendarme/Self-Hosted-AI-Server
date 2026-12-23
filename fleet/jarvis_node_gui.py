@@ -2293,6 +2293,10 @@ class App:
         elif s.get("left") and not running:
             self.headline.config(text=f"○ {s['name']}: left the fleet (Connect to join again)",
                                  style="HeadBad.TLabel")
+        elif online and node.get("units") and all(str(u.get("status") or "").startswith("failed")
+                                                  for u in node["units"].values()):
+            self.headline.config(text=f"● {s['name']}: connected, but nothing can run here (see Overview)",
+                                 style="HeadBad.TLabel")
         elif online and node.get("version_ok"):
             self.headline.config(text=f"● {s['name']}: connected, working for the hub", style="HeadGood.TLabel")
         elif online:

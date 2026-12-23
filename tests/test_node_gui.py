@@ -892,3 +892,15 @@ def test_fleet_lists_the_nodes_of_the_same_hub(gui, cli, state, monkeypatch, cap
     assert cli.main(["--state-dir", str(state), "fleet"]) == 0
     out = capsys.readouterr().out
     assert "laptop-test *" in out and "gpu-box" in out and "1 running, 2 waiting" in out
+
+
+def test_cli_status_says_what_the_hub_does_not_get(gui, cli, state, capsys, monkeypatch):
+    """A unit whose workers cannot be built: NOT OFFERED with the reason, not its model list."""
+    base = cli.g.Controller(str(state)).status()   # the CLI's own import of the window module
+    failed = "failed: workers need Python 3.11 or newer, /usr/bin/python3 is 3.10: install Python 3.12"
+    node = {"version_ok": True, "units": {"llm": {"offers": ["gemma4:e4b"], "status": failed, "busy": 0}}}
+    monkeypatch.setattr(cli.g.Controller, "status", lambda self: {**base, "agent_pid": 1, "redis": "ok", "node": node})
+    assert cli.main(["--state-dir", str(state), "status"]) == 0
+    out = capsys.readouterr().out
+    assert "nothing can run here" in out and "NOT OFFERED, workers need Python 3.11" in out
+    assert "gemma4:e4b" not in out and "the hub sends no job here" in out

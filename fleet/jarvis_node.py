@@ -672,6 +672,38 @@ def run(args: list, timeout: float = None, **kwargs) -> subprocess.CompletedProc
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kwargs)
 
 
+WORKER_PYTHON = (3, 11)   # pyproject.toml requires-python; the hub's images and the tests run 3.12
+
+
+def python_problem(python: str) -> str:
+    """Empty when this Python can hold the workers' virtualenv, else what to do about it."""
+    fix = ("install Python 3.12 (Ubuntu 22.04: sudo add-apt-repository -y ppa:deadsnakes/ppa && "
+           "sudo apt install -y python3.12 python3.12-venv), then scripts/fleet-worker.sh install again")
+    try:
+        found = run([python, "-c", "import sys; print('%d.%d' % sys.version_info[:2]); import venv, ensurepip"], 60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"Python {python} not usable ({e}): {fix}"
+    version = found.stdout.strip().splitlines()[:1]
+    try:
+        major_minor = tuple(int(n) for n in version[0].split("."))
+    except (IndexError, ValueError):
+        return f"Python {python} not usable ({found.stderr.strip()[-200:]}): {fix}"
+    if major_minor < WORKER_PYTHON:
+        return f"workers need Python 3.11 or newer, {python} is {version[0]}: {fix}"
+    if found.returncode != 0:
+        return (f"{python} has no venv module: sudo apt install -y python{version[0]}-venv, "
+                "then scripts/fleet-worker.sh install again")
+    return ""
+
+
+def port_open(port: int) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
 def rotate_logs(folder: Path, max_mb: float) -> None:
     for path in folder.glob("*.log"):
         try:
@@ -819,6 +851,10 @@ class Backend:
         with self.lock:
             self.failed.clear()
 
+    def preflight(self) -> str:
+        """Why no worker can be built here at all (empty: nothing against it), checked before any job comes."""
+        return ""
+
     def workers(self) -> list:
         raise NotImplementedError
 
@@ -853,6 +889,17 @@ class ProcessBackend(Backend):
         self.venv = config.state_dir / "venv"  # api / audio targets; clone: venv-clone
         self.run_dir = config.state_dir / "run" / "workers"
         self.python = config.process.get("python") or sys.executable
+        self._preflight = (0.0, "")
+
+    def preflight(self):
+        checked, problem = self._preflight
+        if checked and (not problem or time.time() - checked < 60):   # a fixed machine is seen within a minute
+            return problem
+        problem = python_problem(self.python)
+        if problem and problem != self._preflight[1]:
+            log(f"workers cannot be built: {problem}")
+        self._preflight = (time.time(), problem)
+        return problem
 
     def venv_of(self, unit: Unit) -> Path:
         return self.venv.with_name("venv-clone") if unit.target == "clone" else self.venv
@@ -1151,6 +1198,7 @@ class Agent:
         self.stopping = False
         self.signalled = False      # stopped by a signal (stop, Ctrl-C): a cancelled drain does not undo it
         self.draining = None        # since when it leaves once its jobs are done (drain)
+        self.tunnel_gap_since = None  # since when the tunnel runs without its Redis port (half open)
         self.started_at = now_iso()
         raw = read_env_file(config.hub_env) if config.hub_env.exists() else {}
         if config.hub_env_kind == "hub":
@@ -1183,18 +1231,33 @@ class Agent:
         if not tunnel:
             return
         pidfile = self.config.state_dir / "run" / "tunnel.pid"
+        port = int(tunnel["redis_port"])
         if pidfile.exists() and pid_alive(int(pidfile.read_text()), tunnel["key"]):
-            return
+            if port_open(port):
+                self.tunnel_gap_since = None
+                return
+            # ssh alive without its Redis port (seen after an install changed the ports under it): replaced
+            self.tunnel_gap_since = self.tunnel_gap_since or time.time()
+            if time.time() - self.tunnel_gap_since < TUNNEL_GAP_S:
+                return
+            log(f"tunnel running without 127.0.0.1:{port} for {TUNNEL_GAP_S}s: restarting it")
+            try:
+                os.kill(int(pidfile.read_text()), signal.SIGTERM)
+            except OSError:
+                pass
+            for _ in range(10):
+                if not pid_alive(int(pidfile.read_text()), tunnel["key"]):
+                    break
+                time.sleep(0.5)
+        self.tunnel_gap_since = None
         log(f"starting the tunnel to {tunnel['target']}")
         pid = start_detached(tunnel_command(tunnel), self.config.state_dir / "logs" / "tunnel.log")
         pidfile.parent.mkdir(parents=True, exist_ok=True)
         pidfile.write_text(str(pid))
         for _ in range(15):
-            try:
-                socket.create_connection(("127.0.0.1", int(tunnel["redis_port"])), timeout=1).close()
+            if port_open(port):
                 return
-            except OSError:
-                time.sleep(1)
+            time.sleep(1)
         log("tunnel not up yet (logs/tunnel.log)")
 
     def connect(self) -> Redis:
@@ -1347,6 +1410,7 @@ class Agent:
         now = time.time()
 
         workers = self.backend.workers()
+        problem = self.backend.preflight()
         units_state = {}
         for label, unit in self.units.items():
             pending = sum(int(redis.call("LLEN", q) or 0) for q in unit.queues)
@@ -1378,7 +1442,7 @@ class Agent:
             wanted = ok and (unit.always_on or (pending > 0 and now - self.pending_since.get(label, now) >= unit.start_delay_s))
             status, started = "idle", False
             if not current and wanted and not self.stopping:
-                readiness = self.backend.ready(unit, snapshot)
+                readiness = f"failed: {problem}" if problem else self.backend.ready(unit, snapshot)
                 if readiness == "ready":
                     tag = version[:6] + self.env_hash[:4]
                     why = "replacing an outdated one" if former else f"{pending} job(s) waiting"
@@ -1414,6 +1478,8 @@ class Agent:
                 status = "running"
             elif draining and status == "idle":
                 status = "draining"
+            elif problem and status == "idle":
+                status = f"failed: {problem}"
             units_state[label] = {
                 "queues": unit.queues, "offers": unit.offer, "note": unit.note or None, "max": unit.max,
                 "always_on": unit.always_on, "start_delay_s": unit.start_delay_s, "pending": pending,
@@ -1514,6 +1580,9 @@ class Agent:
             self.draining = None
             self.stopping = self.signalled
             log("leaving cancelled: taking jobs again")
+
+
+TUNNEL_GAP_S = 60   # a tunnel without its Redis port that long is restarted
 
 
 def tunnel_command(tunnel: dict) -> list:

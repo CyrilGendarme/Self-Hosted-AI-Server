@@ -161,9 +161,19 @@ cmd_limit_cpu() {
   systemd-cgls --no-pager -u "$JARVIS_SLICE" 2>/dev/null | head -20 || true
 }
 
+# The Python of process-mode workers: 3.11+ with venv (pyproject.toml); 3.12 first, what the hub and the tests run
+worker_python() {
+  local p
+  for p in python3.12 python3 python3.13 python3.11; do
+    command -v "$p" >/dev/null || continue
+    "$p" -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 11))' 2>/dev/null && { command -v "$p"; return 0; }
+  done
+  return 1
+}
+
 cmd_install() {
   local code="" code_file="" llm="" llm_max=1 ollama=native images="" video=0 storyboard=0 music=0 wan=0 gpu="" comfy_max=1
-  local raw=0 tts=0 stt=0 clone=0 voices=() voice_langs="" mode=auto
+  local raw=0 tts=0 stt=0 clone=0 voices=() voice_langs="" mode=auto worker_python=""
   while [ $# -gt 0 ]; do case "$1" in
     --join) code="${2:?--join CODE}"; shift 2 ;;
     --join-file) code_file="${2:?--join-file FILE}"; shift 2 ;;
@@ -222,6 +232,11 @@ cmd_install() {
     [ "$mode" != docker ] || die "--mode docker: Docker not usable here"
     [ "$ollama" = native ] || die "--ollama docker needs Docker"
     info "No Docker: workers run as processes"
+    worker_python="$(worker_python)" || die "Workers run as processes here and need Python 3.11+ with its venv module \
+(python3 is $(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')). Ubuntu 22.04:
+  sudo add-apt-repository -y ppa:deadsnakes/ppa && sudo apt install -y python3.12 python3.12-venv
+then run this install again"
+    info "Workers' Python: $worker_python ($("$worker_python" --version 2>&1))"
   fi
   [ -n "$dhost" ] || { dhost=127.0.0.1; export OLLAMA_LISTEN=127.0.0.1 COMFYUI_LISTEN=127.0.0.1; }
 
@@ -229,6 +244,7 @@ cmd_install() {
   local args=(join --state-dir "$STATE" --repository "$ROOT" --mode "$mode"
               --ollama-url "http://$dhost:11434" --comfyui-url "http://$dhost:8188")
   if [ -n "$code_file" ]; then args+=(--code-file "$code_file"); else args+=(--code "$code"); fi
+  [ -z "$worker_python" ] || args+=(--python "$worker_python")
   local hub_default="" joined
   if [ -n "$llm" ]; then
     if [[ ",$llm," == *,default,* ]]; then   # the hub's default model, from the join code

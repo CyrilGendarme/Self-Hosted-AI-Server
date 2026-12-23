@@ -122,6 +122,8 @@ def cmd_status(c, args) -> int:
     head = (f"leaving, {busy} job(s) to finish, no new one (drain --cancel: take jobs again)"
             if running and s.get("leaving") else
             "left the fleet (connect to join again)" if s.get("left") and not running else
+            "connected, but nothing can run here (NOT OFFERED below)" if online and node.get("units") and all(
+                str(u.get("status") or "").startswith("failed") for u in node["units"].values()) else
             "connected, working for the hub" if online and node.get("version_ok") else
             "connected, waiting for the hub's code version" if online else
             "agent running, hub not reached yet" if running else "disconnected")
@@ -144,7 +146,7 @@ def cmd_status(c, args) -> int:
                          ("Versions", version), ("CPU ceiling", cpu_text), ("Configuration", s.get("config"))):
         print(f"  {label + ':':15}{value}")
     print("\nCapabilities")
-    caps, units, rows = c.capabilities(), node.get("units") or {}, []
+    caps, units, rows, failed = c.capabilities(), node.get("units") or {}, [], []
     for cap, (title, _) in g.CAPABILITY_INFO.items():
         spec = caps.get(cap)
         if spec is None:
@@ -160,9 +162,16 @@ def cmd_status(c, args) -> int:
             "nothing yet" if unit else "agent not connected")
         if unit.get("note"):
             offers += f" ({unit['note']})"
+        if str(unit.get("status") or "").startswith("failed"):   # the hub gets none of it: say so first
+            reason = str(unit["status"])[len("failed"):].lstrip(": ")
+            offers = "NOT OFFERED, " + (reason[:160] + "..." if len(reason) > 160 else reason)
+            failed.append(cap)
         rows.append((cap, title, f"on, {spec.get('max', 1)} at once" + (", kept running" if spec.get("always_on")
                                                                          else ""), unit.get("busy", 0), offers))
     table(rows, ("name", "what", "setting", "busy", "offers"))
+    if failed:
+        print(f"\n{', '.join(failed)}: the hub sends no job here until that is fixed "
+              f"(details: {Path(s.get('config') or '~/.jarvis-node/x').parent / 'logs' / 'agent.log'})")
     return 0
 
 
