@@ -945,3 +945,31 @@ def test_docker_workers_capped_without_the_slice(node, tmp_path, monkeypatch):
     backend.start(unit, {"version": "v1", "path": ROOT}, "v1", {}, "e", "t")
     args, = [a for a in calls if a[:2] == ["docker", "create"]]
     assert args[args.index("--cpus") + 1] == "7.20"   # 90 % of 8 cores
+
+
+def test_jobs_name_the_hub_defaults(client, auth, fleet_on, monkeypatch):
+    """A server's own defaults may differ from the hub's: the job says which model to run."""
+    import jarvis.worker as worker
+
+    monkeypatch.setattr(worker, "enqueue", lambda job: "x")
+    s = get_settings()
+    publish_node(fleet_on, "a", [f"llm.{fleet.slug(s.ollama_default_model)}", "comfy.txt2img_sd15", "tts", "stt"])
+
+    def params(path, **kw):
+        job = client.post(f"/api/v1/{path}", headers=auth, **kw)
+        assert job.status_code == 202 or job.status_code == 200, job.text
+        with get_sessionmaker()() as db:
+            return db.get(Job, job.json()["id"]).params
+
+    assert params("chat", json={"prompt": "hi", "async": True})["model"] == s.ollama_default_model
+    image = params("images/generate", json={"prompt": "a cat"})
+    assert (image["template"], image["params"]["checkpoint"]) == ("txt2img_sd15", s.comfyui_default_checkpoint)
+    other = params("images/generate", json={"prompt": "a cat", "checkpoint": "mine.safetensors"})
+    assert other["params"]["checkpoint"] == "mine.safetensors"
+    assert params("audio/synthesize", json={"text": "hi"})["voice"] == s.piper_default_voice
+    assert params("audio/transcribe", files={"file": ("a.wav", b"x", "audio/wav")})["model"] == s.whisper_model
+
+
+def test_default_templates_told(client, auth):
+    listed = client.get("/api/v1/workflows", headers=auth).json()
+    assert {n for n, t in listed.items() if t["kind"] == "image_generate" and t["default"]} == {"txt2img_sd15"}

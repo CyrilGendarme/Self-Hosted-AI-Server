@@ -68,6 +68,38 @@ def queue_for(kind: JobKind, params: dict) -> str:
     return comfy_queue(None if params.get("workflow") else params.get("template"))
 
 
+def with_default_models(kind: JobKind, params: dict) -> dict:
+    """The parameters with the hub's defaults written in, for what the request leaves out (model,
+    checkpoint, voice, Whisper size): every server runs exactly that, whatever its own defaults
+    (it got the hub's when it joined; they may have changed since)."""
+    s = get_settings()
+    if kind == JobKind.chat:
+        return {**params, "model": params.get("model") or s.ollama_default_model}
+    if kind == JobKind.audio_transcribe:
+        return {**params, "model": params.get("model") or s.whisper_model}
+    if kind == JobKind.audio_synthesize:
+        if params.get("lines"):
+            return {**params, "lines": [{**line, "voice": line.get("voice") or s.piper_default_voice}
+                                        for line in params["lines"]]}
+        return params if params.get("voices") else {**params, "voice": params.get("voice") or s.piper_default_voice}
+    return _with_default_checkpoint(params)
+
+
+def _with_default_checkpoint(params: dict) -> dict:
+    """A ComfyUI job, and the other templates it uses (a short video's character and music)."""
+    from jarvis.engines.comfyui import get_template, template_placeholders
+
+    out = {k: _with_default_checkpoint(v) if k in ("character", "music") and isinstance(v, dict) else v
+           for k, v in params.items()}
+    if params.get("template") and not params.get("workflow"):
+        template = get_template(params["template"])
+        given = params.get("params") or {}
+        if ("checkpoint" in template_placeholders(template["workflow"]) and not given.get("checkpoint")
+                and not (template["meta"].get("defaults") or {}).get("checkpoint")):
+            out["params"] = {**given, "checkpoint": get_settings().comfyui_default_checkpoint}
+    return out
+
+
 # ---------------------------------------------------------------- Redis
 
 

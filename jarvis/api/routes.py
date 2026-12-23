@@ -71,7 +71,7 @@ def create_job(db: Session, key: ApiKey, kind: JobKind, params: dict, job_id: st
                profile: Profile | None = None) -> Job:
     from jarvis.worker import enqueue
 
-    job = new_job(key, kind, params, profile, job_id)
+    job = new_job(key, kind, fleet.with_default_models(kind, params), profile, job_id)
     try:  # Fleet: refuse what no server offers, rather than a job waiting forever
         fleet.check_job(kind, job.params)
     except fleet.Unavailable as e:
@@ -422,11 +422,13 @@ def music_generate(req: MusicGenerateRequest, key: ApiKey = Depends(require_api_
 
 @router.get("/workflows", tags=["images"])
 def workflows(key: ApiKey = Depends(require_api_key)):
-    """Available ComfyUI workflow templates and their parameters."""
+    """Available ComfyUI workflow templates and their parameters; default: the one of its kind used
+    when a request names none."""
     from jarvis.engines.comfyui import template_placeholders
 
     return {
-        name: {**tpl["meta"], "parameters": sorted(template_placeholders(tpl["workflow"]))}
+        name: {**tpl["meta"], "parameters": sorted(template_placeholders(tpl["workflow"])),
+               "default": DEFAULT_TEMPLATE.get(tpl["meta"].get("kind")) == name}
         for name, tpl in list_templates().items()
     }
 
