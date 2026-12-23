@@ -762,8 +762,8 @@ def test_cli_templates_and_packs(gui, cli, state, capsys, monkeypatch):
 
 def test_cli_voices_clone_and_status(gui, cli, state, tmp_path, capsys):
     run = lambda *a: cli.main(["--state-dir", str(state), *a])  # noqa: E731
-    assert run("voices", "install", "not a voice") == 1
-    assert run("voices", "remove", "fr_FR-siwis-medium") == 1 and "Not on this machine" in capsys.readouterr().err
+    assert run("voices", "install", "not a voice") == 1 and "Not a Piper voice" in capsys.readouterr().err
+    assert run("voices", "remove", "xx_XX-nobody-medium") == 1 and "Not on this machine" in capsys.readouterr().err
     clip = tmp_path / "clip.wav"
     import wave
     with wave.open(str(clip), "wb") as w:
