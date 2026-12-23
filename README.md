@@ -245,7 +245,8 @@ It shows whether the server is connected and what it does, with **Connect** / **
 (the same as `start` / `leave`) and a join code field to move it to another hub; lists, pulls
 and deletes Ollama models and chooses which ones are offered; downloads ComfyUI model packs and
 Piper voices; and turns capabilities on or off (jobs at once, always on, ComfyUI templates).
-Images, Video and Music have a page each; a pack another page also uses says so.
+Images, Video and Music have a page each, each offered by itself (its own jobs at once and
+templates); a pack another page also uses says so.
 Saving writes `~/.jarvis-node/jarvis_node.toml` (previous one kept as `.bak`); the running agent
 reloads it by itself. Linux needs Tk: `sudo apt install python3-tk` (the script offers it).
 
@@ -256,14 +257,14 @@ python3 fleet/jarvis_node_cli.py status          # the app: jarvis-fleet-node cl
 python3 fleet/jarvis_node_cli.py jobs --watch
 python3 fleet/jarvis_node_cli.py chat install qwen3:4b && python3 fleet/jarvis_node_cli.py chat offer qwen3:4b
 python3 fleet/jarvis_node_cli.py packs list --page video
-python3 fleet/jarvis_node_cli.py offer images --max 1
+python3 fleet/jarvis_node_cli.py offer video --max 1
 ```
 
 | Command | |
 |---|---|
 | `status`, `jobs [--watch]`, `log` | connected or not, versions, what each capability offers; jobs here and waiting |
 | `setup CODE`, `join CODE`, `connect`, `disconnect` | first run, move to a hub, start, leave |
-| `offer CAP [--max N]`, `stop CAP` | chat, images (also video and music: one setting), tts, stt, clone |
+| `offer CAP [--max N]`, `stop CAP` | chat, images, video, music (each by itself; `comfy`: the three), tts, stt, clone |
 | `chat list\|install\|remove\|offer\|unoffer\|offer-all` | Ollama models |
 | `packs list [--page images\|video\|music]\|install\|remove`, `templates list\|auto\|only\|add\|drop\|raw` | ComfyUI |
 | `voices list\|install\|remove\|speakers`, `whisper list\|install\|remove` | speech models |

@@ -59,14 +59,17 @@ COMFY_PACKS = {  # scripts/download-comfy-models.*: name -> (versions.env file k
 
 CAPABILITY_INFO = {  # capability -> (title, what it does)
     "llm": ("Chat", "Answers chat and completion requests with the Ollama models offered below."),
-    "comfy": ("Images, video and music", "Runs ComfyUI templates: pictures, short videos and background "
-              "music. One setting for the Images, Video and Music pages."),
+    "images": ("Images", "Runs the ComfyUI image templates: pictures from text, edits, storyboards."),
+    "video": ("Video", "Runs the ComfyUI video templates: clips from text or a character image, short videos."),
+    "music": ("Music", "Runs the ComfyUI music template: background tracks and songs."),
     "tts": ("Text to speech", "Reads text aloud with the Piper voices installed on this machine."),
     "stt": ("Speech to text", "Transcribes audio with Whisper. The model downloads itself on the first job."),
     "clone": ("Voice cloning", "Heavy: ~3.2 GB of models and PyTorch (~1 GB) on the first job, ~8 GB of RAM, "
                                "slow without a GPU."),
 }
-PAGE_CAPABILITIES = {"chat": ("llm",), "images": ("comfy",), "video": ("comfy",), "music": ("comfy",), "tts": ("tts",), "stt": ("stt",), "clone": ("clone",)}
+PAGE_CAPABILITIES = {"chat": ("llm",), "images": ("images",), "video": ("video",), "music": ("music",),
+                     "tts": ("tts",), "stt": ("stt",), "clone": ("clone",)}
+COMFY_KINDS = ("images", "video", "music")  # ComfyUI's capabilities: each offered, sized, kept on by itself
 
 JOB_KEY = "jarvis:fleet:job:{id}"   # the hub's card of a job (jarvis/fleet.py job_card)
 JOBS_LISTED = 200                   # waiting jobs read per queue (the oldest ones)
@@ -170,6 +173,22 @@ def comfy_page(name: str, kind: str = "pack") -> str:
         if name in packs if kind == "pack" else name.startswith(prefixes):
             return key
     return "images"
+
+
+def split_comfy(caps: dict) -> dict:
+    """Capabilities with an older combined "comfy" (every ComfyUI template, one setting) read as images, video
+    and music, each with that setting and its own share of the templates; raw workflows go with images."""
+    if "comfy" not in caps:
+        return dict(caps)
+    caps = dict(caps)
+    spec = caps.pop("comfy")
+    spec = {"max": spec} if isinstance(spec, int) else dict(spec or {})
+    templates, raw = spec.get("templates", "auto"), bool(spec.get("raw", False))
+    for kind in COMFY_KINDS:
+        mine = templates if templates == "auto" else [t for t in templates if comfy_page(t, "template") == kind]
+        if mine or (kind == "images" and raw):
+            caps[kind] = {**spec, "templates": mine, "raw": raw and kind == "images"}
+    return caps
 
 
 def crossover(pack: str) -> str:
@@ -363,6 +382,14 @@ class Controller:
             trial = Path(tmp) / path.name
             jn.write_config(trial, raw, "")
             jn.Config(trial)  # raises ValueError on a bad configuration: nothing written
+            agent = self.node_agent()
+            if agent is not None:  # the agent that reads it: this node's clone, maybe older than this window
+                try:
+                    agent.Config(trial)
+                except ValueError as e:
+                    raise ValueError(f"this node's agent ({agent.__file__}) refuses it: {e}. Its code is older "
+                                     f"than this window's: update it (git pull in {Path(agent.__file__).parent.parent}), "
+                                     "then try again.") from None
         shutil.copy2(path, path.with_name(path.name + ".bak"))
         header = ("Written by fleet/jarvis_node_gui.py (or scripts/fleet-worker.sh / .ps1 install).\n"
                   "The running agent reloads it by itself; the previous version is kept as .bak.")
@@ -386,7 +413,7 @@ class Controller:
             spec.pop("always_on", None)
         if cap == "llm":
             spec.setdefault("models", "auto")
-        if cap == "comfy":
+        if cap in ("comfy", *COMFY_KINDS):
             spec.setdefault("templates", "auto")
             spec.setdefault("raw", False)
         if cap in ("tts", "stt"):
@@ -395,12 +422,18 @@ class Controller:
             spec.setdefault("memory", "10g")
         return spec
 
+    def capabilities(self) -> dict:
+        """The capabilities as the pages show them: images, video and music apart (split_comfy)."""
+        return split_comfy(self.raw_config().get("capabilities") or {})
+
     def set_capability(self, cap: str, on: bool, max_jobs: int | None = None, always_on: bool | None = None) -> dict:
         """Offer a capability (with these settings) or stop offering it; the capabilities saved."""
         if cap not in CAPABILITY_INFO:
             raise ValueError(f"No such capability: {cap!r} (one of {', '.join(CAPABILITY_INFO)})")
         raw = self.raw_config()
         caps = raw.setdefault("capabilities", {})
+        if cap in COMFY_KINDS:  # one of the three changes: the others written apart too
+            caps = raw["capabilities"] = split_comfy(caps)
         if on:
             caps[cap] = self.capability_spec(cap, caps.get(cap), max_jobs, always_on)
         else:
@@ -419,20 +452,27 @@ class Controller:
         caps["llm"] = spec
         self.save_raw_config(raw)
 
-    def set_templates(self, templates=None, raw_workflows: bool | None = None) -> dict:
-        """templates: "auto" or a list (None: unchanged); raw_workflows: also raw ComfyUI workflows."""
+    def set_templates(self, kind: str, templates=None, raw_workflows: bool | None = None) -> dict:
+        """kind: images, video or music; templates: "auto" (every one of its templates this ComfyUI can
+        run) or a list (None: unchanged); raw_workflows: also raw ComfyUI workflows (admin keys)."""
+        if kind not in COMFY_KINDS:
+            raise ValueError(f"No such ComfyUI capability: {kind!r} (images, video or music)")
         raw = self.raw_config()
-        caps = raw.setdefault("capabilities", {})
-        if "comfy" not in caps:
-            raise ValueError("ComfyUI is not offered: offer it first (images, video and music).")
-        spec = self.capability_spec("comfy", caps["comfy"])
+        caps = raw["capabilities"] = split_comfy(raw.get("capabilities") or {})
+        if kind not in caps:
+            raise ValueError(f"{CAPABILITY_INFO[kind][0]} is not offered: offer it first.")
+        spec = self.capability_spec(kind, caps[kind])
         if templates is not None:
+            other = [] if templates == "auto" else [t for t in templates if comfy_page(t, "template") != kind]
+            if other:
+                raise ValueError(f"Not {kind} templates: {', '.join(other)}")
             spec["templates"] = templates if templates == "auto" else sorted(set(templates))
         if raw_workflows is not None:
             spec["raw"] = bool(raw_workflows)
         if spec["templates"] == [] and not spec["raw"]:
-            raise ValueError("ComfyUI would offer no template: choose some, or every template (auto).")
-        caps["comfy"] = spec
+            raise ValueError(f"{CAPABILITY_INFO[kind][0]} would offer no template: choose some, or every one "
+                             "(auto), or stop offering it.")
+        caps[kind] = spec
         self.save_raw_config(raw)
         return spec
 
@@ -455,6 +495,25 @@ class Controller:
             spec.pop("voices", None)
         caps["tts"] = spec
         self.save_raw_config(raw)
+
+    def node_agent(self):
+        """The node's own fleet/jarvis_node.py as a module, when it is another file than this window's."""
+        try:
+            path = (self.repository() / "fleet" / "jarvis_node.py").resolve()
+        except Exception:
+            return None
+        if not path.is_file() or path == AGENT_PATH.resolve():
+            return None
+        key = (str(path), path.stat().st_mtime)
+        if getattr(self, "_node_agent", (None, None))[0] != key:
+            spec = importlib.util.spec_from_file_location("jarvis_node_of_this_node", path)
+            module = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(module)
+            except Exception:
+                return None
+            self._node_agent = (key, module)
+        return self._node_agent[1]
 
     # -- Agent and tunnel
 
@@ -786,6 +845,9 @@ class Controller:
             args += ["--llm", ",".join(models) if isinstance(models, list) else "auto",
                      "--llm-max", str(llm.get("max", 1))]
         comfy = caps.get("comfy")
+        if comfy is None and any(k in caps for k in COMFY_KINDS):
+            comfy = {"templates": "auto", "max": max(int((caps[k] or {}).get("max", 1)) if isinstance(caps[k], dict)
+                                                     else int(caps[k]) for k in COMFY_KINDS if k in caps)}
         if comfy is not None:
             comfy = {"max": comfy} if isinstance(comfy, int) else comfy
             templates = comfy.get("templates", "auto")
@@ -1556,19 +1618,19 @@ class App:
                              "its own page on the left.")
         grid = ttk.Frame(page)
         grid.pack(fill="x", pady=(0, 14))
-        for i, (cap, key) in enumerate((("llm", "chat"), ("comfy", "images"), ("tts", "tts"),
-                                        ("stt", "stt"), ("clone", "clone"))):
+        for i, (cap, key) in enumerate((("llm", "chat"), ("images", "images"), ("video", "video"),
+                                        ("music", "music"), ("tts", "tts"), ("stt", "stt"), ("clone", "clone"))):
             card = ttk.Frame(grid, style="Card.TFrame", padding=(14, 10))
-            card.grid(row=i // 3, column=i % 3, sticky="nsew", padx=(0 if i % 3 == 0 else 6, 0), pady=(0, 8))
-            grid.columnconfigure(i % 3, weight=1, uniform="cards")
-            top = ttk.Frame(card, style="Card.TFrame", borderwidth=0)
-            top.pack(fill="x")
-            ttk.Button(top, text="Open \u203a", style="Link.TButton", width=7, command=self.go(key)).pack(
-                side="right")  # packed first: the title gives way, not the button
-            ttk.Label(top, text=CAPABILITY_INFO[cap][0], style="CardTitle.TLabel").pack(side="left")
-            state = ttk.Label(card, text="", style="Card.TLabel", wraplength=250, justify="left")
-            state.pack(anchor="w", pady=(4, 0))
-            detail = ttk.Label(card, text="", style="CardHint.TLabel", wraplength=250, justify="left")
+            card.grid(row=i // 4, column=i % 4, sticky="nsew", padx=(0 if i % 4 == 0 else 6, 0), pady=(0, 8))
+            grid.columnconfigure(i % 4, weight=1, uniform="cards")
+            ttk.Label(card, text=CAPABILITY_INFO[cap][0], style="CardTitle.TLabel").pack(anchor="w")
+            row = ttk.Frame(card, style="Card.TFrame", borderwidth=0)
+            row.pack(fill="x", pady=(4, 0))
+            ttk.Button(row, text="Open \u203a", style="Link.TButton", width=7, command=self.go(key)).pack(
+                side="right")
+            state = ttk.Label(row, text="", style="Card.TLabel", wraplength=120, justify="left")
+            state.pack(side="left", anchor="w")
+            detail = ttk.Label(card, text="", style="CardHint.TLabel", wraplength=165, justify="left")
             detail.pack(anchor="w", pady=(2, 0))
             self.overview_cards[cap] = (state, detail)
 
@@ -1600,10 +1662,13 @@ class App:
     def update_overview(self):
         """The cards, the capability pages' state lines and the side bar, from the saved configuration and
         what the agent published."""
-        caps = self.raw.get("capabilities") or {}
+        caps = split_comfy(self.raw.get("capabilities") or {})
         for cap in CAPABILITY_INFO:
             on = cap in caps
             unit = self.units.get(cap)
+            if unit is None and cap in COMFY_KINDS and self.units.get("comfy"):  # the agent still runs them as one
+                unit = dict(self.units["comfy"], offers=[t for t in self.units["comfy"].get("offers") or []
+                                                         if comfy_page(t, "template") == cap])
             if not on:
                 text, style, offers = "Off", "Hint", ""
             elif unit:
@@ -1741,12 +1806,14 @@ class App:
         ttk, tk = self.ttk, self.tk
         title, nav, blurb, packs, _ = COMFY_PAGES[key]
         page = self.add_page(key, title, nav, blurb)
-        self.capability_card(page, "comfy")
+        self.capability_card(page, key)
         if not hasattr(self, "comfy_pages"):
-            self.comfy_pages, self.template_choice, self.template_runnable = {}, set(), set()
-            self.templates_auto, self.raw_var = tk.BooleanVar(value=True), tk.BooleanVar()
-            for var in (self.templates_auto, self.raw_var):
-                var.trace_add("write", lambda *_: self.mark_dirty())
+            self.comfy_pages, self.template_runnable = {}, set()
+            self.templates_auto, self.template_choice = {}, {}
+            self.raw_var = tk.BooleanVar()   # raw workflows: with images
+            self.raw_var.trace_add("write", lambda *_: self.mark_dirty())
+        self.templates_auto[key], self.template_choice[key] = tk.BooleanVar(value=True), set()
+        self.templates_auto[key].trace_add("write", lambda *_: self.mark_dirty())
         panes = ttk.Frame(page)
         panes.pack(fill="both", expand=True)
         parts = self.model_tabs(panes, "Model packs", "Pack", lambda: self.download_pack(key),
@@ -1767,10 +1834,11 @@ class App:
                            action=("Check against ComfyUI", self.refresh_templates))
         opts = ttk.Frame(box)
         opts.pack(fill="x", pady=(0, 4))
-        ttk.Checkbutton(opts, text="Every template this ComfyUI can run (all pages)",
-                        variable=self.templates_auto).pack(side="left")
-        ttk.Checkbutton(opts, text="Also raw workflows (admin keys)", variable=self.raw_var).pack(side="left",
-                                                                                                padx=16)
+        ttk.Checkbutton(opts, text=f"Every {title.lower().rstrip('s')} template this ComfyUI can run",
+                        variable=self.templates_auto[key]).pack(side="left")
+        if key == "images":
+            ttk.Checkbutton(opts, text="Also raw workflows (admin keys)", variable=self.raw_var).pack(
+                side="left", padx=16)
         view = self.tree(box, (("#0", "Template", 230, False), ("offered", "Chosen", 90, False),
                                ("here", "Runnable here", 440, True)), 3, selectmode="extended")
         view.bind("<Double-1>", lambda e: self.toggle_template(key))
@@ -2263,10 +2331,11 @@ class App:
             count = len(models) if offered == "auto" else len([m for m in models if m["name"] in offered]) \
                 if isinstance(offered, list) else 0
             self.summary["llm"] = f"{len(models)} model(s) installed, {count} offered"
-        ready = [p["name"] for p in packs if p["installed"]]
-        self.summary["comfy_packs"] = ("packs: " + ", ".join(ready)) if comfy and ready else \
-            "no model pack" if comfy else "ComfyUI not installed"
-        self.summary.setdefault("comfy", self.summary["comfy_packs"])
+        for kind in COMFY_KINDS:
+            ready = [p["name"] for p in packs if p["installed"] and comfy_page(p["name"]) == kind]
+            self.summary[f"packs_{kind}"] = ("packs: " + ", ".join(ready)) if comfy and ready else \
+                "no model pack" if comfy else "ComfyUI not installed"
+            self.summary.setdefault(kind, self.summary[f"packs_{kind}"])
         self.summary["tts"] = f"{len([v for v in voices if v['installed']])} Piper voice(s) installed"
         self.summary["stt"] = (f"Whisper {settings['model']}" + (", downloaded" if any(
             m["name"] == settings["model"] for m in whisper) else ", downloaded on the first job"))
@@ -2822,7 +2891,7 @@ class App:
         except Exception as e:
             self.say(f"configuration: {e}")
             return
-        caps = self.raw.get("capabilities") or {}
+        caps = split_comfy(self.raw.get("capabilities") or {})
         self.loading = True
         try:
             for cap, v in self.cap_vars.items():
@@ -2831,12 +2900,14 @@ class App:
                 v["on"].set(cap in caps)
                 v["max"].set(int(spec.get("max", 1)))
                 v["always_on"].set(bool(spec.get("always_on", False)))
-            comfy = caps.get("comfy")
-            comfy = {"max": comfy} if isinstance(comfy, int) else (comfy or {})
-            templates = comfy.get("templates", "auto")
-            self.templates_auto.set(templates == "auto")
-            self.template_choice = set(templates) if isinstance(templates, list) else set()
-            self.raw_var.set(bool(comfy.get("raw", False)))
+            for kind in COMFY_KINDS:
+                spec = caps.get(kind)
+                spec = {"max": spec} if isinstance(spec, int) else (spec or {})
+                templates = spec.get("templates", "auto")
+                self.templates_auto[kind].set(templates == "auto")
+                self.template_choice[kind] = set(templates) if isinstance(templates, list) else set()
+            images = caps.get("images")
+            self.raw_var.set(bool(isinstance(images, dict) and images.get("raw", False)))
         finally:
             self.loading = False
         self.update_overview()
@@ -2851,7 +2922,8 @@ class App:
         except Exception as e:
             messagebox.showerror("Save", str(e))
             return
-        old = raw.get("capabilities") or {}
+        original = raw.get("capabilities") or {}
+        old = split_comfy(original)
         caps = {}
         problem = None
         for cap, v in self.cap_vars.items():
@@ -2862,13 +2934,18 @@ class App:
             except (ValueError, self.tk.TclError):
                 max_jobs = 1
             spec = self.c.capability_spec(cap, old.get(cap), max_jobs, bool(v["always_on"].get()))
-            if cap == "comfy":
-                spec["templates"] = "auto" if self.templates_auto.get() else sorted(self.template_choice)
-                spec["raw"] = bool(self.raw_var.get())
+            if cap in COMFY_KINDS:
+                spec["templates"] = "auto" if self.templates_auto[cap].get() else sorted(self.template_choice[cap])
+                spec["raw"] = cap == "images" and bool(self.raw_var.get())
                 if spec["templates"] == [] and not spec["raw"]:
-                    problem = ("ComfyUI would offer no template: double-click the templates to offer, or tick "
-                               "'every template'.")
+                    problem = (f"{CAPABILITY_INFO[cap][0]} would offer no template: double-click the templates to "
+                               f"offer on its page, tick 'every template', or stop offering it.")
             caps[cap] = spec
+        if "comfy" in original:  # an older combined setting: kept as it is unless one of the three changed
+            norm = lambda d: {k: self.c.capability_spec(k, d[k]) for k in COMFY_KINDS if k in d}  # noqa: E731
+            if norm(caps) == norm(old):
+                caps = {k: v for k, v in caps.items() if k not in COMFY_KINDS}
+                caps["comfy"] = original["comfy"]
         if not caps:
             problem = "This would offer nothing. To stop working for the hub, use Disconnect instead."
         if problem:
@@ -2876,7 +2953,7 @@ class App:
             self.load_capabilities()
             self.say("Not saved")
             return
-        if caps == old:
+        if caps == original:
             self.status_bar.config(text="")
             return
         raw["capabilities"] = caps
@@ -2902,37 +2979,40 @@ class App:
             page["templates"].delete(*page["templates"].get_children())
         names = {t["name"] for t in templates}
         self.template_runnable = {t["name"] for t in templates if t["runnable"]}
-        auto = self.templates_auto.get()
+        chosen_anywhere = set().union(*self.template_choice.values())
         for t in templates + [{"name": n, "runnable": False, "missing": "no such template"}
-                              for n in sorted(self.template_choice - names)]:
+                              for n in sorted(chosen_anywhere - names)]:
+            kind = comfy_page(t["name"], "template")
             here = ("ComfyUI not answering" if t["runnable"] is None else
                     "yes" if t["runnable"] else f"no: {t['missing']}")
-            chosen = "auto" if auto else "yes" if t["name"] in self.template_choice else "no"
-            self.comfy_pages[comfy_page(t["name"], "template")]["templates"].insert(
-                "", "end", iid=t["name"], text=t["name"], values=(chosen, here))
-        runnable = sum(1 for t in templates if t["runnable"])
-        packs = self.summary.get("comfy_packs", "")
-        if packs == "ComfyUI not installed":
-            self.summary["comfy"] = packs
-        elif any(t["runnable"] is None for t in templates):
-            self.summary["comfy"] = "ComfyUI not answering" + (f"; {packs}" if packs else "")
-        else:
-            self.summary["comfy"] = f"{runnable} of {len(templates)} templates runnable" + (
-                f"; {packs}" if packs else "")
+            chosen = "auto" if self.templates_auto[kind].get() else \
+                "yes" if t["name"] in self.template_choice[kind] else "no"
+            self.comfy_pages[kind]["templates"].insert("", "end", iid=t["name"], text=t["name"],
+                                                       values=(chosen, here))
+        for kind in COMFY_KINDS:
+            mine = [t for t in templates if comfy_page(t["name"], "template") == kind]
+            packs = self.summary.get(f"packs_{kind}", "")
+            if packs == "ComfyUI not installed":
+                self.summary[kind] = packs
+            elif any(t["runnable"] is None for t in mine):
+                self.summary[kind] = "ComfyUI not answering" + (f"; {packs}" if packs else "")
+            else:
+                self.summary[kind] = f"{sum(1 for t in mine if t['runnable'])} of {len(mine)} templates " \
+                                     f"runnable" + (f"; {packs}" if packs else "")
         self.update_overview()
 
     def toggle_template(self, page: str = "images"):
         selected = self.comfy_pages[page]["templates"].selection()
         if not selected:
             return
-        if self.templates_auto.get():  # from 'every template' (every page): start from the runnable ones
-            self.template_choice = set(self.template_runnable)
+        if self.templates_auto[page].get():  # from 'every template': start from its runnable ones
+            self.template_choice[page] = {t for t in self.template_runnable if comfy_page(t, "template") == page}
         for name in selected:
-            self.template_choice ^= {name}
-        self.templates_auto.set(False)
-        for view in (p["templates"] for p in self.comfy_pages.values()):
-            for name in view.get_children():
-                view.set(name, "offered", "yes" if name in self.template_choice else "no")
+            self.template_choice[page] ^= {name}
+        self.templates_auto[page].set(False)
+        view = self.comfy_pages[page]["templates"]
+        for name in view.get_children():
+            view.set(name, "offered", "yes" if name in self.template_choice[page] else "no")
         self.mark_dirty()
 
     # -- Log

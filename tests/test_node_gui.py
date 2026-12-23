@@ -695,6 +695,7 @@ def test_every_pack_and_template_has_a_page(gui):
     for (pack, page) in gui.PACK_CROSSOVER:
         assert pack in gui.COMFY_PACKS and page in gui.COMFY_PAGES and gui.comfy_page(pack) != page
     assert gui.crossover("sd15").startswith("Also Video:") and gui.crossover("sdxl") == ""
+    assert {k: page[4] for k, page in gui.COMFY_PAGES.items()} == gui.jn.COMFY_KINDS   # the agent's split
 
 
 @pytest.fixture
@@ -714,12 +715,14 @@ def caps_of(gui, state):
 def test_cli_offers_and_stops_like_the_window(gui, cli, state, capsys):
     run = lambda *a: cli.main(["--state-dir", str(state), *a])  # noqa: E731
     assert run("offer", "video", "--max", "2", "--keep-running") == 0
-    comfy = caps_of(gui, state)["comfy"]
-    assert comfy == {"max": 2, "min": 1, "always_on": True, "templates": "auto", "raw": False}
+    video = caps_of(gui, state)["video"]
+    assert video == {"max": 2, "min": 1, "always_on": True, "templates": "auto", "raw": False}
+    assert run("offer", "music") == 0 and caps_of(gui, state)["music"]["max"] == 1   # each its own setting
     assert run("offer", "speech") == 0 and caps_of(gui, state)["tts"]["memory"] == "4g"
     assert run("offer", "nope") == 1 and "No such capability" in capsys.readouterr().err
-    assert run("stop", "images") == 1   # one setting for images, video and music: asks first (no terminal here)
-    assert run("stop", "images", "-y") == 0 and "comfy" not in caps_of(gui, state)
+    assert run("stop", "music") == 0 and "music" not in caps_of(gui, state) and "video" in caps_of(gui, state)
+    assert run("stop", "comfy") == 1   # all three: asks first (no terminal here)
+    assert run("stop", "comfy", "-y") == 0 and "video" not in caps_of(gui, state)
     assert run("stop", "tts") == 0
     assert run("stop", "chat") == 1 and "offer nothing" in capsys.readouterr().err
     assert set(caps_of(gui, state)) == {"llm"}   # refused: nothing written
@@ -743,12 +746,16 @@ def test_cli_templates_and_packs(gui, cli, state, capsys, monkeypatch):
     run = lambda *a: cli.main(["--state-dir", str(state), *a])  # noqa: E731
     assert run("templates", "only", "txt2img_sd15") == 1 and "not offered" in capsys.readouterr().err
     run("offer", "images")
-    assert run("templates", "only", "txt2img_sd15", "qwen21") == 0
-    assert caps_of(gui, state)["comfy"]["templates"] == ["qwen21", "txt2img_sd15"]
+    run("offer", "video")
+    assert run("templates", "only", "txt2img_sd15", "qwen21", "wan22_5b") == 0   # each on its own page
+    assert caps_of(gui, state)["images"]["templates"] == ["qwen21", "txt2img_sd15"]
+    assert caps_of(gui, state)["video"]["templates"] == ["wan22_5b"]
     assert run("templates", "drop", "qwen21", "txt2img_sd15") == 1 and "no template" in capsys.readouterr().err
     assert run("templates", "add", "nope") == 1
-    assert run("templates", "raw", "on") == 0 and caps_of(gui, state)["comfy"]["raw"] is True
-    assert run("templates", "auto") == 0 and caps_of(gui, state)["comfy"]["templates"] == "auto"
+    assert run("templates", "raw", "on") == 0 and caps_of(gui, state)["images"]["raw"] is True
+    assert run("templates", "auto", "video") == 0 and caps_of(gui, state)["video"]["templates"] == "auto"
+    assert caps_of(gui, state)["images"]["templates"] == ["qwen21", "txt2img_sd15"]
+    assert run("templates", "auto") == 0 and caps_of(gui, state)["images"]["templates"] == "auto"
     capsys.readouterr()
     assert run("templates", "list") == 0
     out = capsys.readouterr().out
@@ -777,3 +784,40 @@ def test_cli_voices_clone_and_status(gui, cli, state, tmp_path, capsys):
     assert run("status") == 0 and "laptop-test: disconnected" in capsys.readouterr().out
     assert cli.main(["--state-dir", str(tmp_path / "none"), "status"]) == 1
     assert run("join") == 1 and "join code" in capsys.readouterr().err
+
+
+def test_an_older_combined_comfy_setting_read_and_split(gui, state):
+    """A config with one comfy setting: read as three; written apart only once one of them changes."""
+    c = gui.Controller(str(state))
+    raw = c.raw_config()
+    raw["capabilities"]["comfy"] = {"max": 2, "templates": ["txt2img_sd15", "wan22_5b"], "raw": True}
+    c.save_raw_config(raw)
+    caps = c.capabilities()
+    assert caps["images"] == {"max": 2, "templates": ["txt2img_sd15"], "raw": True}
+    assert caps["video"] == {"max": 2, "templates": ["wan22_5b"], "raw": False} and "music" not in caps
+    c.set_capability("llm", True, max_jobs=3)
+    assert "comfy" in c.raw_config()["capabilities"]          # not touched: kept as it was
+    c.set_capability("music", True)
+    saved = c.raw_config()["capabilities"]
+    assert "comfy" not in saved and saved["images"]["templates"] == ["txt2img_sd15"]
+    assert saved["music"]["templates"] == "auto" and saved["video"]["max"] == 2
+    joined = c.join_command(Path("code"), c.raw_config())
+    assert joined[joined.index("--comfy-templates") + 1] == "auto"
+
+
+def test_save_checked_by_the_nodes_own_agent(gui, state, tmp_path):
+    """A node whose clone has an older agent: a setting it cannot read is refused before it is written."""
+    clone = tmp_path / "clone"
+    (clone / "scripts").mkdir(parents=True)
+    (clone / "fleet").mkdir()
+    (clone / "fleet" / "jarvis_node.py").write_text(
+        (ROOT / "fleet" / "jarvis_node.py").read_text().replace(
+            'CAPABILITIES = ("llm", "comfy", "images", "video", "music", "tts", "stt", "clone")',
+            'CAPABILITIES = ("llm", "comfy", "tts", "stt", "clone")'))
+    c = gui.Controller(str(state))
+    raw = c.raw_config()
+    raw["node"]["repository"] = str(clone)
+    c.save_raw_config(raw)
+    with pytest.raises(ValueError, match="older than this window"):
+        c.set_capability("images", True)
+    assert "images" not in c.raw_config()["capabilities"]

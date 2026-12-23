@@ -6,7 +6,8 @@ JARVIS fleet agent: one per AI server (the hub machine included), joining and le
 any time. Adapted from django-celery-batch-runner's workers_fleet_orchestration/agent/fleet_agent.py.
 
 It offers this server's capabilities to the hub and runs their Celery workers on demand:
-  - capabilities: llm (Ollama models), comfy (ComfyUI workflow templates), tts, stt, clone (voice
+  - capabilities: llm (Ollama models), comfy (ComfyUI workflow templates; or images, video and music:
+    its templates in three, each with settings of its own), tts, stt, clone (voice
     cloning: Chatterbox, heavy: several GB, slow on CPU); each one a
     worker subscribed to one queue per model / template (llm.qwen3_4b-instruct, comfy.qwen21...)
   - "auto": the Ollama models this server has, the templates whose nodes and model files its
@@ -66,9 +67,19 @@ DEFAULT_REPOSITORY = AGENT_DIR.parent
 NODE_KEY = "jarvis:fleet:node:{name}"
 HUB_KEY = "jarvis:fleet:hub"
 BUSY_KEY = "jarvis:fleet:busy:{node}"
-CAPABILITIES = ("llm", "comfy", "tts", "stt", "clone")
+CAPABILITIES = ("llm", "comfy", "images", "video", "music", "tts", "stt", "clone")
+# ComfyUI templates in three, by name: each its own capability (offered, jobs at once, a worker kept
+# running), or all of them together as "comfy". A template no prefix matches is an image one.
+COMFY_KINDS = {"images": ("txt2img", "img2img", "qwen21"), "video": ("animatediff", "wan22"), "music": ("ace15",)}
+COMFY_CAPABILITIES = ("comfy", *COMFY_KINDS)
 # Dockerfile targets; process mode: "clone" has a virtualenv of its own (its PyTorch differs)
-TARGET = {"llm": "api", "comfy": "api", "tts": "audio", "stt": "audio", "clone": "clone"}
+TARGET = {"llm": "api", "comfy": "api", "images": "api", "video": "api", "music": "api", "tts": "audio",
+          "stt": "audio", "clone": "clone"}
+
+
+def comfy_kind(template: str) -> str:
+    """images, video or music: the capability a ComfyUI template belongs to."""
+    return next((kind for kind, prefixes in COMFY_KINDS.items() if template.startswith(prefixes)), "images")
 SNAPSHOT_ITEMS = ("jarvis", "workflows", "requirements", "Dockerfile")
 SNAPSHOT_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "static")
 # ComfyUI nodes whose file choices are inputs, not installed models (checked by the job itself)
@@ -274,7 +285,7 @@ class Config:
                 raise ValueError(f"capabilities.{capability}: 0 <= min <= max, max >= 1")
             if capability == "llm":
                 spec.setdefault("models", "auto")
-            if capability == "comfy":
+            if capability in COMFY_CAPABILITIES:
                 spec.setdefault("templates", "auto")
                 spec.setdefault("raw", False)
             for key in ("models", "templates"):
@@ -287,6 +298,13 @@ class Config:
             self.capabilities[capability] = spec
         if not self.capabilities:
             raise ValueError("No [capabilities]: what this server offers (llm, comfy, tts, stt, clone)")
+        if "comfy" in self.capabilities and set(COMFY_KINDS) & set(self.capabilities):
+            raise ValueError("capabilities: comfy (every ComfyUI template) or images / video / music, not both")
+        for kind in COMFY_KINDS:
+            templates = (self.capabilities.get(kind) or {}).get("templates")
+            other = [t for t in templates if comfy_kind(t) != kind] if isinstance(templates, list) else []
+            if other:
+                raise ValueError(f"capabilities.{kind}.templates: not {kind} templates: {', '.join(other)}")
 
         self.connection = raw.get("connection", {})
         self.tunnel = raw.get("tunnel") or None
@@ -1228,8 +1246,11 @@ class Agent:
                         unit.note = f"not pulled here: {', '.join(absent)}"
                     unit.offer = wanted
                     unit.queues = [f"llm.{slug(m)}" for m in wanted]
-                elif unit.capability == "comfy":
+                elif unit.capability in COMFY_CAPABILITIES:
                     runnable, lacking = comfy_templates(self.config.comfyui_url, root)
+                    if unit.capability != "comfy":  # images, video or music: its own templates only
+                        runnable = [t for t in runnable if comfy_kind(t) == unit.capability]
+                        lacking = {t: m for t, m in lacking.items() if comfy_kind(t) == unit.capability}
                     self.engines["comfyui"] = {"online": True, "device": comfy_device(self.config.comfyui_url)}
                     if spec["templates"] == "auto":
                         wanted = runnable

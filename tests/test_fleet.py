@@ -210,7 +210,7 @@ def test_example_configs_parse(node):
 def test_config_errors(node, tmp_path):
     bad = tmp_path / "c.toml"
     for text, error in [('[node]\nname="x"\n', "No \\[capabilities\\]"),
-                        ('[capabilities]\nvideo = 1\n', "one of llm"),
+                        ('[capabilities]\nnope = 1\n', "one of llm"),
                         ('[capabilities]\nllm = { max = 0 }\n', "max >= 1"),
                         ('[capabilities]\nllm = { models = "qwen3" }\n', "auto")]:
         bad.write_text(text)
@@ -670,3 +670,28 @@ def test_job_cards_for_the_node_windows(fleet_on, monkeypatch):
     assert card["node"] == "laptop-llm-1" and card["progress"] == 0.5 and card["queue"] == "llm.qwen3_14b"
     fleet.unmark_busy("laptop-llm-1", "job-1")
     assert fleet.JOB_KEY.format(id="job-1") not in fleet_on.data
+
+
+def test_images_video_music_offered_apart(node, tmp_path, monkeypatch):
+    """Each its own worker, jobs at once and templates; the hub sees the same comfy.<template> queues."""
+    config = tmp_path / "c.toml"
+    head = (f'[node]\nname = "gpu-1"\nmode = "process"\nstate_dir = "{tmp_path.as_posix()}"\n'
+            f'repository = "{ROOT.as_posix()}"\n[connection]\nredis_host = "127.0.0.1"\n[capabilities]\n')
+    config.write_text(head + 'images = { max = 2 }\nvideo = { templates = ["wan22_5b"], always_on = true }\n')
+    monkeypatch.setattr(node, "comfy_templates", lambda url, root: (
+        ["txt2img_sd15", "qwen21", "wan22_5b", "animatediff_txt2vid", "ace15_music"], {"wan22_14b_i2v": ["x"]}))
+    monkeypatch.setattr(node, "comfy_device", lambda url: "cpu")
+    a = node.Agent(node.Config(config))
+    a.backend, a.redis = FakeBackend(), AgentRedis()
+    a.snapshots.refresh = lambda: {"version": "v1", "path": ROOT}
+    a.redis.data[node.HUB_KEY] = json.dumps({"version": "v1"})
+    state = a.tick()
+    assert state["capabilities"] == {"images": ["txt2img_sd15", "qwen21"], "video": ["wan22_5b"]}
+    assert state["units"]["images"]["note"] is None   # a video template lacking files: not the images unit's
+    assert a.units["images"].max == 2 and a.units["video"].always_on and a.units["video"].max == 1
+    assert node.comfy_kind("ace15_music") == "music" and node.comfy_kind("something_new") == "images"
+    for bad, why in (('comfy = 1\nimages = 1\n', "not both"),
+                     ('music = { templates = ["wan22_5b"] }\n', "not music templates")):
+        config.write_text(head + bad)
+        with pytest.raises(ValueError, match=why):
+            node.Config(config)

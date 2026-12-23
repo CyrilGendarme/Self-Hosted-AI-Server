@@ -7,11 +7,11 @@ screen (a server over SSH). The same code underneath: what one does, the other s
   connect | disconnect           join the fleet's work / leave it (running jobs finish first)
   setup CODE                     first run: install what is missing, join the hub, connect
   join CODE                      move to a hub (a new join code); the capabilities set here are kept
-  offer CAP [--max N]            offer a capability: chat, images (also video, music), tts, stt, clone
+  offer CAP [--max N]            offer a capability: chat, images, video, music, tts, stt, clone
   stop CAP                       stop offering it
   chat     list | install NAME.. | remove NAME.. | offer NAME.. | unoffer NAME.. | offer-all
   packs    list [--page images|video|music] | install NAME.. | remove NAME
-  templates list | auto | only NAME.. | add NAME.. | drop NAME.. | raw on|off
+  templates list | auto [images|video|music] | only NAME.. | add NAME.. | drop NAME.. | raw on|off
   voices   list [--language fr_FR] [--all] | install NAME.. | remove NAME.. | speakers NAME [--only A,B | --all]
   whisper  list | install NAME | remove NAME
   clone    list | add FILE NAME [--language fr] --consent | remove NAME
@@ -21,7 +21,7 @@ Examples:
   jarvis_node_cli.py status
   jarvis_node_cli.py chat install qwen3:4b && jarvis_node_cli.py chat offer qwen3:4b
   jarvis_node_cli.py packs list --page video
-  jarvis_node_cli.py offer images --max 1
+  jarvis_node_cli.py offer video --max 1 && jarvis_node_cli.py stop music
 
 Removing asks first (-y: no question; without a terminal, -y is required). --json: machine-readable lists.
 """
@@ -38,8 +38,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import jarvis_node_gui as g  # noqa: E402  (the window's controller: no Tk needed)
 
-CAPABILITY_ALIASES = {"chat": "llm", "llm": "llm", "text": "llm", "comfy": "comfy", "images": "comfy",
-                      "image": "comfy", "video": "comfy", "music": "comfy", "tts": "tts", "speech": "tts",
+CAPABILITY_ALIASES = {"chat": "llm", "llm": "llm", "text": "llm", "comfy": "comfy", "images": "images",
+                      "image": "images", "video": "video", "music": "music", "tts": "tts", "speech": "tts",
                       "stt": "stt", "transcription": "stt", "clone": "clone", "cloning": "clone"}
 
 
@@ -139,7 +139,7 @@ def cmd_status(c, args) -> int:
                          ("Versions", version), ("CPU ceiling", cpu_text), ("Configuration", s.get("config"))):
         print(f"  {label + ':':15}{value}")
     print("\nCapabilities")
-    caps, units, rows = capabilities(c), node.get("units") or {}, []
+    caps, units, rows = c.capabilities(), node.get("units") or {}, []
     for cap, (title, _) in g.CAPABILITY_INFO.items():
         spec = caps.get(cap)
         if spec is None:
@@ -147,6 +147,9 @@ def cmd_status(c, args) -> int:
             continue
         spec = {"max": spec} if isinstance(spec, int) else spec
         unit = units.get(cap) or {}
+        if not unit and cap in g.COMFY_KINDS and units.get("comfy"):  # the agent still runs them as one
+            unit = dict(units["comfy"], offers=[t for t in units["comfy"].get("offers") or []
+                                                if g.comfy_page(t, "template") == cap])
         listed = unit.get("offers") or []
         offers = (", ".join(listed[:4]) + (f" and {len(listed) - 4} more" if len(listed) > 4 else "")) or (
             "nothing yet" if unit else "agent not connected")
@@ -277,21 +280,24 @@ def capability(name: str) -> str:
 def cmd_offer(c, args) -> int:
     cap = capability(args.capability)
     always = True if args.keep_running else False if args.no_keep_running else None
-    caps = c.set_capability(cap, True, args.max, always)
-    note = " (images, video and music: one setting)" if cap == "comfy" else ""
-    print(f"Offered: {cap}{note}, {caps[cap]['max']} job(s) at once. The agent picks it up within a few seconds.")
+    for one in g.COMFY_KINDS if cap == "comfy" else (cap,):  # comfy: images, video and music
+        caps = c.set_capability(one, True, args.max, always)
+        print(f"Offered: {one}, {caps[one]['max']} job(s) at once.")
+    print("The agent picks it up within a few seconds.")
     return 0
 
 
 def cmd_stop(c, args) -> int:
     cap = capability(args.capability)
-    if cap not in capabilities(c):
-        print(f"{cap} is not offered.")
+    wanted = [k for k in (g.COMFY_KINDS if cap == "comfy" else (cap,)) if k in c.capabilities()]
+    if not wanted:
+        print(f"{args.capability} is not offered.")
         return 0
     if cap == "comfy":
-        confirm(args, "Stop offering images, video and music (one setting for the three)?")
-    c.set_capability(cap, False)
-    print(f"No longer offered: {cap}. Running jobs finish first.")
+        confirm(args, "Stop offering images, video and music?")
+    for one in wanted:
+        c.set_capability(one, False)
+    print(f"No longer offered: {', '.join(wanted)}. Running jobs finish first.")
     return 0
 
 
@@ -446,44 +452,62 @@ def cmd_packs(c, args) -> int:
 
 
 def cmd_templates(c, args) -> int:
-    caps = capabilities(c)
-    spec = caps.get("comfy")
-    spec = {"max": spec} if isinstance(spec, int) else (spec or {})
-    chosen = spec.get("templates", "auto")
+    caps = c.capabilities()
+
+    def chosen(kind):
+        spec = caps.get(kind)
+        return "off" if spec is None else (spec if isinstance(spec, dict) else {}).get("templates", "auto")
+
     if args.action == "list":
         templates = c.templates()
         if args.json:
-            dump({"offered": "off" if "comfy" not in caps else chosen, "raw": spec.get("raw", False),
-                  "templates": templates})
+            dump({"offered": {k: chosen(k) for k in g.COMFY_KINDS},
+                  "raw": bool((caps.get("images") or {}).get("raw")) if isinstance(caps.get("images"), dict) else False,
+                  "templates": [{**t, "page": g.comfy_page(t["name"], "template")} for t in templates]})
             return 0
-        print("Offered: " + ("nothing (ComfyUI is off: offer images)" if "comfy" not in caps else
-                             "every template this ComfyUI can run" if chosen == "auto" else ", ".join(chosen)) +
-              (", plus raw workflows" if spec.get("raw") else ""))
-        for key, (title, *_rest) in g.COMFY_PAGES.items():
-            print(f"\n{title}")
-            table([(t["name"], "auto" if chosen == "auto" else "yes" if t["name"] in chosen else "no",
-                     "ComfyUI not answering" if t["runnable"] is None else "yes" if t["runnable"]
-                     else f"no: {t['missing']}") for t in templates if g.comfy_page(t["name"], "template") == key],
+        for kind, (title, *_rest) in g.COMFY_PAGES.items():
+            pick = chosen(kind)
+            print(f"{title}: " + ("not offered (offer " + kind + ")" if pick == "off" else
+                                  "every one this ComfyUI can run" if pick == "auto" else ", ".join(pick) or "none")
+                  + (", plus raw workflows" if kind == "images" and isinstance(caps.get("images"), dict)
+                     and caps["images"].get("raw") else ""))
+            table([(t["name"], "-" if pick == "off" else "auto" if pick == "auto" else
+                    "yes" if t["name"] in pick else "no",
+                    "ComfyUI not answering" if t["runnable"] is None else "yes" if t["runnable"]
+                    else f"no: {t['missing']}") for t in templates if g.comfy_page(t["name"], "template") == kind],
                   ("template", "chosen", "runnable here"))
+            print()
         return 0
     if args.action == "raw":
         if args.names not in (["on"], ["off"]):
-            raise Failed("templates raw on|off")
-        c.set_templates(raw_workflows=args.names == ["on"])
+            raise Failed("templates raw on|off (raw workflows go with images)")
+        c.set_templates("images", raw_workflows=args.names == ["on"])
     elif args.action == "auto":
-        c.set_templates("auto")
+        kinds = args.names or [k for k in g.COMFY_KINDS if k in caps]
+        unknown = [k for k in kinds if k not in g.COMFY_KINDS]
+        if unknown:
+            raise Failed(f"templates auto [images|video|music]: not {', '.join(unknown)}")
+        for kind in kinds:
+            c.set_templates(kind, "auto")
     else:
         if not args.names:
             raise Failed(f"templates {args.action} NAME...")
-        known = {t["name"] for t in c.templates()}
+        templates = c.templates()
+        known = {t["name"] for t in templates}
         unknown = [n for n in args.names if n not in known]
         if unknown:
             raise Failed(f"No such template: {', '.join(unknown)} ({', '.join(sorted(known))})")
-        if chosen == "auto":  # from 'every template': start from the runnable ones, as the window does
-            chosen = [t["name"] for t in c.templates() if t["runnable"]]
-        new = {"only": set(args.names), "add": {*chosen, *args.names},
-               "drop": set(chosen) - set(args.names)}[args.action]
-        c.set_templates(sorted(new))
+        for kind in g.COMFY_KINDS:  # each name on its own page; the other pages unchanged
+            named = {n for n in args.names if g.comfy_page(n, "template") == kind}
+            if not named:
+                continue
+            current = chosen(kind)
+            if current == "auto":  # from 'every template': start from the runnable ones, as the window does
+                current = [t["name"] for t in templates if t["runnable"] and g.comfy_page(t["name"], "template") == kind]
+            elif current == "off":
+                current = []
+            new = {"only": named, "add": {*current, *named}, "drop": set(current) - named}[args.action]
+            c.set_templates(kind, sorted(new))
     print("Saved: the agent picks it up within a few seconds.")
     return 0
 
@@ -691,7 +715,8 @@ def parser() -> argparse.ArgumentParser:
     group("chat", cmd_chat, ["list", "install", "remove", "offer", "unoffer", "offer-all"], "chat models (Ollama)")
     group("packs", cmd_packs, ["list", "install", "remove"], "ComfyUI model packs").add_argument(
         "--page", choices=list(g.COMFY_PAGES), help="list: only images, video or music")
-    group("templates", cmd_templates, ["list", "auto", "only", "add", "drop", "raw"], "ComfyUI templates offered")
+    group("templates", cmd_templates, ["list", "auto", "only", "add", "drop", "raw"],
+          "ComfyUI templates offered, on their page (images, video, music)")
     s = group("voices", cmd_voices, ["list", "install", "remove", "speakers"], "Piper voices (text to speech)")
     s.add_argument("--language", help="list: only this language (fr_FR, en_US...)")
     s.add_argument("--all", action="store_true", help="list: every voice; speakers: offer every speaker")

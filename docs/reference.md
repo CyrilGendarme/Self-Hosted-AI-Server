@@ -784,6 +784,13 @@ agent (process mode) sharing `qwen3:4b-instruct`:
   capabilities. A save is checked by the agent's own `Config` before it replaces
   `jarvis_node.toml` (`.bak` kept); the agent restarts itself on the change. `JARVIS_NODE_STATE`
   or `--state-dir` for another folder.
+- `capabilities.images`, `.video`, `.music`: the ComfyUI templates in three (by name:
+  `jarvis_node.COMFY_KINDS`), each its own worker, `max`, `always_on` and `templates`; or `comfy`
+  for all of them with one setting (older configs, `join --comfy-templates`), not both. The hub
+  only sees the `comfy.<template>` queues either way. The window and the command line read a
+  `comfy` setting as the three and write them apart once one of them changes; a save is also
+  checked by the node's own agent (its clone), so an older agent is never given a setting it
+  refuses.
 - `fleet/jarvis_node_cli.py` (the app: `cli`) does what the window does from a terminal, with the
   window's own controller: the same settings rules (`Controller.capability_spec`, `set_capability`,
   `set_llm_models`, `set_templates`, `set_speakers`), the same scripts, run in the terminal so sudo
