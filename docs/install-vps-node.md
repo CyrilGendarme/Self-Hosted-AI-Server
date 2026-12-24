@@ -1,6 +1,7 @@
 # Text-only fleet node on a small Linux VPS
 
-A node that runs one text model (`gemma4:e4b`) for the hub, one job at a time, on one CPU core.
+A node that runs one text model (`gemma4:e4b`) for the hub, one job at a time, on one CPU core
+(two if long texts time out: see below).
 
 Fits a VPS with 8 GB RAM and no GPU. Needs Ubuntu or Debian with systemd and sudo, and Python 3.12 for the workers (step 2).
 
@@ -48,15 +49,33 @@ systemd-cgls -u jarvis.slice                                       # Ollama and 
 ## What to expect
 
 - Quality: natural French, rare grammar slips (README §3 "Requirements per model").
-- Speed: 2 to 4 tokens/s on one core (estimate, not measured). A 1,000-word post can take 10 minutes or more.
-- Time limit: the hub gives each request 10 minutes (`JARVIS_OLLAMA_TIMEOUT`, 600 s). Long texts may time out on one core.
+- Speed on one core (measured on vps-1, 4-core VPS, 24 Dec 2026, translation sections): most requests
+  took 70 to 230 s (the first one includes loading the model); a longer section ran past 600 s and failed.
+- Time limit: the hub gives each request 10 minutes (`JARVIS_OLLAMA_TIMEOUT`, 600 s); Makero waits 15
+  (`AI_GENERATION_TIMEOUT_S`, 900 s). Past it, Makero says "did not finish this text within its time limit".
 
-## If jobs time out: two cores
+## If jobs time out
 
-```bash
-JARVIS_CPU_PERCENT=$(( 200 / $(nproc) )) scripts/fleet-worker.sh limit-cpu
-sudo systemctl set-property jarvis.slice AllowedCPUs=0-1
-```
+Best first:
+
+1. Two cores (roughly twice as fast: estimate, not measured). The node raises its thread cap to match
+   when it restarts. Three cores: `300` and `0-2`.
+
+   ```bash
+   cd ~/Self-Hosted-AI-Server
+   JARVIS_CPU_PERCENT=$(( 200 / $(nproc) )) scripts/fleet-worker.sh limit-cpu
+   sudo systemctl set-property jarvis.slice AllowedCPUs=0-1
+   sudo systemctl restart jarvis-node.service                       # the running job finishes first
+   grep -a "CPU ceiling" ~/.jarvis-node/logs/agent.log | tail -1    # 50 % of 4 cores ... threads at most 2
+   ```
+
+2. A faster model: `--llm qwen3:4b-instruct` in step 3 (about 1.5 to 2 times faster on the laptop
+   measurements, README §3; French "correct, repetitive" instead of "natural").
+3. A longer limit: raise `JARVIS_OLLAMA_TIMEOUT` in the hub's `.env` and `AI_GENERATION_TIMEOUT_S` in
+   Makero. Nothing fails, but each long section waits longer; it applies to every node.
+
+Then retry the task in Makero. To see how long each request took:
+`grep "succeeded in" ~/.jarvis-node/logs/llm.log | tail` (`'failed'` at the end: it hit the limit).
 
 ## Node installed before Python 3.12 ("build failed ... annotated-doc")
 
