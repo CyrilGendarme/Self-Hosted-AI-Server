@@ -234,14 +234,28 @@ A new release: `git tag node-v0.2.0 && git push origin node-v0.2.0` (`.github/wo
 builds and publishes it; it deploys nothing). Locally: `pip install pyinstaller==6.22.3`, then
 `python packaging/build_node_app.py --version 0.2.0 --deb`.
 
-**Desktop window** (Linux and Windows): once a server is set up, manage it without a terminal.
+**Desktop window** (Linux and Windows), from the code instead of the app. On a machine not set up
+yet it starts with the first-run setup (join code, what to offer); after that it manages the server.
+
+Linux (Ubuntu, Debian):
 
 ```bash
-scripts/fleet-gui.sh               # --shortcut: add it to the applications menu
+sudo apt install -y git python3 python3-tk
+git clone https://github.com/CyrilGendarme/Self-Hosted-AI-Server.git ~/Self-Hosted-AI-Server
+cd ~/Self-Hosted-AI-Server && scripts/fleet-gui.sh            # --shortcut: add it to the applications menu
 ```
+
+Windows (PowerShell):
+
 ```powershell
-.\scripts\fleet-gui.ps1           # -Shortcut: add it to the desktop and the Start menu
+winget install -e --id Git.Git; winget install -e --id Python.Python.3.12   # then open a new PowerShell
+git clone https://github.com/CyrilGendarme/Self-Hosted-AI-Server.git $HOME\Self-Hosted-AI-Server
+cd $HOME\Self-Hosted-AI-Server
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\fleet-gui.ps1   # -Shortcut: desktop and Start menu
 ```
+
+Already cloned: `scripts/fleet-gui.sh` (Linux) or `.\scripts\fleet-gui.ps1` (Windows) from the clone;
+`git pull` first for the latest version. Closing the window does not stop the agent.
 
 It shows whether the server is connected and what it does, with **Connect** / **Disconnect**
 (the same as `start` / `leave`) and a join code field to move it to another hub; lists, pulls
