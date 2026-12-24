@@ -633,7 +633,7 @@ def cmd_voices(c, args) -> int:
     chosen = (tts.get("voices", "auto") if isinstance(tts, dict) else "auto") if tts is not None else "off"
     if args.action == "list":
         here = [v for v in catalog if v["installed"]]
-        more = [v for v in catalog if not v["installed"] and (not args.language or v["language"] == args.language)]
+        more = [v for v in c.proposed_voices(catalog) if not args.language or v["language"] == args.language]
         if args.json:
             dump({"offered": chosen, "voices": catalog})
             return 0
@@ -656,6 +656,7 @@ def cmd_voices(c, args) -> int:
         if len(shown) < len(more):
             print(f"  ... {len(more) - len(shown)} more: --all, or --language fr_FR (languages: "
                   + ", ".join(code for code, _, _ in c.voice_languages(more)[:12]) + ", ...)")
+        print("  Voices known as weak or experimental are left out: they still install by name.")
         return 0
     if not args.names:
         raise Failed(f"voices {args.action} NAME...")

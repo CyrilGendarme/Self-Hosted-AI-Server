@@ -1,0 +1,13 @@
+# Piper voices that are not proposed (fleet window and CLI, --voice-languages), on top of every x_low
+# and low one: Piper's "medium" names the size of the model, not how good the voice sounds.
+# They still install by name, and stay offered where they are already installed.
+# voice  why
+de_DE-mls-medium  volunteer audiobook readers (236), sound unnatural: about 2.5 to 3 out of 5 (loudness.ai, October 2026)
+fr_FR-mls-medium  volunteer audiobook readers (125), sound unnatural: about 2.5 to 3 out of 5 (loudness.ai, October 2026)
+nl_NL-mls-medium  volunteer audiobook readers (52), sound unnatural: about 2.5 to 3 out of 5 (loudness.ai, October 2026)
+de_DE-thorsten_emotional-medium  acted emotions (angry, drunk, whispering...), an experiment
+en_GB-semaine-medium  acted characters of a chatbot study, an experiment
+en_US-l2arctic-medium  non-native speakers recorded to study accents
+en_US-reza_ibrahim-medium  trained on recitations
+fa_IR-reza_ibrahim-medium  trained on recitations
+en_US-sam-medium  an experimental synthetic non-binary voice

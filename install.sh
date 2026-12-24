@@ -26,7 +26,7 @@
 #   --no-models                don't download the SD 1.5 checkpoint (~2 GB)
 #   --no-service               don't run ComfyUI as a boot service (systemd, needs sudo)
 #   --voice NAME               Piper voice, repeatable (default en_US-lessac-medium); --no-voice
-#   --voice-languages en,fr    also every pinned Piper voice of these languages (en+fr: 36, ~2.6 GB)
+#   --voice-languages en,fr    also the good pinned Piper voices of these languages (en+fr: 27, ~2.0 GB)
 #   --bundled-postgres         use the bundled Postgres (default on a new install)
 #   --shared-postgres DIR      use the shared Postgres of standalone-postgresql-container in DIR
 #   --offline [DIR]            install from an offline bundle (default DIR: ./offline)

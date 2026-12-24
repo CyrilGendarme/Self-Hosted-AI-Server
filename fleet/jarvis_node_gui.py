@@ -1306,12 +1306,34 @@ class Controller:
         return {line.split()[0] for line in lock.read_text(encoding="utf-8").splitlines()
                 if line.strip() and not line.lstrip().startswith("#")}
 
+    def weak_voices(self) -> set[str]:
+        """requirements/piper-voices-weak.txt: the voices not proposed though Piper calls them medium or high."""
+        path = self.repository() / "requirements" / "piper-voices-weak.txt"
+        if not path.is_file():  # an older clone: this window's own list
+            path = ROOT / "requirements" / "piper-voices-weak.txt"
+        if not path.is_file():
+            return set()
+        return {line.split()[0] for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.lstrip().startswith("#")}
+
+    @staticmethod
+    def proposed_voices(catalog: list[dict]) -> list[dict]:
+        """The voices to propose for download: neither installed nor weak. A language with nothing but weak
+        voices keeps its best one."""
+        good = {v["language"] for v in catalog if not v["weak"]}
+        best = {}
+        for v in catalog:  # best quality first
+            if v["language"] not in good:
+                best.setdefault(v["language"], v["name"])
+        return [v for v in catalog if not v["installed"] and (not v["weak"] or best.get(v["language"]) == v["name"])]
+
     def voice_catalog(self) -> list[dict]:
         """Every Piper voice (voices.json), else the pinned ones, plus those installed here:
-        {name, language (fr_FR), language_name (French (France)), quality, size, installed, pinned};
+        {name, language (fr_FR), language_name (French (France)), quality, size, installed, pinned,
+        weak (low quality, or in weak_voices: proposed_voices leaves it out)};
         French first, then US and UK English, then the other languages by name, best quality first."""
         installed = set(self.voices())
-        pinned = self.pinned_voices()
+        pinned, weak = self.pinned_voices(), self.weak_voices()
         index = self.voices_index() or {}
         out = []
         for name in set(index) | pinned | installed:
@@ -1332,6 +1354,7 @@ class Controller:
                     pass
             out.append({"name": name, "language": language, "language_name": label, "quality": quality,
                         "size": size, "installed": name in installed, "pinned": name in pinned,
+                        "weak": quality in ("low", "x_low") or name in weak,
                         "speakers": dict(sorted(speakers.items(), key=lambda kv: kv[1])) if len(speakers) > 1 else {}})
         names = {v["language"]: v["language_name"] for v in out if v["language_name"] != v["language"]}
         for v in out:  # a voice missing from the index: its language's name from another voice
@@ -2385,8 +2408,9 @@ class App:
         self.voice_search.trace_add("write", lambda *_: self.show_voices())
         ttk.Entry(options, textvariable=self.voice_search, width=10).pack(side="left")
         self.voice_name = self.by_name(options, self.download_voice, width=16)
-        self.hint(parts["box"], "Every voice here is offered. Click \U0001F50A to hear a sample. Level follows "
-                                "Piper's quality: x_low and low weak, medium medium, high strong.")
+        self.hint(parts["box"], "Every voice on this machine is offered. Click \U0001F50A to hear a sample. "
+                                "'Install more' leaves out the voices known as weak or experimental: they still "
+                                "download by name.")
         self.voice_rows = []
 
     def build_stt(self):
@@ -2855,7 +2879,7 @@ class App:
                 if comfy else "ComfyUI is not installed on this machine.")
         self.show_clone_voices(clones)
         self.voice_rows = voices
-        languages = self.c.voice_languages([v for v in voices if not v["installed"]])
+        languages = self.c.voice_languages(self.c.proposed_voices(voices))
         current = self.voice_language_codes.get(self.voice_language.get(), "fr_FR")
         self.voice_language_codes = {f"All languages ({len(languages)})": ""}
         for code, label, count in languages:
@@ -2898,7 +2922,7 @@ class App:
                                     style="TLabel")
         language = self.voice_language_codes.get(self.voice_language.get(), "")
         search = self.voice_search.get().strip().casefold()
-        more = [v for v in self.voice_rows if not v["installed"] and language in ("", v["language"])
+        more = [v for v in self.c.proposed_voices(self.voice_rows) if language in ("", v["language"])
                 and (not search or search in v["name"].casefold() or search in v["language_name"].casefold())]
 
         def row(v):

@@ -118,7 +118,9 @@ French, Spanish, Italian, Portuguese (Brazil), Hindi; plus the installed Piper v
 language and no voice, that language's default voice speaks; the search box narrows long lists.
 Each speaker of a multi-speaker Piper model is a voice of its own, `<model>#<speaker>`
 (e.g. `en_GB-vctk-medium#p225`, `fr_FR-mls-medium#1840`). Every English and French Piper voice is
-pinned in `requirements/piper-voices.lock` (36 models, best quality of each, about 2.6 GB):
+pinned in `requirements/piper-voices.lock` (36 models, best quality of each). The weak ones (low,
+x_low, and those of `requirements/piper-voices-weak.txt`, with the reason) are not proposed, but
+install by name; this downloads the 27 others, about 2.0 GB:
 `scripts/download-piper-voices.sh en fr` (`.ps1` on Windows), or `install.sh --voice-languages en,fr`
 (`install.ps1 -VoiceLanguages en,fr`). One voice: `scripts/download-piper-voice.sh fr_FR-tom-medium`.
 Other languages: `scripts/pin-piper-voices.sh en fr nl` rewrites the lock first.

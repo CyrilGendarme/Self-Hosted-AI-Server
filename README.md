@@ -37,7 +37,7 @@ Common options (Windows: `-ModelTier`, `-Gpu`, ...; full list: `./install.sh --h
 | `--storyboard` | storyboards (Qwen-Image, 17.3 GB download) |
 | `--music` | music: background tracks and songs (ACE-Step 1.5, 10.0 GB download) |
 | `--video-wan` | video from text, or a profile's character animated (Wan 2.2 5B, 18.1 GB download; a 2 s clip takes about 5 min on an Intel Arc 140T iGPU, with 20 GB of free RAM) |
-| `--voice-languages en,fr` | every English and French Piper voice (about 2.6 GB) |
+| `--voice-languages en,fr` | the good English and French Piper voices (27, about 2.0 GB) |
 | `--no-comfyui` | no images, video or music |
 
 ## 3. Requirements per model
@@ -64,7 +64,7 @@ sizes) and Whisper `large-v3` (estimate).
 | Speech to text | Whisper `small` | default | low | low | low | 0.5 GB |
 | Speech to text | Whisper `large-v3` | first use, or `scripts/download-whisper-model.sh large-v3` | high | medium | low | about 3 GB (estimate) |
 | Text to speech | Piper, one voice | default (`en_US-lessac-medium`) | low | low | low | about 60 MB |
-| Text to speech | Piper, every English and French voice | `--voice-languages en,fr` | low | low | low | 2.6 GB |
+| Text to speech | Piper, the good English and French voices | `--voice-languages en,fr` | low | low | low | 2.0 GB |
 | Text to speech | Kokoro (45 voices) | on first use | low | low | low | 0.3 GB |
 
 **Writing in French and English.** The Gemma 4 tiers write noticeably more natural French than

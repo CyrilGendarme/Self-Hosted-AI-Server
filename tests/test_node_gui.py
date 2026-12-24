@@ -278,6 +278,33 @@ def test_voice_catalog_from_index(voices):
     assert next(v for v in catalog if v["name"] == "fr_FR-gilles-low")["language_name"] == "French (France)"
 
 
+def test_weak_voices_are_not_proposed(gui, voices):
+    """Low quality ones and those of piper-voices-weak.txt: left out, but for a language's only ones."""
+    (gui.ROOT / "requirements" / "piper-voices-weak.txt").write_text("# voice  why\nfr_FR-mls-medium  noisy\n")
+    index = {v["key"]: v for v in (
+        fake_voice("fr_FR-mls-medium", "French", "France"),
+        fake_voice("fr_FR-tom-medium", "French", "France"),
+        fake_voice("kk_KZ-iseke-x_low", "Kazakh", "Kazakhstan"),
+        fake_voice("kk_KZ-raya-low", "Kazakh", "Kazakhstan"))}
+    (voices.state_dir / "voices.json").write_text(json.dumps(index), encoding="utf-8")
+    (voices.voices_dir() / "fr_FR-gilles-low.onnx").write_bytes(b"")
+    catalog = voices.voice_catalog()
+    assert {v["name"] for v in catalog if v["weak"]} == {
+        "fr_FR-mls-medium", "fr_FR-gilles-low", "fr_FR-mls_1840-x_low", "en_US-amy-low",
+        "kk_KZ-iseke-x_low", "kk_KZ-raya-low"}
+    assert next(v for v in catalog if v["name"] == "fr_FR-gilles-low")["installed"]  # weak, still listed as here
+    assert [v["name"] for v in voices.proposed_voices(catalog)] == [
+        "fr_FR-tom-medium", "en_US-lessac-high", "en_GB-alan-medium", "de_DE-thorsten-high", "kk_KZ-raya-low"]
+
+
+def test_every_language_keeps_a_voice(gui):
+    """The list shipped with the repository: names of the pinned voices, or of other languages."""
+    names = [line.split()[0] for line in (ROOT / "requirements" / "piper-voices-weak.txt").read_text().splitlines()
+             if line.strip() and not line.startswith("#")]
+    assert len(names) == len(set(names)) and all(gui.VOICE_NAME.match(n) for n in names)
+    assert not {"en_US-lessac-medium", "en_US-lessac-high", "fr_FR-siwis-medium", "fr_FR-tom-medium"} & set(names)
+
+
 def test_voice_sample_urls(voices):
     urls = voices.voice_sample_urls("pt_PT-tug\u00e3o-medium")
     assert urls == [
