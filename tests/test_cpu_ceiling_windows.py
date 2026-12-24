@@ -33,7 +33,7 @@ def cpu_seconds(pid: int) -> float:
     return sum((t.dwHighDateTime << 32 | t.dwLowDateTime) / 1e7 for t in times[2:])   # kernel + user
 
 
-def test_the_job_holds_its_cap_and_its_processes(node, tmp_path):
+def test_the_job_holds_its_cap(node):
     from ctypes import wintypes
     job = node.windows_job(10)
 
@@ -47,30 +47,34 @@ def test_the_job_holds_its_cap_and_its_processes(node, tmp_path):
     assert k.QueryInformationJobObject(job, 15, ctypes.byref(rate), ctypes.sizeof(rate), None)
     assert rate.CpuRate == 1000 and rate.ControlFlags & 0x5 == 0x5     # 10.00 %, enabled, hard cap
 
-    node._CPU_JOB = job   # as the agent once it is in the job: what it starts stays in it
-    pid = None
+    spin = subprocess.Popen([sys.executable, "-c", "while True: pass"])
     try:
-        pid = node.start_detached([sys.executable, "-c", "while True: pass"], tmp_path / "spin.log")
-        inside = wintypes.BOOL()
-        k.OpenProcess.restype = wintypes.HANDLE
-        handle = k.OpenProcess(0x1000, False, pid)
-        k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
-        assert k.IsProcessInJob(handle, job, ctypes.byref(inside)) and inside.value
-        k.CloseHandle(wintypes.HANDLE(handle))
-        start = cpu_seconds(pid)
+        assert node.windows_into_job(job, spin.pid)
+        start = cpu_seconds(spin.pid)
         time.sleep(4)
-        used = cpu_seconds(pid) - start
+        used = cpu_seconds(spin.pid) - start
         cores = os.cpu_count() or 1
         # uncapped, a busy loop uses one whole core (4 s); capped, at most 10 % of the machine
         assert used < min(4 * 0.75, 4 * cores * 0.10 * 1.5), f"{used:.2f} s of CPU in 4 s on {cores} cores"
     finally:
-        node._CPU_JOB = None
-        if pid:
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        spin.kill()
 
 
-def test_the_agent_puts_itself_in_the_job(node, monkeypatch):
+def test_the_agent_puts_itself_in_the_job(node, monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_CPU_PERCENT", "150")   # asked too much: 90 all the same
     got = node.apply_cpu_ceiling(None)
     assert got["hard"] and got["percent"] == 90 and "Windows job" in got["how"]
     assert node._CPU_JOB is not None
+    # the agent is in the job now: what it starts stays in it (no breakaway), as its workers do
+    from ctypes import wintypes
+    pid = node.start_detached([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path / "w.log")
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        handle = k.OpenProcess(0x1000, False, pid)
+        inside = wintypes.BOOL()
+        assert k.IsProcessInJob(handle, node._CPU_JOB, ctypes.byref(inside)) and inside.value
+        k.CloseHandle(wintypes.HANDLE(handle))
+    finally:
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)

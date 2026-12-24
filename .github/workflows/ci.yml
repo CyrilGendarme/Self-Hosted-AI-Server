@@ -21,7 +21,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install pytest && pytest -q --noconftest -p no:cacheprovider tests/test_cpu_ceiling_windows.py
+      - name: CPU ceiling tests (a failure's last lines become an annotation, readable without a login)
+        run: |
+          pip install pytest
+          pytest -q --noconftest -p no:cacheprovider tests/test_cpu_ceiling_windows.py *> out.txt
+          $code = $LASTEXITCODE
+          Get-Content out.txt
+          if ($code) { echo "::error title=windows-node::$((Get-Content out.txt -Tail 25) -join '%0A')"; exit 1 }
 
   lint:
     runs-on: ubuntu-latest
