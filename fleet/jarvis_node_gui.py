@@ -920,6 +920,72 @@ class Controller:
     def connect_command(self) -> list:
         return self.platform_script("start")
 
+    # -- Limits of what the node runs (the Overview's Limits, jarvis_node_cli.py limits)
+
+    def machine(self) -> dict:
+        """This machine's cores, RAM and GPUs (cached a minute: nvidia-smi, ComfyUI)."""
+        cached = getattr(self, "_machine", None)
+        if cached and time.time() - cached[0] < 60:
+            return cached[1]
+        try:
+            url = self.config().comfyui_url
+        except Exception:
+            url = None
+        found = jn.machine(url)
+        self._machine = (time.time(), found)
+        return found
+
+    def limits(self) -> dict:
+        """{cpu_cores, memory_gb, gpu_memory_gb}: None = no limit of that kind (cores: 90 % of them)."""
+        node = self.raw_config().get("node") or {}
+        return {k: node.get(k) for k in ("cpu_cores", "memory_gb", "gpu_memory_gb", "rest_between_jobs_s")}
+
+    def set_rest(self, minutes) -> None:
+        """A rest after each job before the next, in minutes (None or 0: none); for a VPS, not a laptop."""
+        if minutes is not None and not 0 <= float(minutes) <= 120:
+            raise ValueError("Rest between jobs: 0 to 120 minutes")
+        raw = self.raw_config()
+        node = raw.setdefault("node", {})
+        if minutes:
+            node["rest_between_jobs_s"] = round(float(minutes) * 60)
+        else:
+            node.pop("rest_between_jobs_s", None)
+        self.save_raw_config(raw)
+
+    def set_limits(self, cpu_cores=None, memory_gb=None, gpu_memory_gb=None) -> list:
+        """Writes the limits (None: none of that kind; gpu_memory_gb 0: no GPU) and returns what is left to
+        apply by limits_command (slice, ComfyUI, Ollama); the agent applies the rest when it reloads."""
+        found = self.machine()
+        memory_total = found["memory"] / 1024 ** 3
+        gpu_total = max((g["memory"] for g in found["gpus"]), default=0) / 1024 ** 3
+        if cpu_cores is not None and not 0.1 <= float(cpu_cores) <= found["max_cores"]:
+            raise ValueError(f"CPU cores: between 0.1 and {found['max_cores']:g} (90 % of the "
+                             f"{found['cores']} cores of this machine)")
+        if memory_gb is not None and (float(memory_gb) < 0.5 or (memory_total and float(memory_gb) > memory_total)):
+            raise ValueError(f"RAM: between 0.5 and {memory_total:.1f} GB (this machine's RAM)")
+        if gpu_memory_gb is not None and (float(gpu_memory_gb) < 0 or (
+                gpu_total and float(gpu_memory_gb) > gpu_total)):
+            raise ValueError(f"GPU memory: between 0 (no GPU) and {gpu_total:.1f} GB")
+        raw = self.raw_config()
+        node = raw.setdefault("node", {})
+        before = self.limits()
+        for key, value in (("cpu_cores", cpu_cores), ("memory_gb", memory_gb), ("gpu_memory_gb", gpu_memory_gb)):
+            if value is None:
+                node.pop(key, None)
+            else:
+                node[key] = round(float(value), 1)
+        self.save_raw_config(raw)
+        after = self.limits()
+        pending = []
+        if jn.jarvis_slice() and (before["cpu_cores"], before["memory_gb"]) != (after["cpu_cores"], after["memory_gb"]):
+            pending.append("jarvis.slice")
+        if before["gpu_memory_gb"] != after["gpu_memory_gb"]:
+            pending.append("ComfyUI and Ollama")
+        return pending
+
+    def limits_command(self) -> list:
+        return self.agent_command("limits", "-c", str(self.config_path()))
+
     def drain_command(self, cancel: bool = False) -> list:
         """Leave once the running jobs are done (no new job meanwhile), or take jobs again (cancel)."""
         return self.agent_command("drain", "-c", str(self.config_path()), *(["--cancel"] if cancel else []))
@@ -1846,6 +1912,7 @@ class App:
             detail.pack(anchor="w", pady=(2, 0))
             self.overview_cards[cap] = (state, detail)
 
+        self.build_limits(page)
         bottom = ttk.Frame(page)
         bottom.pack(fill="both", expand=True)
         box = self.section(bottom, "Connection", side="left", padx=(0, 14))
@@ -1870,6 +1937,107 @@ class App:
         self.hint(actions, "Off: after a restart this server stays stopped until Connect.", wrap=230)
         ttk.Button(actions, text="Check tunnel, hub and engines", command=self.check).pack(fill="x", pady=6)
         ttk.Button(actions, text="Open the log", command=self.go("log")).pack(fill="x")
+
+    GPU_CHOICES = ("Whole GPU", "No GPU", "At most")
+
+    def build_limits(self, page):
+        """CPU cores, RAM and GPU memory for everything this server runs, each beside what the machine has."""
+        ttk, tk = self.ttk, self.tk
+        box = self.section(page, "Limits", action=("Save limits", self.save_limits))
+        self.limit_vars = {"cpu": tk.StringVar(), "ram": tk.StringVar(), "gpu_mode": tk.StringVar(value="Whole GPU"),
+                           "gpu": tk.StringVar()}
+        self.limit_info = {}
+        self.limit_vars["rest"] = tk.StringVar()
+        rows = (("cpu", "CPU cores"), ("ram", "RAM (GB)"), ("gpu", "GPU memory (GB)"),
+                ("rest", "Rest between jobs (min)"))
+        for i, (key, label) in enumerate(rows):
+            ttk.Label(box, text=label, style="Key.TLabel").grid(row=i, column=0, sticky="w", pady=2)
+            cell = ttk.Frame(box)
+            cell.grid(row=i, column=1, sticky="w", padx=(14, 10), pady=2)
+            if key == "gpu":
+                mode = ttk.Combobox(cell, textvariable=self.limit_vars["gpu_mode"], values=self.GPU_CHOICES,
+                                    state="readonly", width=11)
+                mode.pack(side="left", padx=(0, 6))
+                mode.bind("<<ComboboxSelected>>", lambda _e: self.gpu_mode_changed())
+            spin = ttk.Spinbox(cell, textvariable=self.limit_vars[key], width=7, from_=0, to=1024,
+                               increment=0.5 if key == "cpu" else 1)
+            spin.pack(side="left")
+            if key == "gpu":
+                self.gpu_spin = spin
+            info = ttk.Label(box, text="\u2026", style="Hint.TLabel", wraplength=380, justify="left")
+            info.grid(row=i, column=2, sticky="w", pady=2)
+            self.limit_info[key] = info
+        box.columnconfigure(2, weight=1)
+        self.root.after_idle(self.load_limits)   # once the whole window is built (its buttons too)
+
+    def gpu_mode_changed(self):
+        limited = self.limit_vars["gpu_mode"].get() == "At most"
+        self.gpu_spin.state(["!disabled"] if limited else ["disabled"])
+        if not limited:
+            self.limit_vars["gpu"].set("")
+
+    def load_limits(self):
+        """The saved limits in the fields; what the machine has beside them (found in the background)."""
+        try:
+            limits = self.c.limits()
+        except Exception:
+            limits = {}
+        for key, field in (("cpu", "cpu_cores"), ("ram", "memory_gb")):
+            self.limit_vars[key].set("" if limits.get(field) is None else f"{limits[field]:g}")
+        gpu = limits.get("gpu_memory_gb")
+        self.limit_vars["gpu_mode"].set("Whole GPU" if gpu is None else "No GPU" if gpu == 0 else "At most")
+        self.limit_vars["gpu"].set(f"{gpu:g}" if gpu else "")
+        self.gpu_mode_changed()
+        rest = limits.get("rest_between_jobs_s")
+        self.limit_vars["rest"].set(f"{rest / 60:g}" if rest else "")
+        self.limit_info["rest"].config(text="A pause after each job, so the CPU is not busy for hours: for a VPS "
+                                            "(its host may slow it down otherwise), not a laptop. Empty: none.")
+        self.background("machine", self.c.machine, self.show_machine)
+
+    def show_machine(self, found):
+        if isinstance(found, Exception):
+            for key, info in self.limit_info.items():
+                if key != "rest":
+                    info.config(text=f"(this machine could not be read: {found})")
+            return
+        self.limit_info["cpu"].config(
+            text=f"This machine: {found['cores']} cores ({found['physical_cores']} physical). At most "
+                 f"{found['max_cores']:g} (90 %); empty: {found['max_cores']:g}.")
+        ram = found["memory"] / 1024 ** 3
+        self.limit_info["ram"].config(text=(f"This machine: {ram:.1f} GB. " if ram else "") + "Empty: no limit.")
+        if found["gpus"]:
+            names = "; ".join(g["name"] + (f", {g['memory'] / 1024 ** 3:.0f} GB" if g["memory"] else "")
+                              + (" shared with the RAM" if g.get("shared") else "") for g in found["gpus"])
+            text = f"This machine: {names}. No GPU: chat and speech on the CPU, no images, video or music on the GPU."
+        else:
+            text = "No GPU found on this machine: everything runs on the CPU."
+        self.limit_info["gpu"].config(text=text)
+
+    def save_limits(self):
+        def number(key, label):
+            text = self.limit_vars[key].get().strip().replace(",", ".")
+            if not text:
+                return None
+            try:
+                return float(text)
+            except ValueError:
+                raise ValueError(f"{label}: a number, or empty for no limit") from None
+
+        try:
+            mode = self.limit_vars["gpu_mode"].get()
+            gpu = None if mode == "Whole GPU" else 0.0 if mode == "No GPU" else number("gpu", "GPU memory")
+            if mode == "At most" and gpu is None:
+                raise ValueError("GPU memory: how many GB, or Whole GPU")
+            pending = self.c.set_limits(number("cpu", "CPU cores"), number("ram", "RAM"), gpu)
+            self.c.set_rest(number("rest", "Rest between jobs"))
+        except (ValueError, OSError) as e:
+            self.say(f"Limits not saved: {e}")
+            return
+        if pending:
+            self.say(f"Limits saved; applying them to {', '.join(pending)} (may ask for your password)")
+            self.run_command("limits", self.c.limits_command(), title="Applying the limits")
+        else:
+            self.say("Limits saved: the agent applies them within a minute (its workers once their jobs end)")
 
     def show_offered_voices(self, offers: list) -> str:
         """The Text to speech card: what it offers, grouped by Piper voice (en_GB-vctk-medium#p239: a speaker

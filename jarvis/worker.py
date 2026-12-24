@@ -573,6 +573,16 @@ def run_job(self, job_id: str, token: str | None = None, grants: dict | None = N
                 unmark_busy(settings.node_name, job_id)
             except Exception:
                 pass
+        rest_after_job()
+
+
+def rest_after_job() -> None:
+    """A fleet server set to rest between jobs: the result is saved, the next job waits (this task is not
+    over, and the worker reserves nothing more: acks late, prefetch 1)."""
+    rest = settings.rest_after_job_s
+    if rest > 0 and settings.fleet and not settings.celery_eager:
+        log.info("Resting %.0f s before the next job (rest_between_jobs_s)", rest)
+        time.sleep(rest)
 
 
 def _run(ctx: JobContext, job: Job) -> str:

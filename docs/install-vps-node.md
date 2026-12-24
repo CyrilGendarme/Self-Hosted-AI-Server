@@ -77,6 +77,17 @@ Best first:
 Then retry the task in Makero. To see how long each request took:
 `grep "succeeded in" ~/.jarvis-node/logs/llm.log | tail` (`'failed'` at the end: it hit the limit).
 
+## Not busy for hours (shared VPS)
+
+Hostinger slows a VPS down for a while when its CPU stays busy for hours, even below 100 %
+(hostinger.com support page on VPS CPU limits, updated 10 Dec 2026). A rest after each job breaks long busy stretches:
+
+```bash
+python3 fleet/jarvis_node_cli.py limits --rest 3    # 3 minutes after each job; --rest 0: none (laptops)
+```
+
+The running job finishes first; a task of many sections then takes longer (3 minutes more per section).
+
 ## Node installed before Python 3.12 ("build failed ... annotated-doc")
 
 ```bash

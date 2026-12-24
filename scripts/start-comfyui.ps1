@@ -11,6 +11,8 @@ $gpu = (Get-Content "$dir\.jarvis-gpu" -ErrorAction SilentlyContinue)
 $flags = @("--listen", "127.0.0.1", "--port", "8188")
 if ($gpu -eq "cpu") { $flags += "--cpu" }
 if ($gpu -eq "directml") { $flags += "--directml" }
+# The fleet node's GPU limit (fleet\jarvis_node.py limits): --reserve-vram N or --cpu
+if (Test-Path "$dir\.jarvis-flags") { $flags += (Get-Content "$dir\.jarvis-flags" -Raw).Trim() -split "\s+" }
 # Intel XPU: buffers over 4 GB (video VAE decode); without it the decode runs out of memory
 if ($gpu -eq "intel") { $env:UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS = "1" }
 Push-Location $dir

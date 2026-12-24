@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     ollama_num_thread: int | None = None
     # The most threads a request may ask for (fleet nodes set it from their CPU ceiling, 90 % at most)
     ollama_max_thread: int | None = None
+    # Layers Ollama puts on the GPU when a request does not say: 0 = CPU only (a node whose GPU is off)
+    ollama_num_gpu: int | None = None
+    # A fleet worker rests this long after each job before it takes the next (its result is already saved):
+    # no CPU at 100 % for hours on a shared VPS. Set per server ([node] rest_between_jobs_s); 0: none.
+    rest_after_job_s: float = 0.0
 
     comfyui_url: str = "http://host.docker.internal:8188"
     comfyui_timeout: float = 1800.0

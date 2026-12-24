@@ -898,11 +898,14 @@ def test_linux_agent_puts_itself_under_the_ceiling(node, agent, monkeypatch):
     monkeypatch.delenv("JARVIS_CPU_SCOPE", raising=False)
     monkeypatch.delenv("JARVIS_CPU_PERCENT", raising=False)
     monkeypatch.setattr(node.os, "nice", lambda n: 0)
+    monkeypatch.setattr(node, "own_cgroup_memory", lambda: None)
+    monkeypatch.setattr(node, "in_jarvis_slice", lambda: True)
 
     monkeypatch.setattr(node, "own_cgroup_percent", lambda: 25)        # jarvis.slice at 25 %: kept
     got = agent.real_apply_cpu_ceiling(agent.config)
     assert got["hard"] and got["percent"] == 25 and got["threads"] == 1
 
+    monkeypatch.setattr(node, "in_jarvis_slice", lambda: False)
     monkeypatch.setattr(node, "own_cgroup_percent", lambda: None)      # nothing: into a systemd scope
     monkeypatch.setattr(node, "user_systemd_env", lambda: {"PATH": "/usr/bin"})
     monkeypatch.setattr(node, "run", lambda args, timeout=None, **kw: subprocess.CompletedProcess(args, 0, "", ""))
@@ -916,9 +919,9 @@ def test_linux_agent_puts_itself_under_the_ceiling(node, agent, monkeypatch):
     with pytest.raises(SystemExit):
         agent.real_apply_cpu_ceiling(agent.config)
     (args, env), = execs
-    assert args[:2] == ["systemd-run", "--user"] and "CPUQuota=360%" in args and env["JARVIS_CPU_SCOPE"] == "1"
+    assert args[:2] == ["systemd-run", "--user"] and "CPUQuota=360%" in args and env["JARVIS_CPU_SCOPE"] == "90:None"
 
-    monkeypatch.setenv("JARVIS_CPU_SCOPE", "1")                         # re-run, but no quota there
+    monkeypatch.setenv("JARVIS_CPU_SCOPE", "90:None")                   # re-run, but no quota there
     got = agent.real_apply_cpu_ceiling(agent.config)
     assert not got["hard"] and got["how"].startswith("soft") and got["threads"] == 3
 
@@ -973,3 +976,89 @@ def test_jobs_name_the_hub_defaults(client, auth, fleet_on, monkeypatch):
 def test_default_templates_told(client, auth):
     listed = client.get("/api/v1/workflows", headers=auth).json()
     assert {n for n, t in listed.items() if t["kind"] == "image_generate" and t["default"]} == {"txt2img_sd15"}
+
+
+def test_worker_rests_after_each_job_when_set(client, monkeypatch):
+    from jarvis import worker
+
+    slept = []
+    monkeypatch.setattr(worker.time, "sleep", slept.append)
+    monkeypatch.setitem(worker.HANDLERS, JobKind.audio_synthesize, lambda ctx, p: {"ok": True})
+    monkeypatch.setattr(get_settings(), "fleet", True)
+    monkeypatch.setattr(get_settings(), "celery_eager", False)
+    monkeypatch.setattr(get_settings(), "rest_after_job_s", 180.0)
+    job_id, token = make_job()
+    assert worker.run_job.run(job_id, token) == "succeeded"
+    assert slept == [180.0] and load(job_id).status == JobStatus.succeeded   # saved before the rest
+
+    monkeypatch.setattr(get_settings(), "rest_after_job_s", 0.0)              # a laptop: none
+    job_id, token = make_job()
+    assert worker.run_job.run(job_id, token) == "succeeded" and slept == [180.0]
+
+
+def limits_config(node, tmp_path, extra):
+    path = tmp_path / "limits.toml"
+    path.write_text(f'[node]\nname = "v"\nmode = "process"\nstate_dir = "{tmp_path.as_posix()}"\n'
+                    f'repository = "{ROOT.as_posix()}"\n{extra}\n[capabilities]\nstt = 1\n')
+    return node.Config(path)
+
+
+def test_node_limits_from_the_config(node, tmp_path, monkeypatch):
+    monkeypatch.delenv("JARVIS_CPU_PERCENT", raising=False)
+    monkeypatch.setattr(node.os, "cpu_count", lambda: 4)
+    config = limits_config(node, tmp_path, "cpu_cores = 1\nmemory_gb = 6\ngpu_memory_gb = 0\nrest_between_jobs_s = 180")
+    assert node.cpu_percent(config) == 25 and config.rest_between_jobs_s == 180
+    assert node.node_limits(config) == {"percent": 25, "memory": 6 * 1024 ** 3, "gpu_memory": 0}
+    assert node.cpu_percent(limits_config(node, tmp_path, "cpu_cores = 4")) == 90    # never above 90 %
+    plain = limits_config(node, tmp_path, "")
+    assert node.node_limits(plain) == {"percent": 90, "memory": None, "gpu_memory": None}
+    assert plain.rest_between_jobs_s == 0
+    for bad in ("cpu_cores = 0", 'memory_gb = "lots"', "gpu_memory_gb = -1", "rest_between_jobs_s = -5"):
+        with pytest.raises(ValueError):
+            limits_config(node, tmp_path, bad)
+    args = node.scope_command(25, ["x"], 6 * 1024 ** 3)
+    assert "CPUQuota=100%" in args and f"MemoryMax={6 * 1024 ** 3}" in args and args[-1] == "x"
+    assert not any(a.startswith("MemoryMax") for a in node.scope_command(25, ["x"]))
+
+
+def test_workers_get_the_limits_and_the_rest(agent, node, tmp_path):
+    agent.cpu = {"percent": 90, "cores": 4, "threads": 3, "hard": True, "how": "test"}
+    env = agent.worker_env_base()
+    assert "JARVIS_REST_AFTER_JOB_S" not in env and "JARVIS_OLLAMA_NUM_GPU" not in env
+    before = agent.compute_env_hash()
+    agent.config.rest_between_jobs_s = 180.0
+    agent.config.gpu_memory_gb = 0.0
+    env = agent.worker_env_base()
+    assert env["JARVIS_REST_AFTER_JOB_S"] == "180"
+    assert env["JARVIS_OLLAMA_NUM_GPU"] == "0" and env["JARVIS_WHISPER_DEVICE"] == "cpu"
+    assert agent.compute_env_hash() != before       # running workers restart into them
+
+
+def test_new_limits_move_the_agent_to_a_new_scope(node, agent, monkeypatch):
+    if node.WINDOWS:
+        pytest.skip("Linux")
+    monkeypatch.setattr(node.sys, "platform", "linux")
+    monkeypatch.setattr(node.os, "cpu_count", lambda: 4)
+    monkeypatch.delenv("JARVIS_CPU_PERCENT", raising=False)
+    monkeypatch.setattr(node.os, "nice", lambda n: 0)
+    monkeypatch.setattr(node, "in_jarvis_slice", lambda: False)
+    monkeypatch.setattr(node, "own_cgroup_percent", lambda: 90)
+    monkeypatch.setattr(node, "own_cgroup_memory", lambda: None)
+    monkeypatch.setenv("JARVIS_CPU_SCOPE", "90:None")
+    got = agent.real_apply_cpu_ceiling(agent.config)                    # its scope already: kept
+    assert got["hard"] and got["how"] == "systemd scope"
+
+    agent.config.memory_gb = 6.0                                        # a RAM limit now: a new scope
+    monkeypatch.setattr(node, "user_systemd_env", lambda: {"PATH": "/usr/bin"})
+    monkeypatch.setattr(node, "run", lambda args, timeout=None, **kw: subprocess.CompletedProcess(args, 0, "", ""))
+    execs = []
+
+    def execvpe(file, args, env):
+        execs.append((args, env))
+        raise SystemExit
+
+    monkeypatch.setattr(node.os, "execvpe", execvpe)
+    with pytest.raises(SystemExit):
+        agent.real_apply_cpu_ceiling(agent.config)
+    (args, env), = execs
+    assert f"MemoryMax={6 * 1024 ** 3}" in args and env["JARVIS_CPU_SCOPE"] == f"90:{6 * 1024 ** 3}"

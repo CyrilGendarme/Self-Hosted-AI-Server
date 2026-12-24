@@ -70,6 +70,9 @@ class OllamaClient:
             options = {**(options or {}), "num_thread": threads}
         if most and int((options or {}).get("num_thread") or 0) > most:
             options = {**options, "num_thread": most}
+        gpu = get_settings().ollama_num_gpu
+        if gpu == 0 or (gpu is not None and "num_gpu" not in (options or {})):   # GPU off: never on it
+            options = {**(options or {}), "num_gpu": gpu}
         if options:
             payload["options"] = options
         send_think = think

@@ -37,6 +37,8 @@
 #                                     limit); drain --cancel: takes jobs again; start: joins again after
 #   scripts/fleet-worker.sh start     joins again
 #   scripts/fleet-worker.sh leave     stops it for good: not started at boot (engines and models stay)
+#   scripts/fleet-worker.sh limits    applies the limits set in the window (cores, RAM, GPU memory) to
+#                                     jarvis.slice, ComfyUI and Ollama (sudo for the slice and Ollama)
 #   scripts/fleet-worker.sh limit-cpu everything this server runs for the hub (agent, workers, ComfyUI,
 #                                     Ollama) inside one CPU ceiling, JARVIS_CPU_PERCENT (90) % of the
 #                                     cores: Linux with systemd, once, with sudo
@@ -344,6 +346,7 @@ case "${1:-}" in
   drain) shift; python3 "$AGENT" drain -c "$(config_path)" "$@" ;;
   start) agent_start "$(config_path)" ;;
   limit-cpu) cmd_limit_cpu ;;
+  limits) python3 "$AGENT" limits -c "$(config_path)" ;;
   leave) agent_leave "$(config_path)"
          info "Left the fleet. Engines and models stay; to join again: scripts/fleet-worker.sh start" ;;
   -h|--help|"") usage ;;

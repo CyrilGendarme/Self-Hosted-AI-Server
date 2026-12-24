@@ -918,3 +918,43 @@ def test_start_with_this_computer_toggle(gui, cli, state, capsys):
     assert run("autostart", "on") == 0 and "Starts with this computer" in capsys.readouterr().out
     assert c.start_with_computer() and not (state / "no-autostart").exists()
     assert c.autostart_off_file().name == gui.jn.autostart_off_file(c.config()).name   # the agent's file
+
+
+FAKE_MACHINE = {"cores": 4, "physical_cores": 4, "max_cores": 3.6, "memory": 16 * 1024 ** 3,
+                "gpus": [{"name": "Test GPU", "memory": 8 * 1024 ** 3, "shared": False}]}
+
+
+def test_limits_checked_against_the_machine(gui, state, monkeypatch):
+    c = gui.Controller(str(state))
+    monkeypatch.setattr(c, "machine", lambda: FAKE_MACHINE)
+    monkeypatch.setattr(gui.jn, "jarvis_slice", lambda: None)
+    assert c.limits() == {"cpu_cores": None, "memory_gb": None, "gpu_memory_gb": None, "rest_between_jobs_s": None}
+    for bad in ((4, None, None), (0, None, None), (None, 32, None), (None, None, 12)):
+        with pytest.raises(ValueError):
+            c.set_limits(*bad)
+    assert c.set_limits(1, 6, 0) == ["ComfyUI and Ollama"]           # the GPU changed: engines to restart
+    assert c.limits()["cpu_cores"] == 1 and c.config().gpu_memory_gb == 0
+    assert c.set_limits(2, 6, 0) == []                                # no slice here, same GPU
+    c.set_rest(3)
+    assert c.limits()["rest_between_jobs_s"] == 180 and c.config().rest_between_jobs_s == 180
+    with pytest.raises(ValueError):
+        c.set_rest(-1)
+    c.set_rest(0)
+    assert c.limits()["rest_between_jobs_s"] is None and c.config().rest_between_jobs_s == 0
+    assert c.set_limits(None, None, None) == ["ComfyUI and Ollama"]
+    assert c.config().cpu_cores is None
+
+
+def test_cli_limits(cli, state, capsys, monkeypatch):
+    monkeypatch.setattr(cli.g.Controller, "machine", lambda self: FAKE_MACHINE)
+    monkeypatch.setattr(cli.g.jn, "jarvis_slice", lambda: None)
+    run = lambda *a: cli.main(["--state-dir", str(state), *a])  # noqa: E731
+    assert run("limits", "--cores", "1", "--ram", "6", "--rest", "3") == 0
+    out = capsys.readouterr().out
+    assert "Rest between jobs: 3 min" in out and "6 GB" in out
+    assert run("limits", "--cores", "9") == 1 and "CPU cores" in capsys.readouterr().err
+    assert run("limits", "--json") == 0
+    dumped = json.loads(capsys.readouterr().out)
+    assert dumped["limits"]["cpu_cores"] == 1 and dumped["limits"]["rest_between_jobs_s"] == 180
+    assert run("limits", "--rest", "0") == 0
+    assert cli.g.Controller(str(state)).limits()["rest_between_jobs_s"] is None

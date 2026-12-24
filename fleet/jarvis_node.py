@@ -34,6 +34,8 @@ Standard library only (Python >= 3.11 for TOML configurations; JSON ones: 3.10).
               --cancel: takes jobs again (while it waits); --wait: until it has left
   status      this server's state, as published
   check       configuration, tunnel, Redis, hub version, engines, what would be offered
+  limits      applies [node] cpu_cores, memory_gb, gpu_memory_gb where the agent cannot by itself:
+              jarvis.slice (sudo), ComfyUI (--reserve-vram / --cpu, restarted), Ollama (OLLAMA_GPU_OVERHEAD)
   init        a new server: state folder, tunnel key, configuration from an example
   worker-env  (on the hub) the hub's .env reduced to what other servers' workers need
   join-code   (on the hub) a new server's join code: its tunnel key, the hub's host keys, worker env
@@ -260,6 +262,13 @@ class Config:
         self.models_dir = Path(os.path.expanduser(node.get("models_dir") or self.repository / "models"))
         self.check_interval_s = float(node.get("check_interval_s", 10))
         self.cpu_percent = node.get("cpu_percent")   # under 90 to give AI work less; never above 90
+        # Limits of everything the node runs (the window's Limits): cores (never past 90 % of them), RAM in GB,
+        # GPU memory in GB (0: no GPU). Absent: 90 % of the cores, no RAM limit, the whole GPU.
+        self.cpu_cores = check_limit(node, "cpu_cores", 0.1)
+        self.memory_gb = check_limit(node, "memory_gb", 0.5)
+        self.gpu_memory_gb = check_limit(node, "gpu_memory_gb", 0.0)
+        # A rest after each job before the next (a VPS on shared hardware: no CPU at 100 % for hours)
+        self.rest_between_jobs_s = check_limit(node, "rest_between_jobs_s", 0.0) or 0.0
         self.detect_interval_s = float(node.get("detect_interval_s", 60))
         self.idle_stop_s = float(node.get("idle_stop_s", 600))
         self.stop_timeout_s = float(node.get("stop_timeout_s", 1800))
@@ -632,13 +641,26 @@ CPU_CEILING_MAX = 90
 _CPU_JOB = None   # Windows: the job object holding the agent, its workers and its engines
 
 
+def check_limit(node: dict, key: str, least: float):
+    value = node.get(key)
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < least:
+        raise ValueError(f"node.{key}: a number, at least {least:g}")
+    return float(value)
+
+
 def cpu_percent(config=None) -> int:
-    """The share of the whole CPU JARVIS may use: JARVIS_CPU_PERCENT, else [node] cpu_percent, else 90;
-    never above 90 (a lower value is kept: a small server can give it less)."""
-    raw = os.getenv("JARVIS_CPU_PERCENT") or (getattr(config, "cpu_percent", None) if config else None)
+    """The share of the whole CPU JARVIS may use: JARVIS_CPU_PERCENT, else [node] cpu_cores (as a share of
+    the cores), else [node] cpu_percent, else 90; never above 90 (a lower value is kept)."""
+    raw = os.getenv("JARVIS_CPU_PERCENT")
+    cores = getattr(config, "cpu_cores", None) if config else None
+    if not raw and cores:
+        raw = cores * 100 / (os.cpu_count() or 1)
+    raw = raw or (getattr(config, "cpu_percent", None) if config else None)
     try:
         value = int(float(raw)) if raw not in (None, "") else CPU_CEILING_MAX
-    except ValueError:
+    except (TypeError, ValueError):
         value = CPU_CEILING_MAX
     return max(1, min(CPU_CEILING_MAX, value))
 
@@ -673,6 +695,104 @@ def physical_cores() -> int:
     return logical
 
 
+def size_bytes(value) -> int:
+    """4g, 512m, 2048 (bytes) as Docker writes them."""
+    text = str(value).strip().lower()
+    units = {"k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}
+    if text and text[-1] == "b":
+        text = text[:-1]
+    if text and text[-1] in units:
+        return int(float(text[:-1]) * units[text[-1]])
+    return int(float(text or 0))
+
+
+def max_cores() -> float:
+    """The most cores the node may be given: 90 % of them."""
+    return round((os.cpu_count() or 1) * CPU_CEILING_MAX / 100, 1)
+
+
+def memory_total() -> int:
+    """This machine's RAM in bytes (0: unknown)."""
+    try:
+        if sys.platform.startswith("linux"):
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+        if sys.platform == "darwin":
+            return int(run(["sysctl", "-n", "hw.memsize"], 10).stdout.strip())
+        if WINDOWS:
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            status = Status(dwLength=ctypes.sizeof(Status))
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+            return int(status.ullTotalPhys)
+    except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+        pass
+    return 0
+
+
+def gpus(comfyui_url: str | None = None) -> list[dict]:
+    """This machine's GPUs: [{name, memory (bytes, 0: unknown), shared (uses the system RAM)}]. NVIDIA from
+    nvidia-smi; else what ComfyUI reports (Intel, AMD); else the adapters' names (Linux lspci, Windows)."""
+    found = []
+    if shutil.which("nvidia-smi"):
+        try:
+            out = run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], 20).stdout
+            for line in out.splitlines():
+                name, _, mib = line.rpartition(",")
+                if name.strip():
+                    found.append({"name": name.strip(), "memory": int(float(mib)) * 1024 * 1024, "shared": False})
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if found:
+        return found
+    if comfyui_url:
+        try:
+            for device in http_json(f"{comfyui_url}/system_stats", timeout=5).get("devices") or []:
+                if device.get("type") not in (None, "cpu"):
+                    name = re.sub(r"^\w+:\d+\s*", "", str(device.get("name") or "")) or str(device.get("type"))
+                    total = int(device.get("vram_total") or 0)
+                    found.append({"name": name, "memory": total,
+                                  "shared": device.get("type") in ("xpu", "mps") or total >= memory_total() * 0.8})
+        except Exception:
+            pass
+    if found:
+        return found
+    try:
+        if sys.platform.startswith("linux") and shutil.which("lspci"):
+            for line in run(["lspci"], 10).stdout.splitlines():
+                if re.search(r"VGA|3D controller|Display controller", line):
+                    found.append({"name": line.split(": ", 1)[-1], "memory": 0, "shared": False})
+        elif WINDOWS:
+            out = run(["powershell", "-NoProfile", "-Command",
+                       "(Get-CimInstance Win32_VideoController).Name"], 60).stdout
+            found += [{"name": n.strip(), "memory": 0, "shared": False} for n in out.splitlines() if n.strip()]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return found
+
+
+def machine(comfyui_url: str | None = None) -> dict:
+    """What this machine has (the window's Limits show it beside each setting)."""
+    return {"cores": os.cpu_count() or 1, "physical_cores": physical_cores(), "max_cores": max_cores(),
+            "memory": memory_total(), "gpus": gpus(comfyui_url)}
+
+
+def node_limits(config) -> dict:
+    """The limits as applied: CPU share, RAM bytes (None: none), GPU memory bytes (None: all, 0: no GPU)."""
+    memory = getattr(config, "memory_gb", None)
+    gpu = getattr(config, "gpu_memory_gb", None)
+    return {"percent": cpu_percent(config), "memory": int(memory * 1024 ** 3) if memory else None,
+            "gpu_memory": None if gpu is None else int(gpu * 1024 ** 3)}
+
+
 def own_cgroup_percent() -> int | None:
     """Linux cgroup v2: the CPU share this process's group (or a parent of it) is held to."""
     try:
@@ -705,12 +825,38 @@ def user_systemd_env() -> dict | None:
     return env
 
 
-def scope_command(percent: int, argv: list) -> list:
+def scope_command(percent: int, argv: list, memory: int | None = None) -> list:
     quota = percent * (os.cpu_count() or 1)
-    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", f"CPUQuota={quota}%", *argv]
+    limits = ["-p", f"CPUQuota={quota}%"] + (["-p", f"MemoryMax={memory}"] if memory else [])
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", *limits, *argv]
 
 
-def windows_job(percent: int):
+def in_jarvis_slice() -> bool:
+    try:
+        return "/jarvis.slice/" in Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return False
+
+
+def own_cgroup_memory() -> int | None:
+    """Linux cgroup v2: the smallest memory.max of this process's group and its parents (None: none)."""
+    try:
+        group = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1]
+    except (OSError, IndexError):
+        return None
+    found, path = [], Path("/sys/fs/cgroup" + group)
+    while str(path).startswith("/sys/fs/cgroup") and path != Path("/sys/fs/cgroup"):
+        try:
+            value = (path / "memory.max").read_text().strip()
+            if value != "max":
+                found.append(int(value))
+        except (OSError, ValueError):
+            pass
+        path = path.parent
+    return min(found) if found else None
+
+
+def windows_job(percent: int, memory: int | None = None):
     """A named job object with a hard CPU cap (JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP); the same one for
     every agent of this user, so a reloaded agent and its older workers share one ceiling."""
     import ctypes
@@ -729,6 +875,25 @@ def windows_job(percent: int):
     rate = CpuRate(0x1 | 0x4, percent * 100)   # ENABLE | HARD_CAP; in 1/100 % of the whole machine
     if not k.SetInformationJobObject(job, 15, ctypes.byref(rate), ctypes.sizeof(rate)):  # CpuRateControl
         raise OSError(f"CPU rate of the job refused ({ctypes.get_last_error()})")
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    limits = Extended()
+    if memory:   # JOB_OBJECT_LIMIT_JOB_MEMORY: all its processes together
+        limits.BasicLimitInformation.LimitFlags = 0x200
+        limits.JobMemoryLimit = memory
+    if not k.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):  # ExtendedLimit
+        raise OSError(f"memory limit of the job refused ({ctypes.get_last_error()})")
     return job
 
 
@@ -768,33 +933,44 @@ def apply_cpu_ceiling(config) -> dict:
     """Puts this agent (and so every worker and tunnel it starts) under the ceiling, the hardest way this
     system allows; Linux may re-execute it inside a systemd scope (same pid). What it got, for the status."""
     global _CPU_JOB
-    percent = cpu_percent(config)
+    limits = node_limits(config)
+    percent, memory = limits["percent"], limits["memory"]
     info = {"percent": percent, "cores": os.cpu_count() or 1, "threads": cpu_threads(percent),
-            "hard": False, "how": ""}
+            "hard": False, "how": "", "memory": memory, "memory_hard": memory is None}
     if WINDOWS:
         try:
-            job = windows_job(percent)
+            job = windows_job(percent, memory)
             if windows_into_job(job):
                 _CPU_JOB = job
-                info.update(hard=True, how="Windows job object (agent, workers, Ollama and ComfyUI)")
+                info.update(hard=True, memory_hard=True,
+                            how="Windows job object (agent, workers, Ollama and ComfyUI)")
                 return info
             info["how"] = "Windows job refused for this process"
         except OSError as e:
             info["how"] = f"Windows job not available ({e})"
     elif sys.platform.startswith("linux"):
-        held = own_cgroup_percent()
-        if held is not None and held <= percent:
-            where = "jarvis.slice" if "/jarvis.slice/" in Path("/proc/self/cgroup").read_text() else "systemd scope"
-            info.update(percent=held, threads=cpu_threads(held), hard=True, how=where)
+        held, held_memory = own_cgroup_percent(), own_cgroup_memory()
+        in_slice = in_jarvis_slice()
+        memory_ok = memory is None or (held_memory is not None and held_memory <= memory)
+        if in_slice and held is not None and held <= percent:
+            # in the slice, only root changes its quotas: scripts/fleet-worker.sh limits (the window runs it)
+            info.update(percent=held, threads=cpu_threads(held), hard=True, memory_hard=memory_ok,
+                        memory=held_memory if memory_ok and held_memory else memory, how="jarvis.slice")
+            return info
+        if not in_slice and held is not None and abs(held - percent) <= 1 and held_memory == memory:
+            info.update(percent=held, threads=cpu_threads(held), hard=True, memory_hard=True,
+                        how="systemd scope")   # the scope of these very limits
             return info
         env = user_systemd_env()
-        if env is not None and not os.getenv("JARVIS_CPU_SCOPE"):
-            check = run(scope_command(percent, ["true"]), 30, env=env)
+        signature = f"{percent}:{memory}"
+        if env is not None and os.getenv("JARVIS_CPU_SCOPE") != signature:   # new limits: a new scope
+            check = run(scope_command(percent, ["true"], memory), 30, env=env)
             if check.returncode == 0:
-                env["JARVIS_CPU_SCOPE"] = "1"
-                log(f"CPU ceiling: re-running the agent in a systemd scope at {percent} % of the machine")
+                env["JARVIS_CPU_SCOPE"] = signature
+                log(f"CPU ceiling: re-running the agent in a systemd scope at {percent} % of the machine"
+                    + (f", {memory / 1024 ** 3:.1f} GB of RAM" if memory else ""))
                 argv = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
-                os.execvpe("systemd-run", scope_command(percent, argv), env)
+                os.execvpe("systemd-run", scope_command(percent, argv, memory), env)
             info["how"] = f"no user systemd scope ({check.stderr.strip()[-120:]})"
         elif os.getenv("JARVIS_CPU_SCOPE"):
             info["how"] = "systemd scope without a CPU quota (cpu controller not delegated)"
@@ -1326,8 +1502,11 @@ class DockerBackend(Backend):
             args += ["--cgroup-parent", jarvis_slice()]
         elif not unit.spec.get("cpus"):   # no slice: each container under the ceiling by itself
             args += ["--cpus", f"{(os.cpu_count() or 1) * cpu_percent(self.config) / 100:.2f}"]
-        if unit.spec.get("memory"):
+        memory = node_limits(self.config)["memory"]   # each container within the node's RAM limit too
+        if unit.spec.get("memory") and not (memory and size_bytes(unit.spec["memory"]) > memory):
             args += ["--memory", str(unit.spec["memory"])]
+        elif memory:
+            args += ["--memory", str(memory)]
         networks = list(self.config.docker.get("networks") or [])
         if self.host_network():
             args += ["--network", "host"]
@@ -1510,6 +1689,12 @@ class Agent:
                 "JARVIS_OLLAMA_NUM_THREAD": capped("JARVIS_OLLAMA_NUM_THREAD", self.ollama_threads)}
         for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             caps[key] = capped(key, threads)
+        limits = node_limits(self.config)
+        caps["JARVIS_NODE_LIMITS"] = f"{limits['percent']}:{limits['memory']}:{limits['gpu_memory']}"
+        if self.config.rest_between_jobs_s:
+            caps["JARVIS_REST_AFTER_JOB_S"] = f"{self.config.rest_between_jobs_s:g}"
+        if limits["gpu_memory"] == 0:   # GPU off: Ollama's generation and the speech engines on the CPU
+            caps.update(JARVIS_OLLAMA_NUM_GPU="0", JARVIS_WHISPER_DEVICE="cpu", JARVIS_CHATTERBOX_DEVICE="cpu")
         return caps
 
     def jobs_for_engines(self) -> None:
@@ -1563,6 +1748,10 @@ class Agent:
                         lacking = {t: lacking.get(t, ["no such template"]) for t in spec["templates"] if t not in runnable}
                     if lacking:
                         unit.note = "; ".join(f"{t}: {', '.join(m[:2])}" for t, m in sorted(lacking.items()))
+                    device = self.engines["comfyui"]["device"] or ""
+                    if self.config.gpu_memory_gb == 0 and not device.lower().startswith("cpu"):
+                        wanted, spec = [], {**spec, "raw": False}   # GPU off: ComfyUI's jobs would use it
+                        unit.note = f"GPU off in the limits, and ComfyUI runs on {device} (start it with --cpu)"
                     unit.offer = wanted
                     unit.queues = [f"comfy.{slug(t)}" for t in wanted] + (["comfy.raw"] if spec.get("raw") else [])
                 elif unit.capability == "clone":
@@ -1742,6 +1931,8 @@ class Agent:
                       + (self.clone_voices if any(u.capability == "clone" for u in offered) else []),
             "engines": self.engines,
             "cpu": self.cpu or None,   # the CPU ceiling it runs under (the windows show it)
+            "limits": {"cpu_cores": self.config.cpu_cores, "memory_gb": self.config.memory_gb,
+                       "gpu_memory_gb": self.config.gpu_memory_gb, "rest_between_jobs_s": self.config.rest_between_jobs_s},
             "units": units_state,
             "workers": [{k: w.get(k) for k in ("id", "unit", "node", "since", "stopping_since")} for w in workers],
             "tunnel": bool(self.config.tunnel),
@@ -1928,6 +2119,74 @@ def command_ensure(config: Config, config_path: Path, rejoin: bool = False) -> i
     pidfile.write_text(str(pid))
     print(f"agent started (pid {pid}, logs {config.state_dir / 'logs' / 'agent.log'})")
     return 0
+
+
+def comfy_flags_file(config: Config) -> Path:
+    """Extra flags scripts/start-comfyui.sh / .ps1 add: the node's GPU limit (--reserve-vram, --cpu)."""
+    engines = Path(os.getenv("JARVIS_ENGINES_DIR") or config.repository / "engines")
+    return engines / "ComfyUI" / ".jarvis-flags"
+
+
+def gpu_plan(config: Config, found: list) -> dict:
+    """What the GPU limit asks of ComfyUI and Ollama: {"comfy": flags, "ollama_overhead": bytes | None}."""
+    limit = node_limits(config)["gpu_memory"]
+    total = max((g["memory"] for g in found), default=0)
+    if limit is None or not total:
+        return {"comfy": [], "ollama_overhead": None, "total": total}
+    if limit == 0:
+        return {"comfy": ["--cpu"], "ollama_overhead": None, "total": total}
+    reserve = max(0, total - limit)   # what the engines leave alone
+    return {"comfy": ["--reserve-vram", f"{reserve / 1024 ** 3:.1f}"] if reserve else [],
+            "ollama_overhead": reserve or None, "total": total}
+
+
+def command_limits(config: Config) -> int:
+    """Applies the node's limits to what the agent does not start itself: jarvis.slice (CPU and RAM, sudo),
+    ComfyUI (its GPU memory: restarted with --reserve-vram or --cpu) and Ollama (OLLAMA_GPU_OVERHEAD, sudo on
+    Linux). The agent applies the rest by itself when it reloads (a user scope, a Windows job)."""
+    limits = node_limits(config)
+    plan = gpu_plan(config, gpus(config.comfyui_url))
+    print(f"CPU: {limits['percent']} % of {os.cpu_count()} cores; RAM: "
+          + (f"{limits['memory'] / 1024 ** 3:.1f} GB" if limits["memory"] else "no limit") + "; GPU: "
+          + ("all" if limits["gpu_memory"] is None else "off" if limits["gpu_memory"] == 0
+             else f"{limits['gpu_memory'] / 1024 ** 3:.1f} GB of {plan['total'] / 1024 ** 3:.1f}"))
+    code = 0
+    if not WINDOWS and jarvis_slice() and shutil.which("systemctl"):
+        quota = limits["percent"] * (os.cpu_count() or 1)
+        memory = str(limits["memory"]) if limits["memory"] else "infinity"
+        done = subprocess.run(["sudo", "systemctl", "set-property", "jarvis.slice", f"CPUQuota={quota}%",
+                               f"MemoryMax={memory}"])
+        print("jarvis.slice: " + ("set" if done.returncode == 0 else "NOT set (sudo refused)"))
+        code |= done.returncode
+    flags = comfy_flags_file(config)
+    if flags.parent.is_dir():
+        old = flags.read_text().strip() if flags.exists() else ""
+        new = " ".join(plan["comfy"])
+        if new != old:
+            if new:
+                flags.write_text(new + "\n")
+            else:
+                flags.unlink(missing_ok=True)
+            print(f"ComfyUI: {new or 'no extra flag'}; restarting it")
+            if not WINDOWS and shutil.which("systemctl"):
+                subprocess.run(["systemctl", "restart", "jarvis-comfyui.service"])   # polkit: no sudo
+            else:
+                print("  restart ComfyUI yourself for it to take effect")
+    overhead = plan["ollama_overhead"]
+    if WINDOWS:
+        subprocess.run(["setx", "OLLAMA_GPU_OVERHEAD", str(overhead or 0)], capture_output=True)
+        print("Ollama: OLLAMA_GPU_OVERHEAD set for your user; quit and start Ollama again for it to take effect")
+    elif shutil.which("systemctl") and run(["systemctl", "cat", "ollama.service"], 10).returncode == 0:
+        dropin = Path("/etc/systemd/system/ollama.service.d/jarvis-gpu.conf")
+        wanted = f"[Service]\nEnvironment=OLLAMA_GPU_OVERHEAD={overhead}\n" if overhead else ""
+        current = dropin.read_text() if dropin.exists() else ""
+        if wanted != current:
+            script = (f"mkdir -p {dropin.parent} && printf '%s' '{wanted}' > {dropin}" if wanted
+                      else f"rm -f {dropin}") + " && systemctl daemon-reload && systemctl restart ollama.service"
+            done = subprocess.run(["sudo", "sh", "-c", script])
+            print("Ollama: " + ("GPU memory set, restarted" if done.returncode == 0 else "NOT set (sudo refused)"))
+            code |= done.returncode
+    return 1 if code else 0
 
 
 def command_drain(config: Config, cancel: bool = False, wait: bool = False) -> int:
@@ -2273,7 +2532,7 @@ def command_join(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["run", "ensure", "stop", "drain", "status", "check", "init",
+    parser.add_argument("command", choices=["run", "ensure", "stop", "drain", "status", "check", "limits", "init",
                                             "worker-env", "join-code", "join"])
     parser.add_argument("--rejoin", action="store_true", help="ensure: started by hand, joins again after a leave")
     parser.add_argument("--cancel", action="store_true", help="drain: take jobs again")
@@ -2341,7 +2600,8 @@ def main() -> int:
         return 0
     return {"ensure": lambda: command_ensure(config, config_path, args.rejoin), "stop": lambda: command_stop(config),
             "drain": lambda: command_drain(config, args.cancel, args.wait),
-            "status": lambda: command_status(config), "check": lambda: command_check(config)}[args.command]()
+            "status": lambda: command_status(config), "check": lambda: command_check(config),
+            "limits": lambda: command_limits(config)}[args.command]()
 
 
 if __name__ == "__main__":

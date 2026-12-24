@@ -9,6 +9,8 @@ LISTEN="${COMFYUI_LISTEN:-$(docker_host_ip)}"; LISTEN="${LISTEN:-127.0.0.1}"
 FLAGS=()
 GPU="$(cat "$DIR/.jarvis-gpu" 2>/dev/null)"
 [ "$GPU" = cpu ] && FLAGS+=(--cpu)
+# The fleet node's GPU limit (fleet/jarvis_node.py limits): --reserve-vram N or --cpu
+[ -f "$DIR/.jarvis-flags" ] && read -r -a extra <"$DIR/.jarvis-flags" && FLAGS+=("${extra[@]}")
 if [ "$GPU" = intel ]; then
   intel_runtime_env  # the user-space Intel driver, when installed
   # Buffers over 4 GB (video VAE decode); without it the decode runs out of memory and crashes

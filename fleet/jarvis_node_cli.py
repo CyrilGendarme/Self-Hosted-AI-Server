@@ -6,6 +6,8 @@ screen (a server over SSH). The same code underneath: what one does, the other s
   jobs [--watch]                 the jobs running here, and those waiting that this server can take
   connect | disconnect           join the fleet's work / leave it (running jobs finish first)
   drain [--cancel] [--wait]      no new job; leave once the running ones are done (no time limit)
+  limits [--cores N] [--ram GB] [--gpu all|off|GB] [--rest MIN]
+                                 what this machine has, and the limits of what the node runs
   setup CODE                     first run: install what is missing, join the hub, connect
   join CODE                      move to a hub (a new join code); the capabilities set here are kept
   offer CAP [--max N]            offer a capability: chat, images, video, music, tts, stt, clone
@@ -311,6 +313,60 @@ def cmd_drain(c, args) -> int:
         confirm(args, f"Take no new job, and leave the fleet once the {busy} running job(s) are done (however "
                       "long they take)? It is not started again, not even at boot, until connect.")
     return run(c, [*c.drain_command(args.cancel), *(["--wait"] if args.wait and not args.cancel else [])])
+
+
+def cmd_limits(c, args) -> int:
+    """Shows the machine and the limits; with options, changes them (empty string or none: no limit)."""
+    raw_config(c)
+    found, limits = c.machine(), c.limits()
+    if args.json and args.cores is None and args.ram is None and args.gpu is None and args.rest is None:
+        dump({"machine": found, "limits": limits})
+        return 0
+    if args.rest is not None:
+        try:
+            c.set_rest(None if args.rest.strip().lower() in ("", "none") else float(args.rest.replace(",", ".")))
+        except ValueError as e:
+            raise Failed(f"--rest: {e}") from None
+        limits = c.limits()
+    if args.cores is not None or args.ram is not None or args.gpu is not None:
+        def value(text, key):
+            if text is None:
+                return limits[key]
+            if text.strip().lower() in ("", "none", "all"):
+                return None
+            if key == "gpu_memory_gb" and text.strip().lower() == "off":
+                return 0.0
+            try:
+                return float(text.replace(",", "."))
+            except ValueError:
+                raise Failed(f"{text!r}: a number, or none") from None
+
+        try:
+            pending = c.set_limits(value(args.cores, "cpu_cores"), value(args.ram, "memory_gb"),
+                                   value(args.gpu, "gpu_memory_gb"))
+        except ValueError as e:
+            raise Failed(str(e)) from None
+        limits = c.limits()
+        print("Saved: the agent applies them within a minute (its workers once their jobs end).")
+        if pending:
+            print(f"Applying them to {', '.join(pending)} (may ask for your password):")
+            code = run(c, c.limits_command())
+            if code:
+                return code
+    gpu_total = max((x["memory"] for x in found["gpus"]), default=0) / 1024 ** 3
+    gpus = "; ".join(x["name"] + (f", {x['memory'] / 1024 ** 3:.0f} GB" if x["memory"] else "")
+                     + (" shared with the RAM" if x.get("shared") else "") for x in found["gpus"]) or "none found"
+    cores, ram, gpu = limits["cpu_cores"], limits["memory_gb"], limits["gpu_memory_gb"]
+    table([("CPU cores", f"{found['cores']} ({found['physical_cores']} physical)",
+            f"{cores:g}" if cores else f"{found['max_cores']:g} (90 %, the most)"),
+           ("RAM", f"{found['memory'] / 1024 ** 3:.1f} GB" if found["memory"] else "?",
+            f"{ram:g} GB" if ram else "no limit"),
+           ("GPU", gpus, "whole GPU" if gpu is None else "off (CPU only)" if gpu == 0
+            else f"{gpu:g} GB" + (f" of {gpu_total:.0f}" if gpu_total else ""))],
+          ("", "this machine", "the node's limit"))
+    rest = limits.get("rest_between_jobs_s")
+    print(f"\nRest between jobs: {rest / 60:g} min" if rest else "\nRest between jobs: none (--rest MIN, for a VPS)")
+    return 0
 
 
 def cmd_disconnect(c, args) -> int:
@@ -748,6 +804,11 @@ def parser() -> argparse.ArgumentParser:
         ).add_argument("state", nargs="?", choices=["on", "off"], help="leave out: show it")
     add("connect", cmd_connect, "start working for the hub (and at log-on)")
     add("disconnect", cmd_disconnect, "leave the fleet: running jobs finish first")
+    s = add("limits", cmd_limits, "what this machine has, and the limits of what the node runs")
+    s.add_argument("--cores", help="CPU cores (at most 90 %% of them); none: the most")
+    s.add_argument("--ram", help="RAM in GB; none: no limit")
+    s.add_argument("--gpu", help="GPU memory in GB; off: no GPU; all: the whole GPU")
+    s.add_argument("--rest", help="minutes of rest after each job before the next (a VPS); none or 0: none")
     s = add("drain", cmd_drain, "no new job; leave once the running ones are done (no time limit)")
     s.add_argument("--cancel", action="store_true", help="take jobs again (while it waits)")
     s.add_argument("--wait", action="store_true", help="stay until it has left")
