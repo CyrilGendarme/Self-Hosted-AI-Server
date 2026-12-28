@@ -1,7 +1,7 @@
-"""All text-to-speech voices (Piper installed + Kokoro supported) and their languages."""
+"""All text-to-speech voices (Piper installed, Kokoro supported, studio voices offered) and their languages."""
 
 from jarvis.config import get_settings
-from jarvis.engines import chatterbox, kokoro, piper
+from jarvis.engines import chatterbox, kokoro, piper, studio
 
 LANGUAGE_NAMES = {
     "en": "English", "fr": "French", "nl": "Dutch", "de": "German", "es": "Spanish", "it": "Italian",
@@ -59,9 +59,21 @@ def clone_voices(registered: list[dict] | None = None) -> list[dict]:
     return out
 
 
+def studio_voices() -> list[dict]:
+    """The studio voices some server offers. Without a fleet: those of the packs downloaded here."""
+    if get_settings().fleet:
+        from jarvis import fleet
+
+        try:
+            return fleet.studio_voices()
+        except Exception:  # Redis down: create_job reports it
+            return []
+    return studio.voice_details([p for p in studio.PACKS if studio.folder(p).is_dir()])
+
+
 def all_voices(language: str | None = None, registered: list[dict] | None = None) -> list[dict]:
-    """Piper first (installed, offline), then Kokoro, then cloned voices, optionally only one language."""
-    voices = [dict(v) for v in piper_voices()] + kokoro.voice_details()
+    """Piper first (installed, offline), then Kokoro, studio and cloned voices, optionally only one language."""
+    voices = [dict(v) for v in piper_voices()] + kokoro.voice_details() + studio_voices()
     voices += clone_voices(registered)
     for v in voices:
         v["language_name"] = language_name(v["language"]) if v["language"] else None
@@ -79,8 +91,8 @@ def languages() -> list[dict]:
 
 def default_voice(language: str) -> str | None:
     """The server default if it speaks that language, else the best single-speaker Piper voice that does,
-    else the first Kokoro one."""
-    found = [v for v in all_voices(language) if v["engine"] != "chatterbox"]
+    else the first Kokoro one. Never a studio voice: far slower, they are asked for by name."""
+    found = [v for v in all_voices(language) if v["engine"] != "chatterbox" and v["engine"] not in studio.PACKS]
     default = get_settings().piper_default_voice
     if any(v["id"] == default for v in found):
         return default

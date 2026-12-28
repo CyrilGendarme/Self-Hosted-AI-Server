@@ -416,7 +416,7 @@ Keycloak, LangGraph: when the platform is in use.
 ## API
 
 Every `/api/v1` call needs `X-API-Key: <key>` (or `Authorization: Bearer <key>`).
-Long work returns a **job** (`202`); poll `GET /api/v1/jobs/{id}` (add `?wait=30` to long-poll).
+Long work returns a **job** (`202`); poll `GET /api/v1/jobs/{id}` (add `?wait=30` to long-poll). A queued one says `behind_running: true` when a server is busy with another job and takes this one after it.
 Every generation request takes an optional `profile` (see [Profiles and feedback](#profiles-and-feedback)).
 
 | Endpoint | |
@@ -432,7 +432,7 @@ Every generation request takes an optional `profile` (see [Profiles and feedback
 | `POST /api/v1/music/generate` | music (ACE-Step 1.5) → job: MP3. `prompt` (style), `lyrics` (empty: instrumental), `language`, `duration` (5-600 s, default 60), `bpm`, `key` (`"A minor"`), `time_signature` (2, 3, 4, 6), `audio_codes`, `steps`, `seed` (see [Music](#music)) |
 | `GET /api/v1/workflows` | ComfyUI templates and their parameters; `default`: used when a request names none |
 | `POST /api/v1/audio/transcribe` | multipart: `file` (+ `language`, `task`=transcribe/translate, `model` such as `large-v3`, `word_timestamps`) → job: text, segments, `.txt`, `.srt` |
-| `POST /api/v1/audio/synthesize` | `{"text", "voice", "length_scale"}` → job: WAV; select `kokoro:af_heart` for Kokoro. `"voices": [...]` (up to 10): one WAV per voice. `"language": "fr"` without a voice: that language's default voice. `"lines": [{"voice", "text"}, ...]` (up to 200) + `pause_ms`: a dialogue in one WAV, with each line's start and end in seconds |
+| `POST /api/v1/audio/synthesize` | `{"text", "voice", "length_scale"}` → job: WAV; select `kokoro:af_heart` for Kokoro, `qwen:fr-serena` for a studio voice (better, slower: see Fleet). `"voices": [...]` (up to 10): one WAV per voice. `"language": "fr"` without a voice: that language's default voice. `"lines": [{"voice", "text"}, ...]` (up to 200) + `pause_ms`: a dialogue in one WAV, with each line's start and end in seconds |
 | `GET /api/v1/audio/voices` | Installed Piper voices and supported Kokoro voices, with language and gender; `?language=fr` filters; `languages` lists them all; cloned voices (`clone:<name>`) too |
 | `POST /api/v1/audio/synthesize/clone` | multipart `file` (WAV, 3 to 30 s, one person) + `text`, `language`, `consent=true`, optional `exaggeration` (0.25-2), `cfg_weight` → job: the text in that voice (Chatterbox Multilingual, 23 languages) |
 | `POST /api/v1/audio/clone-voices` | multipart `name`, `file` (WAV, 3 to 30 s), `language`, `consent=true`: a reference voice of this API key; then `"voice": "clone:<name>"` in `/audio/synthesize` (with `exaggeration`, `cfg_weight`). `GET` lists yours and those kept on the servers, `GET /{name}` the clip, `DELETE /{name}` |
@@ -872,6 +872,7 @@ tts = 1                                     # every installed Piper voice, every
 clone = { max = 1, memory = "10g" }         # voice cloning (Chatterbox): ~3 GB of models + PyTorch, slow on CPU
 # tts = { max = 1, voices = { "fr_FR-mls-medium" = ["1840", "3698"] } }   # only those speakers of that voice
 stt = { max = 1, memory = "4g" }
+studio = { max = 1, memory = "14g", packs = "auto" }   # studio voices; or some: ["pocket", "qwen"]
 ```
 
 Each server publishes the Piper voices it offers (one per speaker of a multi-speaker voice,
@@ -886,6 +887,27 @@ voices kept on a server, `models/chatterbox-voices/<name>.wav` (+ `<name>.json`:
 are offered as `clone:<name>` (queue `tts.clone.<name>`: jobs go to the servers that have them);
 clips sent with a request, or registered through the API, go to any server offering `clone`
 (queue `tts.clone`). Only clone voices whose speaker agreed to it.
+
+`studio` (studio voices): four packs of higher quality voices for jobs that may take long, on the CPU, in a
+virtualenv (or Docker image) of its own, `requirements/studio.lock` (~2 GB installed). Each pack has its queue
+(`tts.studio.<pack>`) and downloads its model with its first job, at a pinned revision, into `models/studio/<pack>`;
+one is in memory at a time. Voices are named `<pack>:<language>-<name>` and are the same on every server
+(`jarvis/engines/studio.py`), so `GET /api/v1/audio/voices` lists those of the packs some server offers.
+
+| Pack | Languages | Download | Memory | Time per minute of audio | License |
+|---|---|---|---|---|---|
+| `pocket` Pocket TTS (Kyutai) | en (19 voices); fr, de, es, it, pt, nl (one each) | ~0.7 GB per language | 3 GB | 1 to 2 min | code MIT, weights CC BY 4.0 |
+| `qwen` Qwen3-TTS 1.7B | en, fr, de, es, it, pt, ru, zh, ja, ko (the same 9 voices) | ~4.5 GB | 6 GB | ~2 min | Apache 2.0 |
+| `voxcpm` VoxCPM2 | en, fr, nl, de, es, it, pt, pl, zh, ja, ko, hi (4 each) | ~5 GB | 12 GB | 4 to 7 min | Apache 2.0 |
+| `ming` Ming-3.0-tts 0.5b | en (6 voices), fr, de, es, zh, ja, ko (4 each) | ~3 GB | 10 GB | ~2 min | MIT |
+
+Times on six fast cores of a laptop processor (Core Ultra 7 255H). The voices of `voxcpm` and `ming`
+(`jarvis/engines/studio_voices/*.ogg`) were made with VoxCPM2 from a description, nobody's voice was copied. A
+server offers only the packs its memory (or its `memory_gb` limit) can hold. Long texts are spoken a few
+sentences at a time: the job's `progress` moves with each, a part whose length cannot be that text's is spoken
+again (3 times at most, then sentence by sentence), and a cancelled job stops at the next one. One request uses voices of one pack, without
+`speaker_id` nor `length_scale`. Credit Kyutai where you publish audio made with `pocket` voices (CC BY); it cannot read digits: numbers are
+spelled out for it.
 
 | Command (`python3 fleet/jarvis_node.py ...`) | |
 |---|---|

@@ -28,6 +28,8 @@ of a Python 3.12 virtualenv; Python 3.12 is installed with winget when missing).
       -Stt                     speech to text (the hub's Whisper model, downloaded on first use)
       -Clone                   voice cloning (Chatterbox, 23 languages): heavy, ~3 GB of models and
                                PyTorch, slow on CPU; reference voices in models\chatterbox-voices
+      -Studio                  studio voices (Pocket TTS, Qwen3-TTS, VoxCPM2, Ming-3.0): higher quality,
+                               1 to 7 times the length of the audio, 3 to 12 GB of memory, no GPU
     Other:
       -Mode auto|docker|process  how workers run (default auto: Docker when usable)
       -Yes                     no questions
@@ -46,7 +48,7 @@ param(
     [string]$Llm = "", [int]$LlmMax = 1, [ValidateSet("native", "docker")][string]$Ollama = "native",
     [string]$Images = "", [switch]$Video, [switch]$Storyboard, [switch]$Music, [switch]$VideoWan,
     [ValidateSet("", "cpu", "nvidia", "directml", "amd", "intel")][string]$Gpu = "", [int]$ComfyMax = 1, [switch]$Raw,
-    [switch]$Tts, [string[]]$Voice = @(), [string]$VoiceLanguages = "", [switch]$Stt, [switch]$Clone,
+    [switch]$Tts, [string[]]$Voice = @(), [string]$VoiceLanguages = "", [switch]$Stt, [switch]$Clone, [switch]$Studio,
     [ValidateSet("auto", "docker", "process")][string]$Mode = "auto",
     [switch]$Yes
 )
@@ -126,8 +128,8 @@ function Invoke-Install {
     $comfy = $templates.Count -gt 0
     $voices = @($Voice | ForEach-Object { $_ -split "," } | Where-Object { $_ })
     $tts = $Tts -or $voices.Count -or $VoiceLanguages
-    if (-not $Llm -and -not $comfy -and -not $tts -and -not $Stt -and -not $Clone) {
-        throw "Offers nothing: choose -Llm, -Images, -Video, -Storyboard, -Music, -VideoWan, -Tts, -Stt and/or -Clone"
+    if (-not $Llm -and -not $comfy -and -not $tts -and -not $Stt -and -not $Clone -and -not $Studio) {
+        throw "Offers nothing: choose -Llm, -Images, -Video, -Storyboard, -Music, -VideoWan, -Tts, -Stt, -Clone and/or -Studio"
     }
 
     Step 1 "Prerequisites"
@@ -172,6 +174,7 @@ function Invoke-Install {
     if ($tts) { $joinArgs += "--tts" }
     if ($Stt) { $joinArgs += "--stt" }
     if ($Clone) { $joinArgs += "--clone" }
+    if ($Studio) { $joinArgs += "--studio" }
     $joinedText = & $python $Agent @joinArgs
     Check "Join code refused (above)"
     $joined = $joinedText | ConvertFrom-Json
@@ -231,7 +234,8 @@ function Invoke-Install {
         Info "Whisper $w`: downloaded by the first transcription (models\whisper)"
     }
     if ($Clone) { Info "Voice cloning: its models (~3.2 GB, models\chatterbox) and packages (PyTorch) come with its first job" }
-    if (-not $tts -and -not $Stt -and -not $Clone) { Info "Skipped" }
+    if ($Studio) { Info "Studio voices: each pack's model (0.7 to 5 GB, models\studio) and the packages (~2 GB) come with its first job" }
+    if (-not $tts -and -not $Stt -and -not $Clone -and -not $Studio) { Info "Skipped" }
 
     Step 6 "Start"
     & $python $Agent check -c $joined.config

@@ -285,11 +285,12 @@ python3 fleet/jarvis_node_cli.py offer video --max 1
 | `status`, `jobs [--watch]`, `fleet`, `log` | connected or not, versions, what each capability offers; jobs here and waiting; the servers on the same hub |
 | `setup CODE`, `join CODE`, `connect`, `disconnect`, `drain [--cancel] [--wait]` | first run, move to a hub, start, leave; leave once the running jobs are done |
 | `autostart [on\|off]` | start with this computer, or stay stopped after a restart until `connect` |
-| `offer CAP [--max N]`, `stop CAP` | chat, images, video, music (each by itself; `comfy`: the three), tts, stt, clone |
+| `offer CAP [--max N]`, `stop CAP` | chat, images, video, music (each by itself; `comfy`: the three), tts, stt, clone, studio |
 | `chat list\|install\|remove\|offer\|unoffer\|offer-all` | Ollama models |
 | `packs list [--page images\|video\|music]\|install\|remove`, `templates list\|auto\|only\|add\|drop\|raw` | ComfyUI |
 | `voices list\|install\|remove\|speakers`, `whisper list\|install\|remove` | speech models |
 | `clone list\|add FILE NAME --consent\|remove` | reference voices (with the person's permission) |
+| `studio list\|only PACK..\|all` | studio voices: higher quality, for long jobs |
 
 Removing asks first (`-y` skips the question, and is needed without a terminal); `--json` gives
 machine-readable output. `--help` after any command explains it.

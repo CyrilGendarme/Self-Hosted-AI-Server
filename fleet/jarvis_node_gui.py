@@ -66,9 +66,20 @@ CAPABILITY_INFO = {  # capability -> (title, what it does)
     "stt": ("Speech to text", "Transcribes audio with Whisper. The model downloads itself on the first job."),
     "clone": ("Voice cloning", "Heavy: ~3.2 GB of models and PyTorch (~1 GB) on the first job, ~8 GB of RAM, "
                                "slow without a GPU."),
+    "studio": ("Studio voices", "Higher quality voices, for long jobs: 1 to 7 times the length of the audio on a "
+                                "fast processor. No GPU needed. Packages (~2 GB) and each pack's model come "
+                                "with its first job."),
+}
+# Studio voices: pack -> (title, download, memory, time per minute of audio on 6 fast cores, languages)
+STUDIO_PACK_INFO = {
+    "pocket": ("Pocket TTS", "~0.7 GB/language", "3 GB", "1-2 min", "en, fr, de, es, it, pt, nl"),
+    "qwen": ("Qwen3-TTS", "~4.5 GB", "6 GB", "~2 min", "en, fr, de, es, it, pt, ru, zh, ja, ko"),
+    "voxcpm": ("VoxCPM2", "~5 GB", "12 GB", "4-7 min", "en, fr, nl, de, es, it, pt, pl, zh, ja, ko, hi"),
+    "ming": ("Ming-3.0", "~3 GB", "10 GB", "~2 min", "en, fr, de, es, zh, ja, ko"),
 }
 PAGE_CAPABILITIES = {"chat": ("llm",), "images": ("images",), "video": ("video",), "music": ("music",),
-                     "tts": ("tts",), "stt": ("stt",), "clone": ("clone",)}
+                     "tts": ("tts",), "stt": ("stt",), "clone": ("clone",),
+                     "studio": ("studio",)}
 COMFY_KINDS = ("images", "video", "music")  # ComfyUI's capabilities: each offered, sized, kept on by itself
 
 JOB_KEY = "jarvis:fleet:job:{id}"   # the hub's card of a job (jarvis/fleet.py job_card)
@@ -313,6 +324,8 @@ def describe_queue(name: str) -> str:
     if family == "comfy":
         return f"ComfyUI {rest}" if rest else "ComfyUI workflow"
     if family == "tts":
+        if rest.startswith("studio."):
+            return f"studio voices ({STUDIO_PACK_INFO.get(rest[7:], (rest[7:],))[0]})"
         return f"cloned voice {rest[6:]}" if rest.startswith("clone.") else "voice cloning" if rest == "clone" \
             else "text to speech"
     if family == "stt":
@@ -479,6 +492,9 @@ class Controller:
             spec.setdefault("memory", "4g")
         if cap == "clone":
             spec.setdefault("memory", "10g")
+        if cap == "studio":
+            spec.setdefault("packs", "auto")
+            spec.setdefault("memory", "14g")
         return spec
 
     def capabilities(self) -> dict:
@@ -509,6 +525,33 @@ class Controller:
         spec = self.capability_spec("llm", caps.get("llm", {"max": 1}))
         spec["models"] = models
         caps["llm"] = spec
+        self.save_raw_config(raw)
+
+    def studio_packs(self) -> list[dict]:
+        """The packs of studio voices: {name, offered, size (bytes on this machine)}."""
+        spec = self.capabilities().get("studio")
+        wanted = None if spec is None else spec.get("packs", "auto") if isinstance(spec, dict) else "auto"
+        try:
+            folder = self.config().models_dir / "studio"
+        except Exception:
+            folder = ROOT / "models" / "studio"
+        return [{"name": p, "offered": wanted == "auto" or p in (wanted or []),
+                 "size": sum(f.lstat().st_size for f in (folder / p).rglob("*") if f.is_file() and not f.is_symlink())
+                 if (folder / p).is_dir() else 0} for p in STUDIO_PACK_INFO]
+
+    def set_studio_packs(self, packs) -> None:
+        """packs: "auto" (all) or a list; written to capabilities.studio.packs (offered if it was not)."""
+        unknown = [] if packs == "auto" else [p for p in packs if p not in STUDIO_PACK_INFO]
+        if unknown:
+            raise ValueError(f"No such pack: {', '.join(unknown)} (one of {', '.join(STUDIO_PACK_INFO)})")
+        if not packs:
+            raise ValueError("No pack left: stop offering the studio voices instead.")
+        raw = self.raw_config()
+        caps = raw.setdefault("capabilities", {})
+        spec = self.capability_spec("studio", caps.get("studio", {"max": 1}))
+        spec["packs"] = "auto" if packs == "auto" or set(packs) == set(STUDIO_PACK_INFO) else \
+            [p for p in STUDIO_PACK_INFO if p in packs]
+        caps["studio"] = spec
         self.save_raw_config(raw)
 
     def set_templates(self, kind: str, templates=None, raw_workflows: bool | None = None) -> dict:
@@ -1044,6 +1087,8 @@ class Controller:
             args.append("--stt")
         if "clone" in caps:
             args.append("--clone")
+        if "studio" in caps:
+            args.append("--studio")
         if not caps:
             args.append("--tts")
         python = (raw.get("process") or {}).get("python")
@@ -1661,6 +1706,7 @@ class App:
         self.build_tts()
         self.build_stt()
         self.build_clone()
+        self.build_studio()
         self.nav_heading("")
         self.build_log()
         self.show_page()
@@ -1920,7 +1966,8 @@ class App:
         grid = ttk.Frame(page)
         grid.pack(fill="x", pady=(0, 14))
         for i, (cap, key) in enumerate((("llm", "chat"), ("images", "images"), ("video", "video"),
-                                        ("music", "music"), ("tts", "tts"), ("stt", "stt"), ("clone", "clone"))):
+                                        ("music", "music"), ("tts", "tts"), ("stt", "stt"), ("clone", "clone"),
+                                        ("studio", "studio"))):
             card = ttk.Frame(grid, style="Card.TFrame", padding=(14, 10))
             card.grid(row=i // 4, column=i % 4, sticky="nsew", padx=(0 if i % 4 == 0 else 6, 0), pady=(0, 8))
             grid.columnconfigure(i % 4, weight=1, uniform="cards")
@@ -2425,6 +2472,48 @@ class App:
         self.hint(parts["box"], "Downloading ahead is optional: a worker downloads the hub's default on its first "
                                 "job, and any other size a client asks for. Level: by size, not a benchmark.")
 
+    def build_studio(self):
+        ttk = self.ttk
+        page = self.add_page("studio", "Studio voices", "Studio voices",
+                             "Four packs of higher quality voices, for jobs that may take long. Clients ask for "
+                             "a voice such as qwen:fr-serena.")
+        self.capability_card(page, "studio")
+        box = self.section(page, "Packs", expand=True, pady=0)
+        self.studio_view = self.tree(box, (("#0", "Pack", 110, False), ("offered", "Offered", 70, False),
+                                           ("here", "Downloaded", 110, False),
+                                           ("size", "Size", 140, False), ("memory", "Memory", 75, False),
+                                           ("time", "Time", 80, False),
+                                           ("languages", "Languages", 260, True)), height=4)
+        self.studio_view.bind("<Double-1>", lambda e: self.toggle_studio_pack())
+        row = ttk.Frame(box)
+        row.pack(fill="x")
+        ttk.Button(row, text="Offer / stop offering", command=self.toggle_studio_pack).pack(side="left")
+        self.hint(box, "Time: to make one minute of audio on six fast processor cores. A pack this machine's memory cannot hold is "
+                       "not offered.")
+
+    def show_studio_packs(self, packs: list[dict]):
+        self.studio_view.delete(*self.studio_view.get_children())
+        for p in packs:
+            title, size, memory, pace, languages = STUDIO_PACK_INFO[p["name"]]
+            self.studio_view.insert("", "end", iid=p["name"], text=title, values=(
+                "yes" if p["offered"] else "no", human_size(p["size"]) if p["size"] else "", size, memory, pace,
+                languages))
+
+    def toggle_studio_pack(self):
+        chosen = self.studio_view.selection()
+        if not chosen:
+            return
+        offered = {p["name"] for p in self.c.studio_packs() if p["offered"]}
+        try:
+            self.c.set_studio_packs(sorted(offered ^ set(chosen)))
+        except ValueError as e:
+            from tkinter import messagebox
+
+            messagebox.showerror("Studio voices", str(e), parent=self.root)
+            return
+        self.load_capabilities()
+        self.show_studio_packs(self.c.studio_packs())
+
     def build_clone(self):
         ttk = self.ttk
         page = self.add_page("clone", "Voice cloning", "Voice cloning",
@@ -2506,7 +2595,7 @@ class App:
         self.background(name, work, done)
 
     def tick(self):
-        if self.current_tab() in ("overview", "chat", *COMFY_PAGES, "tts", "stt", "clone"):
+        if self.current_tab() in ("overview", "chat", *COMFY_PAGES, "tts", "stt", "clone", "studio"):
             self.refresh()
         self.refresh_jobs()   # its count in the side bar, wherever the window is
         if self.current_tab() == "fleet":
@@ -2878,6 +2967,7 @@ class App:
                      f"models, every page: {human_size(here)} in {self.c.comfy_models_dir().name}/."
                 if comfy else "ComfyUI is not installed on this machine.")
         self.show_clone_voices(clones)
+        self.show_studio_packs(self.c.studio_packs())
         self.voice_rows = voices
         languages = self.c.voice_languages(self.c.proposed_voices(voices))
         current = self.voice_language_codes.get(self.voice_language.get(), "fr_FR")
@@ -2905,6 +2995,8 @@ class App:
         self.summary["stt"] = (f"Whisper {settings['model']}" + (", downloaded" if any(
             m["name"] == settings["model"] for m in whisper) else ", downloaded on the first job"))
         self.summary["clone"] = f"{len(clones)} reference voice(s)"
+        self.summary["studio"] = ", ".join(STUDIO_PACK_INFO[p["name"]][0] for p in self.c.studio_packs()
+                                           if p["offered"]) or "4 packs of higher quality voices"
         self.update_overview()
 
     def show_voices(self):

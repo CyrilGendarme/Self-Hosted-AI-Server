@@ -10,7 +10,8 @@ screen (a server over SSH). The same code underneath: what one does, the other s
                                  what this machine has, and the limits of what the node runs
   setup CODE                     first run: install what is missing, join the hub, connect
   join CODE                      move to a hub (a new join code); the capabilities set here are kept
-  offer CAP [--max N]            offer a capability: chat, images, video, music, tts, stt, clone
+  offer CAP [--max N]            offer a capability: chat, images, video, music, tts, stt, clone,
+                                 studio
   stop CAP                       stop offering it
   chat     list | install NAME.. | remove NAME.. | offer NAME.. | unoffer NAME.. | offer-all
   packs    list [--page images|video|music] | install NAME.. | remove NAME
@@ -18,6 +19,7 @@ screen (a server over SSH). The same code underneath: what one does, the other s
   voices   list [--language fr_FR] [--all] | install NAME.. | remove NAME.. | speakers NAME [--only A,B | --all]
   whisper  list | install NAME | remove NAME
   clone    list | add FILE NAME [--language fr] --consent | remove NAME
+  studio   list | only PACK.. | all          higher quality voices, slow: pocket, qwen, voxcpm, ming
   log [-n 100]                   the agent's log
 
 Examples:
@@ -43,7 +45,8 @@ import jarvis_node_gui as g  # noqa: E402  (the window's controller: no Tk neede
 
 CAPABILITY_ALIASES = {"chat": "llm", "llm": "llm", "text": "llm", "comfy": "comfy", "images": "images",
                       "image": "images", "video": "video", "music": "music", "tts": "tts", "speech": "tts",
-                      "stt": "stt", "transcription": "stt", "clone": "clone", "cloning": "clone"}
+                      "stt": "stt", "transcription": "stt", "clone": "clone", "cloning": "clone",
+                      "studio": "studio"}
 
 
 class Failed(Exception):
@@ -380,7 +383,7 @@ def cmd_disconnect(c, args) -> int:
 def capability(name: str) -> str:
     cap = CAPABILITY_ALIASES.get(name.lower())
     if not cap:
-        raise Failed(f"No such capability: {name} (chat, images, video, music, tts, stt, clone)")
+        raise Failed(f"No such capability: {name} (chat, images, video, music, tts, stt, clone, studio)")
     return cap
 
 
@@ -776,6 +779,22 @@ def cmd_clone(c, args) -> int:
     return 0
 
 
+def cmd_studio(c, args) -> int:
+    if args.action != "list":
+        if args.action == "only" and not args.names:
+            raise Failed(f"studio only PACK... ({', '.join(g.STUDIO_PACK_INFO)})")
+        c.set_studio_packs("auto" if args.action == "all" else args.names)
+        print("The agent picks it up within a few seconds.")
+    packs = c.studio_packs()
+    if args.json:
+        dump({"offered": "studio" in capabilities(c), "packs": packs})
+        return 0
+    table([(p["name"], "yes" if p["offered"] else "no", g.human_size(p["size"]) if p["size"] else "-",
+            *g.STUDIO_PACK_INFO[p["name"]][1:]) for p in packs],
+          ("pack", "offered", "here", "download", "memory", "per minute of audio", "languages"))
+    return 0
+
+
 def cmd_log(c, args) -> int:
     print(c.agent_log(args.lines))
     return 0
@@ -823,7 +842,7 @@ def parser() -> argparse.ArgumentParser:
             s.add_argument("--no-tts", action="store_true", help="do not offer text to speech")
             s.add_argument("--no-stt", action="store_true", help="do not offer speech to text")
             s.add_argument("--images", action="store_true", help="also install ComfyUI and SD 1.5")
-    s = add("offer", cmd_offer, "offer a capability (chat, images/video/music, tts, stt, clone)")
+    s = add("offer", cmd_offer, "offer a capability (chat, images/video/music, tts, stt, clone, studio)")
     s.add_argument("capability")
     s.add_argument("--max", type=int, help="jobs at once")
     s.add_argument("--keep-running", action="store_true", help="a worker kept running (faster first job)")
@@ -849,6 +868,7 @@ def parser() -> argparse.ArgumentParser:
     s = group("clone", cmd_clone, ["list", "add", "remove"], "reference voices (voice cloning)")
     s.add_argument("--language", help="add: the clip's language (fr, en...)")
     s.add_argument("--consent", action="store_true", help="add: you have this person's permission")
+    group("studio", cmd_studio, ["list", "only", "all"], "studio voices (higher quality, slow)")
     add("log", cmd_log, "the agent's log").add_argument("-n", "--lines", type=int, default=100)
     return p
 

@@ -8,7 +8,8 @@ any time. Adapted from django-celery-batch-runner's workers_fleet_orchestration/
 It offers this server's capabilities to the hub and runs their Celery workers on demand:
   - capabilities: llm (Ollama models), comfy (ComfyUI workflow templates; or images, video and music:
     its templates in three, each with settings of its own), tts, stt, clone (voice
-    cloning: Chatterbox, heavy: several GB, slow on CPU); each one a
+    cloning: Chatterbox, heavy: several GB, slow on CPU), studio (higher quality voices,
+    slower still: jobs that may take long); each one a
     worker subscribed to one queue per model / template (llm.qwen3_4b-instruct, comfy.qwen21...)
   - "auto": the Ollama models this server has, the templates whose nodes and model files its
     ComfyUI has; an engine down offers nothing (the hub refuses those jobs: 503, not a wait)
@@ -72,14 +73,17 @@ DEFAULT_REPOSITORY = AGENT_DIR.parent
 NODE_KEY = "jarvis:fleet:node:{name}"
 HUB_KEY = "jarvis:fleet:hub"
 BUSY_KEY = "jarvis:fleet:busy:{node}"
-CAPABILITIES = ("llm", "comfy", "images", "video", "music", "tts", "stt", "clone")
+CAPABILITIES = ("llm", "comfy", "images", "video", "music", "tts", "stt", "clone", "studio")
+# Packs of studio voices -> the memory (GB) one needs (jarvis/engines/studio.py PACKS)
+STUDIO_PACKS = {"pocket": 3, "qwen": 6, "voxcpm": 12, "ming": 10}
 # ComfyUI templates in three, by name: each its own capability (offered, jobs at once, a worker kept
 # running), or all of them together as "comfy". A template no prefix matches is an image one.
 COMFY_KINDS = {"images": ("txt2img", "img2img", "qwen21"), "video": ("animatediff", "wan22"), "music": ("ace15",)}
 COMFY_CAPABILITIES = ("comfy", *COMFY_KINDS)
-# Dockerfile targets; process mode: "clone" has a virtualenv of its own (its PyTorch differs)
+# Dockerfile targets; process mode: "clone" and "studio" have virtualenvs of their own (their PyTorch differs)
 TARGET = {"llm": "api", "comfy": "api", "images": "api", "video": "api", "music": "api", "tts": "audio",
-          "stt": "audio", "clone": "clone"}
+          "stt": "audio", "clone": "clone", "studio": "studio"}
+OWN_ENVIRONMENT = ("clone", "studio")  # targets whose lock is complete (api packages included)
 
 
 def comfy_kind(template: str) -> str:
@@ -129,6 +133,18 @@ def files_hash(*paths: Path) -> str:
         if path.is_file():
             digest.update(path.read_bytes())
     return digest.hexdigest()[:12]
+
+
+def studio_packs(config, wanted) -> tuple[list[str], str]:
+    """(the packs of studio voices offered, why others are not): only those the machine's memory, or the
+    node's limit of it, can hold. wanted: "auto" (all of them) or a list."""
+    limit = node_limits(config)["memory"]
+    room = min(x for x in (memory_total(), limit) if x) if (memory_total() or limit) else 0
+    offer, small = [], []
+    for pack in STUDIO_PACKS if wanted == "auto" else wanted:
+        (offer if not room or room >= STUDIO_PACKS[pack] * 1e9 else small).append(pack)
+    note = ", ".join(f"{p} needs {STUDIO_PACKS[p]} GB" for p in small)
+    return offer, f"not enough memory ({room / 1e9:.0f} GB): {note}" if small else ""
 
 
 def slug(name: str) -> str:
@@ -301,16 +317,22 @@ class Config:
             if capability in COMFY_CAPABILITIES:
                 spec.setdefault("templates", "auto")
                 spec.setdefault("raw", False)
-            for key in ("models", "templates"):
+            for key in ("models", "templates", "packs"):
                 value = spec.get(key)
                 if value is not None and value != "auto" and not (
                         isinstance(value, list) and all(isinstance(v, str) for v in value)):
                     raise ValueError(f"capabilities.{capability}.{key}: \"auto\" or a list of names")
+            if capability == "studio":
+                spec.setdefault("packs", "auto")
+                unknown = [] if spec["packs"] == "auto" else [p for p in spec["packs"] if p not in STUDIO_PACKS]
+                if unknown:
+                    raise ValueError(f"capabilities.studio.packs: {', '.join(unknown)}: not among "
+                                     f"{', '.join(STUDIO_PACKS)}")
             if capability == "tts":
                 spec["voices"] = check_tts_voices(spec.get("voices", "auto"))
             self.capabilities[capability] = spec
         if not self.capabilities:
-            raise ValueError("No [capabilities]: what this server offers (llm, comfy, tts, stt, clone)")
+            raise ValueError("No [capabilities]: what this server offers (llm, comfy, tts, stt, clone, studio)")
         if "comfy" in self.capabilities and set(COMFY_KINDS) & set(self.capabilities):
             raise ValueError("capabilities: comfy (every ComfyUI template) or images / video / music, not both")
         for kind in COMFY_KINDS:
@@ -1254,7 +1276,7 @@ class ProcessBackend(Backend):
 
     def __init__(self, config: Config):
         super().__init__(config)
-        self.venv = config.state_dir / "venv"  # api / audio targets; clone: venv-clone
+        self.venv = config.state_dir / "venv"  # api / audio targets; clone: venv-clone, studio: venv-studio
         self.run_dir = config.state_dir / "run" / "workers"
         self.python = config.process.get("python") or sys.executable
         self._preflight = (0.0, "")
@@ -1270,14 +1292,14 @@ class ProcessBackend(Backend):
         return problem
 
     def venv_of(self, unit: Unit) -> Path:
-        return self.venv.with_name("venv-clone") if unit.target == "clone" else self.venv
+        return self.venv.with_name(f"venv-{unit.target}") if unit.target in OWN_ENVIRONMENT else self.venv
 
     def bin_of(self, unit: Unit) -> Path:
         return self.venv_of(unit) / ("Scripts" if WINDOWS else "bin")
 
     def _locks(self, unit: Unit, snapshot: dict) -> list[Path]:
-        if unit.target == "clone":  # a complete environment of its own (api packages included)
-            names = ["clone.lock"]
+        if unit.target in OWN_ENVIRONMENT:
+            names = [f"{unit.target}.lock"]
         else:
             names = ["api.lock"] + (["audio.lock"] if unit.target == "audio" else [])
         if WINDOWS and (snapshot["path"] / "requirements" / "windows-extra.lock").exists():
@@ -1330,8 +1352,8 @@ class ProcessBackend(Backend):
             log(f"dependencies: {lock.name} (in the background)")
             # Windows: its extra lock along with each lock (what that lock's packages need there)
             extra = [f for f in self._locks(unit, snapshot) if f.name == "windows-extra.lock" and f != lock]
-            # clone.lock is complete but leaves out what chatterbox-tts declares and never needs (gradio)
-            no_deps = ["--no-deps"] if lock.name == "clone.lock" else []
+            # These locks are complete but leave out what their packages declare and never need (gradio)
+            no_deps = ["--no-deps"] if lock.stem in OWN_ENVIRONMENT else []
             installed = run([str(self.bin_of(unit) / "python"), "-m", "pip", "install", "--quiet", "--require-hashes",
                              *no_deps, *(a for f in [lock, *extra] for a in ("-r", str(self._installable(f, venv))))],
                             3600)
@@ -1355,7 +1377,7 @@ class ProcessBackend(Backend):
         m = self.config.models_dir
         return {"JARVIS_PIPER_VOICES_DIR": str(m / "piper"), "JARVIS_WHISPER_DOWNLOAD_ROOT": str(m / "whisper"),
                 "HF_HOME": str(m / "kokoro" / "huggingface"), "JARVIS_CHATTERBOX_DIR": str(m / "chatterbox"),
-                "JARVIS_CHATTERBOX_VOICES_DIR": str(m / "chatterbox-voices")}
+                "JARVIS_CHATTERBOX_VOICES_DIR": str(m / "chatterbox-voices"), "JARVIS_STUDIO_DIR": str(m / "studio")}
 
     def start(self, unit, snapshot, version, env, env_hash, tag):
         node = unit.node(self.config.name, tag)
@@ -1461,7 +1483,7 @@ class DockerBackend(Backend):
     def model_paths(self):
         return {"JARVIS_PIPER_VOICES_DIR": "/models/piper", "JARVIS_WHISPER_DOWNLOAD_ROOT": "/models/whisper",
                 "HF_HOME": "/models/kokoro/huggingface", "JARVIS_CHATTERBOX_DIR": "/models/chatterbox",
-                "JARVIS_CHATTERBOX_VOICES_DIR": "/models/chatterbox-voices"}
+                "JARVIS_CHATTERBOX_VOICES_DIR": "/models/chatterbox-voices", "JARVIS_STUDIO_DIR": "/models/studio"}
 
     def start(self, unit, snapshot, version, env, env_hash, tag):
         image = self._image(unit, snapshot)
@@ -1494,6 +1516,9 @@ class DockerBackend(Backend):
                 (models / sub).mkdir(parents=True, exist_ok=True)
             args += ["-v", f"{models / 'chatterbox'}:/models/chatterbox",
                      "-v", f"{models / 'chatterbox-voices'}:/models/chatterbox-voices:ro"]
+        if unit.target == "studio":
+            (self.config.models_dir / "studio").mkdir(parents=True, exist_ok=True)
+            args += ["-v", f"{self.config.models_dir / 'studio'}:/models/studio"]
         for volume in self.config.docker.get("volumes") or []:
             args += ["-v", os.path.expanduser(volume)]
         if unit.spec.get("cpus"):
@@ -1758,6 +1783,9 @@ class Agent:
                     self.clone_voices = clone_voices(self.config.models_dir / "chatterbox-voices")
                     unit.offer = ["clone"] + [v["id"] for v in self.clone_voices]
                     unit.queues = ["tts.clone"] + [f"tts.clone.{slug(v['name'])}" for v in self.clone_voices]
+                elif unit.capability == "studio":
+                    unit.offer, unit.note = studio_packs(self.config, spec["packs"])
+                    unit.queues = [f"tts.studio.{p}" for p in unit.offer]
                 elif unit.capability == "tts":
                     self.voices, unit.note = piper_voices(self.config.models_dir / "piper", spec["voices"])
                     unit.offer = [v["id"] for v in self.voices]
@@ -2473,8 +2501,10 @@ def command_join(args) -> int:
         capabilities["stt"] = {"max": 1, "memory": "4g"}
     if getattr(args, "clone", False):
         capabilities["clone"] = {"max": 1, "memory": "10g"}
+    if getattr(args, "studio", None):
+        capabilities["studio"] = {"max": 1, "memory": "14g", "packs": names(args.studio)}
     if not capabilities:
-        print("join: nothing offered (--llm, --comfy-templates, --tts, --stt, --clone)", file=sys.stderr)
+        print("join: nothing offered (--llm, --comfy-templates, --tts, --stt, --clone, --studio)", file=sys.stderr)
         return 1
     state = Path(os.path.expanduser(args.state_dir))
     for folder in (state, state / "run", state / "logs"):
@@ -2558,6 +2588,8 @@ def main() -> int:
     parser.add_argument("--tts", action="store_true", help="join: offer text to speech")
     parser.add_argument("--clone", action="store_true",
                         help="join: offer voice cloning (Chatterbox: ~3 GB of models, PyTorch; slow on CPU)")
+    parser.add_argument("--studio", nargs="?", const="auto", metavar="PACKS",
+                        help="join: offer studio voices, high quality and slow (auto, or pocket,qwen,voxcpm,ming)")
     parser.add_argument("--stt", action="store_true", help="join: offer speech to text")
     parser.add_argument("--python", help="join: the Python of process-mode workers' virtualenv (default: this one)")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434", help="join: this server's Ollama")

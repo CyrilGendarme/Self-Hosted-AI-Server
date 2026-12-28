@@ -192,7 +192,8 @@ class SpeechLine(BaseModel):
 
 class SynthesizeRequest(BaseModel):
     text: str | None = Field(None, min_length=1, max_length=20000, description="Required unless lines is given")
-    voice: str | None = Field(None, description="Piper or kokoro:<voice> (GET /api/v1/audio/voices)")
+    voice: str | None = Field(None, description="Piper, kokoro:<voice> or a studio voice such as "
+                                                      "qwen:fr-serena (GET /api/v1/audio/voices)")
     language: str | None = Field(None, pattern=r"^[A-Za-z]{2,3}([-_][A-Za-z]{2})?$",
                                  description="Without a voice: that language's default voice (fr, en-GB...)")
     voices: list[str] | None = Field(None, min_length=1, max_length=10,
@@ -230,6 +231,8 @@ class JobOut(BaseModel):
     id: str
     kind: JobKind
     status: JobStatus
+    behind_running: bool | None = Field(None, description="Of a queued job, in the answer to GET /jobs/{id}: a server "
+                                                          "is busy with another job, and takes this one after it")
     progress: float | None = None
     result: dict[str, Any] | None = None
     error: str | None = None

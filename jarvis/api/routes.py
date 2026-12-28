@@ -48,7 +48,7 @@ def accepts_feedback(job: Job) -> bool:
 
 
 def job_out(job: Job) -> JobOut:
-    fixed = {"status_url", "profile", "feedback", "feedback_url"}
+    fixed = {"behind_running", "status_url", "profile", "feedback", "feedback_url"}
     return JobOut.model_validate(
         {**{c: getattr(job, c) for c in JobOut.model_fields if c not in fixed},
          "status_url": f"/api/v1/jobs/{job.id}",
@@ -459,7 +459,10 @@ async def audio_transcribe(
 
 @router.post("/audio/synthesize", response_model=JobOut, status_code=202, tags=["audio"])
 def audio_synthesize(req: SynthesizeRequest, key: ApiKey = Depends(require_api_key), db: Session = Depends(get_db)):
-    """Text to speech (Piper or Kokoro voices). Returns a job; its result has the WAV files.
+    """Text to speech (Piper, Kokoro or studio voices). Returns a job; its result has the WAV files.
+
+    Studio voices (pocket:, qwen:, voxcpm:, ming:) sound better and are slower: 1 to 7 times the length of
+    the audio on a fast processor. The job's progress moves with each sentence or two.
 
     One voice: speech.wav. Several voices: the same text once per voice. Lines: a dialogue, one voice
     per line, joined into speech.wav."""
@@ -489,10 +492,29 @@ def _synthesize_params(req: SynthesizeRequest, key: ApiKey, db: Session) -> tupl
     if req.lines:
         params["lines"] = [{"text": line.text, "voice": line.voice or voice} for line in req.lines]
         params["pause_ms"] = req.pause_ms
+    _check_studio_voices(params)
     clones = [v for v in fleet.requested_voices(params) if v and v.startswith("clone:")]
     if clones:
         _clone_params(key, params, clones, language, req.exaggeration, req.cfg_weight, profile_voices)
     return params, prof
+
+
+def _check_studio_voices(params: dict) -> None:
+    """Studio voices (qwen:fr-serena...): they exist, all of one pack (a job runs on one model)."""
+    from jarvis.engines import studio
+
+    asked = fleet.requested_voices(params)
+    packs = {studio.pack_of(v) for v in asked}
+    if packs == {None} or not packs:
+        return
+    if len(packs) > 1:
+        raise HTTPException(422, "Voices of a studio pack (pocket:, qwen:, voxcpm:, ming:) cannot be mixed with "
+                                 "other voices in one request")
+    unknown = sorted({v for v in asked if v not in studio.VOICES})
+    if unknown:
+        raise HTTPException(422, f"No such voice: {', '.join(unknown)} (GET /api/v1/audio/voices)")
+    if params.get("speaker_id") is not None or params.get("length_scale") is not None:
+        raise HTTPException(422, "speaker_id and length_scale are for Piper voices, not studio ones")
 
 
 def _clone_params(key: ApiKey, params: dict, clones: list[str], language: str | None,
@@ -636,7 +658,7 @@ def delete_clone_voice(name: str, key: ApiKey = Depends(require_api_key)):
 @router.get("/audio/voices", tags=["audio"])
 def audio_voices(language: str | None = Query(None, description="Only this language: fr, en-GB..."),
                  key: ApiKey = Depends(require_api_key)):
-    """Installed Piper voices, supported Kokoro voices and cloned voices (clone:<name>), with their
+    """Installed Piper voices, supported Kokoro voices, studio and cloned voices (clone:<name>), with their
     language; every language in languages."""
     from jarvis.engines import voices
 
@@ -664,7 +686,10 @@ def get_job(
     while job.status in (JobStatus.queued, JobStatus.running) and time.monotonic() < deadline:
         time.sleep(0.5)
         db.refresh(job)
-    return job_out(job)
+    out = job_out(job)
+    if job.status == JobStatus.queued:
+        out.behind_running = fleet.behind_running(db, job)
+    return out
 
 
 @router.get("/jobs", response_model=JobList, tags=["jobs"])

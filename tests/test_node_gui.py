@@ -839,7 +839,7 @@ def test_save_checked_by_the_nodes_own_agent(gui, state, tmp_path):
     (clone / "fleet").mkdir()
     (clone / "fleet" / "jarvis_node.py").write_text(
         (ROOT / "fleet" / "jarvis_node.py").read_text().replace(
-            'CAPABILITIES = ("llm", "comfy", "images", "video", "music", "tts", "stt", "clone")',
+            'CAPABILITIES = ("llm", "comfy", "images", "video", "music", "tts", "stt", "clone", "studio")',
             'CAPABILITIES = ("llm", "comfy", "tts", "stt", "clone")'))
     c = gui.Controller(str(state))
     raw = c.raw_config()
@@ -985,3 +985,19 @@ def test_cli_limits(cli, state, capsys, monkeypatch):
     assert dumped["limits"]["cpu_cores"] == 1 and dumped["limits"]["rest_between_jobs_s"] == 180
     assert run("limits", "--rest", "0") == 0
     assert cli.g.Controller(str(state)).limits()["rest_between_jobs_s"] is None
+
+
+def test_studio_packs_chosen(gui, cli, state, capsys):
+    c = gui.Controller(state)
+    assert not any(p["offered"] for p in c.studio_packs())
+    c.set_studio_packs(["qwen", "pocket"])
+    assert c.capabilities()["studio"]["packs"] == ["pocket", "qwen"]
+    assert [p["name"] for p in c.studio_packs() if p["offered"]] == ["pocket", "qwen"]
+    with pytest.raises(ValueError, match="No such pack"):
+        c.set_studio_packs(["magpie"])
+    with pytest.raises(ValueError, match="No pack left"):
+        c.set_studio_packs([])
+    c.set_studio_packs(list(gui.STUDIO_PACK_INFO))
+    assert c.capabilities()["studio"]["packs"] == "auto"
+    assert set(gui.STUDIO_PACK_INFO) == set(gui.jn.STUDIO_PACKS)
+    assert gui.describe_queue("tts.studio.qwen") == "studio voices (Qwen3-TTS)"

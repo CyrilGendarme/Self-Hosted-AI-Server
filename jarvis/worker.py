@@ -455,8 +455,13 @@ def _clone(text: str, voice: str, p: dict) -> bytes:
                                      cfg_weight=0.5 if p.get("cfg_weight") is None else p["cfg_weight"])
 
 
-def _speak(text: str, voice: str | None, p: dict, strict: bool = True) -> tuple[bytes, str]:
-    """One clip in one voice. speaker_id only exists for Piper: with several voices it is skipped for Kokoro."""
+def _speak(text: str, voice: str | None, p: dict, strict: bool = True, progress=None) -> tuple[bytes, str]:
+    """One clip in one voice. speaker_id only exists for Piper: with several voices it is skipped for Kokoro.
+    progress(0 to 1): called along the way by the studio voices, which can take hours."""
+    from jarvis.engines import studio
+
+    if studio.pack_of(voice):
+        return studio.synthesize(text, voice, progress=progress), voice
     if voice and voice.startswith("clone:"):
         return _clone(text, voice, p), voice
     if voice and voice.startswith("kokoro:"):
@@ -477,6 +482,15 @@ def _voice_file(voice: str) -> str:
     return "speech_" + "".join(c if c.isalnum() or c in "-_." else "_" for c in voice) + ".wav"
 
 
+def _part_progress(ctx: JobContext, part: int, parts: int):
+    """The progress(0 to 1) of one part among several, written on the job; stops a cancelled job."""
+    def progress(done: float) -> None:
+        if ctx.is_cancelled():
+            raise EngineError("Cancelled")
+        ctx.update(progress=(part + done) / parts)
+    return progress
+
+
 def _synthesize(ctx: JobContext, p: dict) -> dict:
     if p.get("lines"):  # dialogue: one voice per line, joined
         from jarvis.engines import wav as wavtools
@@ -486,7 +500,8 @@ def _synthesize(ctx: JobContext, p: dict) -> dict:
             if ctx.is_cancelled():
                 raise EngineError("Cancelled")
             ctx.update(progress=i / len(p["lines"]))
-            clip, used = _speak(line["text"], line.get("voice"), p, strict=False)
+            clip, used = _speak(line["text"], line.get("voice"), p, strict=False,
+                                progress=_part_progress(ctx, i, len(p["lines"])))
             clips.append(clip)
             lines.append({"voice": used, "text": line["text"]})
         joined, spans = wavtools.join(clips, p.get("pause_ms", 300))
@@ -500,11 +515,12 @@ def _synthesize(ctx: JobContext, p: dict) -> dict:
             if ctx.is_cancelled():
                 raise EngineError("Cancelled")
             ctx.update(progress=i / len(p["voices"]))
-            clip, used = _speak(p["text"], voice, p, strict=False)
+            clip, used = _speak(p["text"], voice, p, strict=False,
+                                progress=_part_progress(ctx, i, len(p["voices"])))
             files.append(ctx.store(_voice_file(used), clip, "audio/wav"))
             used_voices.append(used)
         return {"files": files, "voices": used_voices}
-    wav, used_voice = _speak(p["text"], p.get("voice"), p)
+    wav, used_voice = _speak(p["text"], p.get("voice"), p, progress=_part_progress(ctx, 0, 1))
     return {"files": [ctx.store("speech.wav", wav, "audio/wav")], "voice": used_voice}
 
 

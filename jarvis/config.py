@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     chatterbox_voices_dir: Path = Path("/models/chatterbox-voices")  # this server's reference voices
     chatterbox_revision: str = "5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18"  # ResembleAI/chatterbox
     chatterbox_device: str = "auto"  # auto (cuda if there is one), cpu, cuda
+    # Studio voices (Pocket TTS, Qwen3-TTS, VoxCPM2, Ming-3.0; jarvis/engines/studio.py): the studio workers only
+    studio_dir: Path = Path("/models/studio")
 
     # Storage of generated files: "local" (a folder) or "s3" (R2-storage / Garage, any S3);
     # "presigned" on a fleet's AI servers (URLs signed by the hub for each job)

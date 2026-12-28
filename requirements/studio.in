@@ -1,0 +1,16 @@
+# Studio voices (fleet capability "studio"): Pocket TTS, Qwen3-TTS, VoxCPM2, and what Ming-3.0's code
+# (jarvis/vendor/ming_tts) imports
+pocket-tts==4.0.1
+qwen-tts==0.1.1
+voxcpm==2.0.3
+# Pocket TTS cannot read digits
+num2words==0.5.14
+# VoxCPM needs torch.jit.script, gone from the newest PyTorch
+torch==2.8.0
+torchaudio==2.8.0
+transformers==4.57.3
+diffusers==0.33.0
+x-transformers==2.9.2
+loguru
+onnxruntime
+psutil

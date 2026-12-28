@@ -1,0 +1,10 @@
+# Left out of requirements/studio.lock: web demos, training, noise removal of reference clips, sentence
+# timestamps, none of them imported when speaking.
+gradio ; python_version < "0"
+spaces ; python_version < "0"
+datasets ; python_version < "0"
+modelscope ; python_version < "0"
+funasr ; python_version < "0"
+matplotlib ; python_version < "0"
+argbind ; python_version < "0"
+torchcodec ; python_version < "0"

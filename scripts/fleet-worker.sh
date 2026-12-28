@@ -27,6 +27,8 @@
 #       --stt                    speech to text (the hub's Whisper model, downloaded on first use)
 #       --clone                  voice cloning (Chatterbox, 23 languages): heavy, ~3 GB of models
 #                                and PyTorch, slow on CPU; reference voices in models/chatterbox-voices
+#       --studio                 studio voices (Pocket TTS, Qwen3-TTS, VoxCPM2, Ming-3.0): higher quality,
+#                                1 to 7 times the length of the audio, 3 to 12 GB of memory, no GPU
 #     Other:
 #       --mode auto|docker|process  how workers run (default auto: Docker when usable)
 #       --yes                    no questions
@@ -175,7 +177,7 @@ worker_python() {
 
 cmd_install() {
   local code="" code_file="" llm="" llm_max=1 ollama=native images="" video=0 storyboard=0 music=0 wan=0 gpu="" comfy_max=1
-  local raw=0 tts=0 stt=0 clone=0 voices=() voice_langs="" mode=auto worker_python=""
+  local raw=0 tts=0 stt=0 clone=0 studio=0 voices=() voice_langs="" mode=auto worker_python=""
   while [ $# -gt 0 ]; do case "$1" in
     --join) code="${2:?--join CODE}"; shift 2 ;;
     --join-file) code_file="${2:?--join-file FILE}"; shift 2 ;;
@@ -195,6 +197,7 @@ cmd_install() {
     --voice-languages) tts=1; voice_langs="${2//,/ }"; shift 2 ;;
     --stt) stt=1; shift ;;
     --clone) clone=1; shift ;;
+    --studio) studio=1; shift ;;
     --mode) mode="${2:?}"; shift 2 ;;
     --yes|-y) export ASSUME_YES=1; shift ;;
     -h|--help) usage ;;
@@ -218,8 +221,8 @@ cmd_install() {
   [ "$music" = 0 ] || { models+=(ace15); templates+=(ace15_music); }
   [ "$wan" = 0 ] || { models+=(wan22); templates+=(wan22_5b); }
   local comfy=0; [ "${#templates[@]}" = 0 ] || comfy=1
-  [ -n "$llm" ] || [ "$comfy" = 1 ] || [ "$tts" = 1 ] || [ "$stt" = 1 ] || [ "$clone" = 1 ] \
-    || die "Offers nothing: choose --llm, --images, --video, --storyboard, --music, --video-wan, --tts, --stt and/or --clone"
+  [ -n "$llm" ] || [ "$comfy" = 1 ] || [ "$tts" = 1 ] || [ "$stt" = 1 ] || [ "$clone" = 1 ] || [ "$studio" = 1 ] \
+    || die "Offers nothing: choose --llm, --images, --video, --storyboard, --music, --video-wan, --tts, --stt, --clone and/or --studio"
 
   step 1 "Prerequisites"
   command -v python3 >/dev/null || die "python3 required (3.10+)"
@@ -266,6 +269,7 @@ print(j.decode_join(os.environ["JOIN_CODE"])["worker_env"].get("JARVIS_OLLAMA_DE
   [ "$tts" = 0 ] || args+=(--tts)
   [ "$stt" = 0 ] || args+=(--stt)
   [ "$clone" = 0 ] || args+=(--clone)
+  [ "$studio" = 0 ] || args+=(--studio)
   joined="$(python3 "$AGENT" "${args[@]}")" || die "Join code refused (above)"
   local name hub config
   name="$(json_get name <<<"$joined")"; hub="$(json_get hub <<<"$joined")"; config="$(json_get config <<<"$joined")"
@@ -319,7 +323,8 @@ print(j.decode_join(os.environ["JOIN_CODE"])["worker_env"].get("JARVIS_OLLAMA_DE
   fi
   [ "$stt" = 0 ] || info "Whisper $(json_get worker_env JARVIS_WHISPER_MODEL <<<"$joined" | grep . || echo small): downloaded by the first transcription (models/whisper)"
   [ "$clone" = 0 ] || info "Voice cloning: its models (~3.2 GB, models/chatterbox) and packages (PyTorch) come with its first job"
-  [ "$tts$stt$clone" != 000 ] || info "Skipped"
+  [ "$studio" = 0 ] || info "Studio voices: each pack's model (0.7 to 5 GB, models/studio) and the packages (~2 GB) come with its first job"
+  [ "$tts$stt$clone$studio" != 0000 ] || info "Skipped"
 
   step 6 "Start"
   python3 "$AGENT" check -c "$config" || warn "Check failed (above): the agent keeps retrying; logs in $STATE/logs"

@@ -159,6 +159,28 @@ def test_only_the_current_dispatch_runs_a_job(monkeypatch):
     assert job.status == JobStatus.succeeded and job.node and job.heartbeat_at is not None
 
 
+def test_a_queued_job_says_it_waits_behind_a_running_one(client, fleet_on):
+    """A client waiting for its speech: the same workers read another one, whoever asked for it."""
+    def add(kind, status, params, heartbeat=None):
+        with get_sessionmaker()() as db:
+            job = Job(kind=kind, status=status, params=params, heartbeat_at=heartbeat, started_at=heartbeat)
+            db.add(job)
+            db.commit()
+            return job.id
+
+    def behind(job_id):
+        with get_sessionmaker()() as db:
+            return fleet.behind_running(db, db.get(Job, job_id))
+
+    speech, now = JobKind.audio_synthesize, utcnow()
+    waiting = add(speech, JobStatus.queued, {"text": "a", "voice": "qwen:fr-serena"})
+    add(speech, JobStatus.running, {"text": "a", "voice": "fr_FR-siwis-medium"}, now)
+    add(speech, JobStatus.running, {"text": "a", "voice": "ming:fr-claire"}, now - timedelta(hours=1))  # its server is gone
+    assert not behind(waiting)
+    add(speech, JobStatus.running, {"text": "a", "voice": "voxcpm:fr-claire"}, now)
+    assert behind(waiting)
+
+
 def test_a_worker_that_lost_its_lease_writes_nothing():
     from jarvis.worker import JobContext
 
