@@ -297,12 +297,24 @@ def test_weak_voices_are_not_proposed(gui, voices):
         "fr_FR-tom-medium", "en_US-lessac-high", "en_GB-alan-medium", "de_DE-thorsten-high", "kk_KZ-raya-low"]
 
 
+def test_voices_without_commercial_use_are_never_proposed(gui, voices):
+    """Not even as a language's only voice; one already on this machine is still listed as here."""
+    (gui.ROOT / "jarvis").mkdir()
+    (gui.ROOT / "jarvis" / "piper-voices-not-offered.txt").write_text(
+        "# why\nen_US-lessac-high\nen_GB-alan-medium\nit_IT-paola-medium\n")
+    catalog = voices.voice_catalog()
+    assert {v["name"] for v in catalog if not v["offered"]} == {
+        "en_US-lessac-high", "en_GB-alan-medium", "it_IT-paola-medium"}
+    assert next(v for v in catalog if v["name"] == "it_IT-paola-medium")["installed"]
+    assert [v["name"] for v in voices.proposed_voices(catalog)] == ["en_US-amy-low", "de_DE-thorsten-high"]
+
+
 def test_every_language_keeps_a_voice(gui):
     """The list shipped with the repository: names of the pinned voices, or of other languages."""
     names = [line.split()[0] for line in (ROOT / "requirements" / "piper-voices-weak.txt").read_text().splitlines()
              if line.strip() and not line.startswith("#")]
     assert len(names) == len(set(names)) and all(gui.VOICE_NAME.match(n) for n in names)
-    assert not {"en_US-lessac-medium", "en_US-lessac-high", "fr_FR-siwis-medium", "fr_FR-tom-medium"} & set(names)
+    assert not {"en_US-kristin-medium", "en_US-ljspeech-high", "fr_FR-siwis-medium", "fr_FR-tom-medium"} & set(names)
 
 
 def test_voice_sample_urls(voices):

@@ -218,9 +218,9 @@ def test_synthesize_kokoro_rejects_piper_speaker_id(client, auth):
 def test_audio_voice_list_includes_kokoro(client, auth, monkeypatch):
     from jarvis.engines import piper
 
-    monkeypatch.setattr(piper, "list_voices", lambda: ["en_US-lessac-medium"])
+    monkeypatch.setattr(piper, "list_voices", lambda: ["en_US-kristin-medium"])
     voices = client.get("/api/v1/audio/voices", headers=auth).json()["voices"]
-    assert "en_US-lessac-medium" in voices
+    assert "en_US-kristin-medium" in voices
     assert "kokoro:af_heart" in voices
 
 

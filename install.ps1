@@ -25,7 +25,7 @@ Options:
                               animated; a GPU with 8 GB or more)
   -NoModels                   don't download the SD 1.5 checkpoint (~2 GB)
   -NoService                  don't start ComfyUI at each logon (scheduled task)
-  -Voice NAME[,NAME]          Piper voices (default en_US-lessac-medium); -NoVoice
+  -Voice NAME[,NAME]          Piper voices (default en_US-kristin-medium); -NoVoice
   -VoiceLanguages en,fr       also the good pinned Piper voices of these languages (en+fr: 27, ~2.0 GB)
   -BundledPostgres            use the bundled Postgres (default on a new install)
   -SharedPostgres DIR         use the shared Postgres of standalone-postgresql-container in DIR
@@ -246,8 +246,11 @@ if ($comfy) {
 Step 6 "Piper voices"
 if ($NoVoice) { Info "Skipped" }
 else {
-    if (-not $Voice) { $Voice = @(Get-EnvValue "JARVIS_PIPER_DEFAULT_VOICE") | Where-Object { $_ } }
-    if (-not $Voice) { $Voice = @("en_US-lessac-medium") }
+    if (-not $Voice) { $Voice = @(Get-EnvValue "JARVIS_PIPER_DEFAULT_VOICE") | Where-Object { $_ }
+        # Not offered (its licence): another default
+        if ($Voice -and -not (Test-VoiceOffered $Voice[0])) { $Voice = $null; Set-EnvValue "JARVIS_PIPER_DEFAULT_VOICE" "en_US-kristin-medium" }
+    }
+    if (-not $Voice) { $Voice = @("en_US-kristin-medium") }
     foreach ($v in $Voice) { & "$S\download-piper-voice.ps1" $v }
     if ($VoiceLanguages) { & "$S\download-piper-voices.ps1" @VoiceLanguages }
     $piper = Join-Path $Root "models\piper"

@@ -63,8 +63,8 @@ sizes) and Whisper `large-v3` (estimate).
 | Character video (ComfyUI) | Wan 2.2 I2V A14B: `wan22_14b_i2v` | `scripts/download-comfy-models.sh wan22_14b` | very high | very high | very high (NVIDIA, 24 GB+) | about 31 GB (estimate) |
 | Speech to text | Whisper `small` | default | low | low | low | 0.5 GB |
 | Speech to text | Whisper `large-v3` | first use, or `scripts/download-whisper-model.sh large-v3` | high | medium | low | about 3 GB (estimate) |
-| Text to speech | Piper, one voice | default (`en_US-lessac-medium`) | low | low | low | about 60 MB |
-| Text to speech | Piper, the good English and French voices | `--voice-languages en,fr` | low | low | low | 2.0 GB |
+| Text to speech | Piper, one voice | default (`en_US-kristin-medium`) | low | low | low | about 60 MB |
+| Text to speech | Piper, the good English and French voices | `--voice-languages en,fr` | low | low | low | 1.6 GB |
 | Text to speech | Kokoro (45 voices) | on first use | low | low | low | 0.3 GB |
 
 **Writing in French and English.** The Gemma 4 tiers write noticeably more natural French than

@@ -712,7 +712,7 @@ def audio_voices(language: str | None = Query(None, description="Only this langu
         "voices": [v["id"] for v in found],
         "details": found,
         "languages": voices.languages(),
-        "default": voices.default_voice(language) if language else get_settings().piper_default_voice,
+        "default": voices.default_voice(language) if language else voices.server_default(),
     }
 
 

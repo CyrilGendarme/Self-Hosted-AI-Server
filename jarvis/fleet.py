@@ -103,6 +103,8 @@ def with_default_models(kind: JobKind, params: dict) -> dict:
     """The parameters with the hub's defaults written in, for what the request leaves out (model,
     checkpoint, voice, Whisper size): every server runs exactly that, whatever its own defaults
     (it got the hub's when it joined; they may have changed since)."""
+    from jarvis.engines import voices
+
     s = get_settings()
     if kind == JobKind.chat:
         return {**params, "model": params.get("model") or s.ollama_default_model}
@@ -110,9 +112,9 @@ def with_default_models(kind: JobKind, params: dict) -> dict:
         return {**params, "model": params.get("model") or s.whisper_model}
     if kind == JobKind.audio_synthesize:
         if params.get("lines"):
-            return {**params, "lines": [{**line, "voice": line.get("voice") or s.piper_default_voice}
+            return {**params, "lines": [{**line, "voice": line.get("voice") or voices.server_default()}
                                         for line in params["lines"]]}
-        return params if params.get("voices") else {**params, "voice": params.get("voice") or s.piper_default_voice}
+        return params if params.get("voices") else {**params, "voice": params.get("voice") or voices.server_default()}
     return _with_default_checkpoint(params)
 
 
@@ -210,9 +212,10 @@ def check_voices(params: dict) -> None:
     published = {v["id"] for v in tts_voices()}
     if not published:
         return
-    default = get_settings().piper_default_voice
+    from jarvis.engines import voices
+
     for voice in requested_voices(params):
-        voice = voice or default
+        voice = voice or voices.server_default()
         if voice.startswith(("kokoro:", "clone:")):
             continue
         if voice not in published:

@@ -3,13 +3,13 @@
 # of versions.env. Voices with a PIPER_SHA256_* entry there, or a line in
 # requirements/piper-voices.lock, are checksum-verified.
 # Voices: https://huggingface.co/rhasspy/piper-voices  (samples: https://rhasspy.github.io/piper-samples/)
-#   scripts/download-piper-voice.sh en_US-lessac-medium
+#   scripts/download-piper-voice.sh en_US-kristin-medium
 #   scripts/download-piper-voice.sh fr_FR-siwis-medium
 #   scripts/download-piper-voice.sh fr_FR-siwis-medium /path/models/piper   (another folder)
 source "$(dirname "$0")/lib.sh"
-VOICE="${1:?voice name, e.g. en_US-lessac-medium}"
+VOICE="${1:?voice name, e.g. en_US-kristin-medium}"
 DEST="${2:-$ROOT/models/piper}"
-[[ "$VOICE" =~ ^(([a-z]{2,3})_[A-Z]{2})-([^-/[:space:]]+)-(x_low|low|medium|high)$ ]] || die "Voice name like en_US-lessac-medium expected"
+[[ "$VOICE" =~ ^(([a-z]{2,3})_[A-Z]{2})-([^-/[:space:]]+)-(x_low|low|medium|high)$ ]] || die "Voice name like en_US-kristin-medium expected"
 locale="${BASH_REMATCH[1]}" lang="${BASH_REMATCH[2]}" name="${BASH_REMATCH[3]}" quality="${BASH_REMATCH[4]}"
 urlencode() {  # a few voice names are not ASCII (one Portuguese voice has a tilde): percent-encoded
   local LC_ALL=C s="$1" out="" c i

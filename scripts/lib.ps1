@@ -41,6 +41,8 @@ function New-Secret {
 # --- .env: KEY=VALUE lines, written as UTF-8 without BOM ----------------------------------
 function Read-EnvLines { if (Test-Path $EnvFile) { @(Get-Content $EnvFile) } else { @() } }
 function Write-EnvLines($lines) { [IO.File]::WriteAllLines($EnvFile, [string[]]$lines, (New-Object Text.UTF8Encoding $false)) }
+# A Piper voice whose licence allows commercial use (jarvis\piper-voices-not-offered.txt has the others)
+function Test-VoiceOffered($name) { $name -notin (Get-Content (Join-Path $Root "jarvis\piper-voices-not-offered.txt")) }
 function Get-EnvValue($key) {
     $line = Read-EnvLines | Where-Object { $_.StartsWith("$key=") } | Select-Object -Last 1
     if ($line) { return $line.Substring($key.Length + 1).Trim() } else { return "" }

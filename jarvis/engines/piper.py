@@ -1,7 +1,7 @@
 """Piper adapter (text-to-speech). Runs inside the audio worker.
 
 Voices are ONNX files with their JSON config, in JARVIS_PIPER_VOICES_DIR:
-    <voice>.onnx  and  <voice>.onnx.json      e.g. en_US-lessac-medium.onnx
+    <voice>.onnx  and  <voice>.onnx.json      e.g. en_US-kristin-medium.onnx
 Download them with scripts/download_piper_voice.ps1 / .sh (from huggingface.co/rhasspy/piper-voices).
 """
 

@@ -126,6 +126,37 @@ def test_voices_have_languages_and_filter(client, auth, piper_voices):
     assert client.get("/api/v1/audio/voices?language=xx", headers=auth).json()["voices"] == []
 
 
+def test_voices_without_commercial_use_are_not_offered(client, auth, monkeypatch, fake_voices):
+    """Neither listed nor a default, even when set as the default; still spoken when named."""
+    from jarvis.config import get_settings
+    from jarvis.engines import piper, voices
+
+    listed = lambda query="": client.get(f"/api/v1/audio/voices{query}", headers=auth).json()
+    here = ["en_US-lessac-high", "en_US-joe-medium", "en_US-kristin-medium", "th_TH-tsync2-medium"]
+    monkeypatch.setattr(piper, "list_voices", lambda: here)
+    monkeypatch.setattr(get_settings(), "piper_default_voice", "en_US-lessac-high")
+    answer = listed()
+    assert [v for v in answer["voices"] if v in here] == ["en_US-joe-medium", "en_US-kristin-medium"]
+    assert "th-TH" not in {language["code"] for language in answer["languages"]}
+    assert answer["default"] == listed("?language=en")["default"] == "en_US-kristin-medium"
+    assert listed("?language=th")["default"] is None
+
+    def spoken(**body):
+        r = client.post("/api/v1/audio/synthesize", headers=auth, json={"text": "Hello", **body})
+        assert r.status_code == 202, r.text
+        return client.get(f"/api/v1/jobs/{r.json()['id']}?wait=5", headers=auth).json()["result"]["voice"]
+
+    assert spoken() == "en_US-kristin-medium"
+    assert spoken(voice="en_US-lessac-high") == "en_US-lessac-high"
+
+    here.remove("en_US-kristin-medium")
+    assert voices.server_default() == "en_US-joe-medium"
+    here.clear()
+    assert voices.server_default().startswith("kokoro:a")
+    assert not voices.is_offered("en_GB-semaine-medium#prudence") and voices.is_offered("en_GB-vctk-medium#p225")
+    assert voices.is_offered(voices.DEFAULT_VOICE)
+
+
 def test_language_picks_a_voice(client, auth, piper_voices, fake_voices):
     r = client.post("/api/v1/audio/synthesize", headers=auth, json={"text": "Bonjour", "language": "fr"})
     job = client.get(r.json()["status_url"], headers=auth).json()

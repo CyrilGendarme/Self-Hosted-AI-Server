@@ -1410,9 +1410,16 @@ class Controller:
 
     def weak_voices(self) -> set[str]:
         """requirements/piper-voices-weak.txt: the voices not proposed though Piper calls them medium or high."""
-        path = self.repository() / "requirements" / "piper-voices-weak.txt"
+        return self.voice_list("requirements/piper-voices-weak.txt")
+
+    def voices_not_offered(self) -> set[str]:
+        """jarvis/piper-voices-not-offered.txt: the voices whose licence forbids commercial use."""
+        return self.voice_list("jarvis/piper-voices-not-offered.txt")
+
+    def voice_list(self, name: str) -> set[str]:
+        path = self.repository() / name
         if not path.is_file():  # an older clone: this window's own list
-            path = ROOT / "requirements" / "piper-voices-weak.txt"
+            path = ROOT / name
         if not path.is_file():
             return set()
         return {line.split()[0] for line in path.read_text(encoding="utf-8").splitlines()
@@ -1421,7 +1428,8 @@ class Controller:
     @staticmethod
     def proposed_voices(catalog: list[dict]) -> list[dict]:
         """The voices to propose for download: neither installed nor weak. A language with nothing but weak
-        voices keeps its best one."""
+        voices keeps its best one. Those whose licence forbids commercial use: never."""
+        catalog = [v for v in catalog if v["offered"]]
         good = {v["language"] for v in catalog if not v["weak"]}
         best = {}
         for v in catalog:  # best quality first
@@ -1432,10 +1440,12 @@ class Controller:
     def voice_catalog(self) -> list[dict]:
         """Every Piper voice (voices.json), else the pinned ones, plus those installed here:
         {name, language (fr_FR), language_name (French (France)), quality, size, installed, pinned,
-        weak (low quality, or in weak_voices: proposed_voices leaves it out)};
+        weak (low quality, or in weak_voices: proposed_voices leaves it out), offered (False: its licence
+        forbids commercial use, the hub does not list it)};
         French first, then US and UK English, then the other languages by name, best quality first."""
         installed = set(self.voices())
         pinned, weak = self.pinned_voices(), self.weak_voices()
+        forbidden = self.voices_not_offered()
         index = self.voices_index() or {}
         out = []
         for name in set(index) | pinned | installed:
@@ -1457,6 +1467,7 @@ class Controller:
             out.append({"name": name, "language": language, "language_name": label, "quality": quality,
                         "size": size, "installed": name in installed, "pinned": name in pinned,
                         "weak": quality in ("low", "x_low") or name in weak,
+                        "offered": name not in forbidden,
                         "speakers": dict(sorted(speakers.items(), key=lambda kv: kv[1])) if len(speakers) > 1 else {}})
         names = {v["language"]: v["language_name"] for v in out if v["language_name"] != v["language"]}
         for v in out:  # a voice missing from the index: its language's name from another voice
@@ -2513,9 +2524,9 @@ class App:
         self.voice_search.trace_add("write", lambda *_: self.show_voices())
         ttk.Entry(options, textvariable=self.voice_search, width=10).pack(side="left")
         self.voice_name = self.by_name(options, self.download_voice, width=16)
-        self.hint(parts["box"], "Every voice on this machine is offered. Click \U0001F50A to hear a sample. "
-                                "'Install more' leaves out the voices known as weak or experimental: they still "
-                                "download by name.")
+        self.hint(parts["box"], "Every voice on this machine is offered, but those whose licence forbids commercial "
+                                "use. Click \U0001F50A to hear a sample. 'Install more' leaves these out, and the "
+                                "voices known as weak or experimental: they still download by name.")
         self.voice_rows = []
 
     def build_stt(self):

@@ -54,7 +54,7 @@ The installer, in order:
 4. installs Ollama (native, or in Docker with `--ollama docker`) and pulls the default
    `qwen3:4b-instruct` model (choose another size with `--model-tier`)
 5. installs ComfyUI with the PyTorch build for the detected GPU, and the SD 1.5 checkpoint
-6. downloads a Piper voice (`en_US-lessac-medium`); Kokoro downloads its model on first use
+6. downloads a Piper voice (`en_US-kristin-medium`); Kokoro downloads its model on first use
 7. builds and starts the containers, waits for the API, downloads the Whisper model, and
    starts ComfyUI as a service (systemd unit `jarvis-comfyui` on Linux, needs sudo; logon task
    "JARVIS ComfyUI" on Windows, no admin rights)
@@ -120,7 +120,11 @@ Each speaker of a multi-speaker Piper model is a voice of its own, `<model>#<spe
 (e.g. `en_GB-vctk-medium#p225`, `fr_FR-mls-medium#1840`). Every English and French Piper voice is
 pinned in `requirements/piper-voices.lock` (36 models, best quality of each). The weak ones (low,
 x_low, and those of `requirements/piper-voices-weak.txt`, with the reason) are not proposed, but
-install by name; this downloads the 27 others, about 2.0 GB:
+install by name. Those whose licence forbids commercial use (`jarvis/piper-voices-not-offered.txt`,
+Lessac and Ryan among them) are neither proposed nor listed by the API, and never a default: a hub
+whose `JARVIS_PIPER_DEFAULT_VOICE` is one of them uses `en_US-kristin-medium`, or
+a Kokoro voice while a speech server of the fleet lacks it. Files already on a
+machine stay, and still speak when named. This downloads the 22 others, about 1.6 GB:
 `scripts/download-piper-voices.sh en fr` (`.ps1` on Windows), or `install.sh --voice-languages en,fr`
 (`install.ps1 -VoiceLanguages en,fr`). One voice: `scripts/download-piper-voice.sh fr_FR-tom-medium`.
 Other languages: `scripts/pin-piper-voices.sh en fr nl` rewrites the lock first.
@@ -361,7 +365,7 @@ What the installer does, step by step, if you prefer to run each part yourself. 
 6. Speech: Whisper and Piper run inside `worker-audio`. Whisper's model (`small`, ~460 MB, into
    `./models/whisper`): `scripts/download-whisper-model.sh`, otherwise at the first
    transcription. Piper needs a voice:
-   `scripts/download-piper-voice.sh en_US-lessac-medium` (~60 MB; French: `fr_FR-siwis-medium`).
+   `scripts/download-piper-voice.sh en_US-kristin-medium` (~60 MB; French: `fr_FR-siwis-medium`).
 7. Check: `scripts/smoke-test.sh jv_...` / `.\scripts\smoke-test.ps1 -Key jv_...` (chat,
    image, TTS, then STT on the TTS output; offline engines are skipped).
 

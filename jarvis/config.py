@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     whisper_download_root: Path = Path("/models/whisper")
 
     piper_voices_dir: Path = Path("/models/piper")
-    piper_default_voice: str = "en_US-lessac-medium"
+    piper_default_voice: str = "en_US-kristin-medium"
     # Fleet: the speakers this server offers, set by its agent (capabilities.tts.voices), JSON:
     # {"fr_FR-mls-medium": ["1840", "3698"], ...}; a model not named offers all its speakers
     piper_speakers: str = ""

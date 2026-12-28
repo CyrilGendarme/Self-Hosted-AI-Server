@@ -224,7 +224,7 @@ function Invoke-Install {
     Step 5 "Speech"
     if ($tts) {
         $default = $joined.worker_env.JARVIS_PIPER_DEFAULT_VOICE
-        if (-not $default) { $default = "en_US-lessac-medium" }
+        if (-not $default -or -not (Test-VoiceOffered $default)) { $default = "en_US-kristin-medium" }
         foreach ($v in @($default) + $voices) { & (Join-Path $S "download-piper-voice.ps1") $v }
         if ($VoiceLanguages) { & (Join-Path $S "download-piper-voices.ps1") ($VoiceLanguages -split ",") }
         Info "Kokoro voices: downloaded by the first Kokoro job (models\kokoro)"

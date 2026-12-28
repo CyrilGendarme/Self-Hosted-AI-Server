@@ -995,6 +995,25 @@ def test_jobs_name_the_hub_defaults(client, auth, fleet_on, monkeypatch):
     assert params("audio/transcribe", files={"file": ("a.wav", b"x", "audio/wav")})["model"] == s.whisper_model
 
 
+def test_default_voice_is_on_every_server(fleet_on, monkeypatch):
+    """The speech servers share a queue: a voice only one of them has is not a default."""
+    from jarvis.engines import voices
+
+    def piper(*names):
+        return [{"id": n, "engine": "piper", "language": n[:5].replace("_", "-"), "quality": n.rsplit("-", 1)[1]}
+                for n in names]
+
+    monkeypatch.setattr(get_settings(), "piper_default_voice", "en_US-lessac-medium")
+    both = ("en_US-lessac-medium", "fr_FR-tom-medium")
+    publish_node(fleet_on, "a", ["tts"], voices=piper("en_US-kristin-medium", "fr_FR-siwis-high", *both))
+    assert voices.server_default() == "en_US-kristin-medium" and voices.default_voice("fr") == "fr_FR-siwis-high"
+    publish_node(fleet_on, "b", ["tts"], voices=piper(*both))
+    assert voices.server_default() == voices.default_voice("en") == "kokoro:af_heart"
+    assert voices.default_voice("fr") == "fr_FR-tom-medium"
+    publish_node(fleet_on, "b", ["tts"], voices=piper("en_US-kristin-medium", *both))
+    assert voices.server_default() == "en_US-kristin-medium"
+
+
 def test_default_templates_told(client, auth):
     listed = client.get("/api/v1/workflows", headers=auth).json()
     assert {n for n, t in listed.items() if t["kind"] == "image_generate" and t["default"]} == {"txt2img_sd15"}

@@ -458,13 +458,14 @@ def _clone(text: str, voice: str, p: dict) -> bytes:
 def _speak(text: str, voice: str | None, p: dict, strict: bool = True, progress=None) -> tuple[bytes, str]:
     """One clip in one voice. speaker_id only exists for Piper: with several voices it is skipped for Kokoro.
     progress(0 to 1): called along the way by the studio voices, which can take hours."""
-    from jarvis.engines import studio
+    from jarvis.engines import studio, voices
 
+    voice = voice or voices.server_default()
     if studio.pack_of(voice):
         return studio.synthesize(text, voice, progress=progress), voice
-    if voice and voice.startswith("clone:"):
+    if voice.startswith("clone:"):
         return _clone(text, voice, p), voice
-    if voice and voice.startswith("kokoro:"):
+    if voice.startswith("kokoro:"):
         if strict and p.get("speaker_id") is not None:
             raise EngineError("speaker_id is only supported by Piper voices")
         from jarvis.engines import kokoro
@@ -475,7 +476,7 @@ def _speak(text: str, voice: str | None, p: dict, strict: bool = True, progress=
     from jarvis.engines import piper
 
     wav = piper.synthesize(text, voice=voice, length_scale=p.get("length_scale"), speaker_id=p.get("speaker_id"))
-    return wav, voice or settings.piper_default_voice
+    return wav, voice
 
 
 def _voice_file(voice: str) -> str:

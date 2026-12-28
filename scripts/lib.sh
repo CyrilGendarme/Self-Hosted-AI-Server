@@ -26,6 +26,8 @@ env_set() {
   K="$1" V="$2" awk 'BEGIN{k=ENVIRON["K"]; v=ENVIRON["V"]} index($0, k"=")==1 {if(!d) print k"="v; d=1; next} {print} END{if(!d) print k"="v}' "$ENV_FILE" > "$tmp"
   mv "$tmp" "$ENV_FILE"; chmod 600 "$ENV_FILE"
 }
+# A Piper voice whose licence allows commercial use (jarvis/piper-voices-not-offered.txt has the others)
+voice_offered() { ! grep -qxF -- "$1" <(tr -d '\r' < "$ROOT/jarvis/piper-voices-not-offered.txt"); }
 # Adds / removes an item of a separated list value (COMPOSE_FILE ";", COMPOSE_PROFILES ",")
 env_list_add() { local cur; cur="$(env_get "$1")"
   case "$3$cur$3" in *"$3$2$3"*) ;; *) env_set "$1" "${cur:+$cur$3}$2" ;; esac; }

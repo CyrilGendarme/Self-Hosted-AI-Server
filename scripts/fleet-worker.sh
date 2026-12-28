@@ -316,7 +316,8 @@ print(j.decode_join(os.environ["JOIN_CODE"])["worker_env"].get("JARVIS_OLLAMA_DE
   step 5 "Speech"
   if [ "$tts" = 1 ]; then
     local default_voice; default_voice="$(json_get worker_env JARVIS_PIPER_DEFAULT_VOICE <<<"$joined")"
-    for m in ${default_voice:-en_US-lessac-medium} "${voices[@]}"; do "$S/download-piper-voice.sh" "$m"; done
+    voice_offered "$default_voice" || default_voice=""
+    for m in ${default_voice:-en_US-kristin-medium} "${voices[@]}"; do "$S/download-piper-voice.sh" "$m"; done
     # shellcheck disable=SC2086 # one argument per language
     [ -z "$voice_langs" ] || "$S/download-piper-voices.sh" $voice_langs
     info "Kokoro voices: downloaded by the first Kokoro job (models/kokoro)"

@@ -25,7 +25,7 @@
 #                              character animated; a GPU with 8 GB or more)
 #   --no-models                don't download the SD 1.5 checkpoint (~2 GB)
 #   --no-service               don't run ComfyUI as a boot service (systemd, needs sudo)
-#   --voice NAME               Piper voice, repeatable (default en_US-lessac-medium); --no-voice
+#   --voice NAME               Piper voice, repeatable (default en_US-kristin-medium); --no-voice
 #   --voice-languages en,fr    also the good pinned Piper voices of these languages (en+fr: 27, ~2.0 GB)
 #   --bundled-postgres         use the bundled Postgres (default on a new install)
 #   --shared-postgres DIR      use the shared Postgres of standalone-postgresql-container in DIR
@@ -233,8 +233,12 @@ else info "Skipped"; fi
 
 # --- 6. Piper voices (text to speech) ------------------------------------------------------
 step 6 "Piper voices"
-[ "${#VOICES[@]}" -gt 0 ] || VOICES=("$(env_get JARVIS_PIPER_DEFAULT_VOICE)")
-[ -n "${VOICES[0]}" ] || VOICES=(en_US-lessac-medium)
+# Without --voice: the default set, unless its licence keeps it from being offered
+if [ "${#VOICES[@]}" -eq 0 ]; then
+  VOICES=("$(env_get JARVIS_PIPER_DEFAULT_VOICE)")
+  if voice_offered "${VOICES[0]}"; then :; else VOICES=(en_US-kristin-medium); env_set JARVIS_PIPER_DEFAULT_VOICE en_US-kristin-medium; fi
+fi
+[ -n "${VOICES[0]}" ] || VOICES=(en_US-kristin-medium)
 if [ "$NO_VOICE" = 1 ]; then info "Skipped"
 else
   for v in "${VOICES[@]}"; do "$S/download-piper-voice.sh" "$v"; done

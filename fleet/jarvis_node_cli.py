@@ -660,7 +660,8 @@ def cmd_voices(c, args) -> int:
         if len(shown) < len(more):
             print(f"  ... {len(more) - len(shown)} more: --all, or --language fr_FR (languages: "
                   + ", ".join(code for code, _, _ in c.voice_languages(more)[:12]) + ", ...)")
-        print("  Voices known as weak or experimental are left out: they still install by name.")
+        print("  Left out: voices known as weak or experimental, and those whose licence forbids commercial use."
+              "\n  They still install by name, but the hub does not list the latter.")
         return 0
     if not args.names:
         raise Failed(f"voices {args.action} NAME...")

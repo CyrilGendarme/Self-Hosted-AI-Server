@@ -1,0 +1,31 @@
+# Piper voices whose licence forbids commercial use (their recordings, or the voice they were made
+# from): never listed, proposed, downloaded with a language, or picked as a default, even for a
+# language with nothing else. A voice already on a machine stays there, and speaks when named.
+# Found by Makero's licence check (infra/licences of flask-react-template), whose list and the
+# app's (frontend/src/utils/voices.js) must stay the same.
+de_DE-pavoque-low
+el_GR-joy-medium
+en_GB-alan-low
+en_GB-alan-medium
+en_GB-semaine-medium
+en_US-hfc_female-medium
+en_US-hfc_male-medium
+en_US-l2arctic-medium
+en_US-lessac-high
+en_US-lessac-low
+en_US-lessac-medium
+en_US-ryan-high
+en_US-ryan-low
+en_US-ryan-medium
+hi_IN-pratham-medium
+hi_IN-priyamvada-medium
+ja_JP-hi_fi_captain-medium
+ko_KR-kss-medium
+ku_TR-berfin_renas-medium
+lb_LU-marylux-medium
+ru_RU-ruslan-medium
+sr_RS-serbski_institut-medium
+th_TH-tsync2-medium
+tr_TR-dfki-medium
+vi_VN-vivos-x_low
+zh_CN-xiao_ya-medium

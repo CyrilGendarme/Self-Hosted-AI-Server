@@ -25,7 +25,7 @@ dev = ["pytest>=8", "respx>=0.21", "numpy", "num2words", "psutil"]  # the last t
 include = ["jarvis*"]
 
 [tool.setuptools.package-data]
-jarvis = ["workflows/*.json", "static/*"]
+jarvis = ["workflows/*.json", "static/*", "*.txt"]
 
 [build-system]
 requires = ["setuptools>=69"]

@@ -3,14 +3,14 @@ Downloads a Piper voice (ONNX + JSON, ~20-120 MB) into models\piper, at the pinn
 versions.env. Voices with a PIPER_SHA256_* entry there, or a line in requirements\piper-voices.lock,
 are checksum-verified.
 Voices: https://huggingface.co/rhasspy/piper-voices  (samples: https://rhasspy.github.io/piper-samples/)
-  .\scripts\download-piper-voice.ps1 en_US-lessac-medium
+  .\scripts\download-piper-voice.ps1 en_US-kristin-medium
   .\scripts\download-piper-voice.ps1 fr_FR-siwis-medium
   .\scripts\download-piper-voice.ps1 fr_FR-siwis-medium C:\path\models\piper   (another folder)
 #>
 param([Parameter(Mandatory)][string]$Voice, [string]$Dest)
 . (Join-Path $PSScriptRoot "lib.ps1")
 if ($Voice -cnotmatch "^(([a-z]{2,3})_[A-Z]{2})-([^-/\\\s]+)-(x_low|low|medium|high)$") {
-    throw "Voice name like en_US-lessac-medium expected"
+    throw "Voice name like en_US-kristin-medium expected"
 }
 $locale, $lang, $name, $quality = $Matches[1], $Matches[2], $Matches[3], $Matches[4]
 # Percent-encoded: a few voice names are not ASCII (one Portuguese voice has a tilde)

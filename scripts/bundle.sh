@@ -14,7 +14,7 @@
 #     --storyboard             Qwen-Image 2.1 Turbo (~17 GB, storyboards); implies --video
 #     --no-sd15                without the SD 1.5 checkpoint (~2 GB)
 #     --model NAME | --no-model  Ollama model to include, run in Docker (default qwen3:4b-instruct)
-#     --voice NAME             Piper voice, repeatable (default en_US-lessac-medium)
+#     --voice NAME             Piper voice, repeatable (default en_US-kristin-medium)
 #     --out DIR                where to write it (default: ./dist)
 # Size: ~1.5 GB without ComfyUI and model, ~8-12 GB with everything (CUDA wheels are large).
 source "$(dirname "$0")/lib.sh"
@@ -34,7 +34,7 @@ case "$GPU" in cpu) TAG=cpu ;; nvidia) TAG=cu130 ;; amd) TAG=rocm7.2 ;; intel) T
   *) die "--gpu cpu|nvidia|amd|intel|directml|none" ;; esac
 [ "$GPU" = amd ] && [ "$TARGET" = windows ] && die "AMD on Windows uses AMD's own wheels: bundle --gpu directml or cpu"
 [[ "$PYV" =~ ^3\.(11|12|13|14)$ ]] || die "--python 3.11 to 3.14"
-[ "${#VOICES[@]}" -gt 0 ] || VOICES=(en_US-lessac-medium)
+[ "${#VOICES[@]}" -gt 0 ] || VOICES=(en_US-kristin-medium)
 command -v docker >/dev/null && docker info >/dev/null 2>&1 || die "Docker required (images are saved from it)"
 
 NAME="jarvis-offline-$TARGET-$GPU"; STAGE="$OUT/$NAME"; O="$STAGE/offline"

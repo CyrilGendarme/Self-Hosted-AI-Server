@@ -6,7 +6,7 @@ versions pinned here. On the target: tar -xf <bundle>.tar, then install.ps1 -Off
 (scripts/bundle.sh does the same from Linux, for Linux or Windows targets.)
 
   .\scripts\bundle.ps1 [-Gpu cpu|nvidia|intel|directml|none] [-Python 3.12] [-Video] [-NoSd15]
-                       [-Model qwen3:4b-instruct | -NoModel] [-Voice en_US-lessac-medium,...] [-Out .\dist]
+                       [-Model qwen3:4b-instruct | -NoModel] [-Voice en_US-kristin-medium,...] [-Out .\dist]
 #>
 param(
     [ValidateSet("cpu", "nvidia", "intel", "directml", "none")][string]$Gpu = "cpu",
@@ -15,7 +15,7 @@ param(
     [switch]$NoSd15,
     [string]$Model = "",
     [switch]$NoModel,
-    [string[]]$Voice = @("en_US-lessac-medium"),
+    [string[]]$Voice = @("en_US-kristin-medium"),
     [string]$Out = ""
 )
 . (Join-Path $PSScriptRoot "lib.ps1")
