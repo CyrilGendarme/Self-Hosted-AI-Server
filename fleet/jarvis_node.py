@@ -137,11 +137,18 @@ def files_hash(*paths: Path) -> str:
 
 def studio_packs(config, wanted) -> tuple[list[str], str]:
     """(the packs of studio voices offered, why others are not): only those the machine's memory, or the
-    node's limit of it, can hold. wanted: "auto" (all of them) or a list."""
+    node's limit of it, can hold. wanted: "auto" (those downloaded here) or a list (one not downloaded
+    comes with its first job)."""
+    import studio_models
+
+    if wanted == "auto":
+        wanted = studio_models.packs_here(config.models_dir / "studio")
+        if not wanted:
+            return [], "no model downloaded yet (Studio voices page of the window, or `studio install`)"
     limit = node_limits(config)["memory"]
     room = min(x for x in (memory_total(), limit) if x) if (memory_total() or limit) else 0
     offer, small = [], []
-    for pack in STUDIO_PACKS if wanted == "auto" else wanted:
+    for pack in wanted:
         (offer if not room or room >= STUDIO_PACKS[pack] * 1e9 else small).append(pack)
     note = ", ".join(f"{p} needs {STUDIO_PACKS[p]} GB" for p in small)
     return offer, f"not enough memory ({room / 1e9:.0f} GB): {note}" if small else ""
@@ -2589,7 +2596,7 @@ def main() -> int:
     parser.add_argument("--clone", action="store_true",
                         help="join: offer voice cloning (Chatterbox: ~3 GB of models, PyTorch; slow on CPU)")
     parser.add_argument("--studio", nargs="?", const="auto", metavar="PACKS",
-                        help="join: offer studio voices, high quality and slow (auto, or pocket,qwen,voxcpm,ming)")
+                        help="join: offer studio voices, high quality and slow (auto: those downloaded, or pocket,qwen,voxcpm,ming)")
     parser.add_argument("--stt", action="store_true", help="join: offer speech to text")
     parser.add_argument("--python", help="join: the Python of process-mode workers' virtualenv (default: this one)")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434", help="join: this server's Ollama")

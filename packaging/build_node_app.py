@@ -34,6 +34,7 @@ def pyinstaller(version: str, onefile: bool) -> Path:
     args = [str(ROOT / "packaging" / "node_app.py"), "--name", NAME, "--noconfirm", "--clean", "--windowed",
             "--paths", str(fleet),
             "--add-data", f"{fleet / 'jarvis_node.py'}{os.pathsep}.",
+            "--add-data", f"{fleet / 'studio_models.py'}{os.pathsep}.",
             "--add-data", f"{version_file}{os.pathsep}.",
             "--distpath", str(dist), "--workpath", str(build / "work"), "--specpath", str(build)]
     if onefile:

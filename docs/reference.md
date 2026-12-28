@@ -872,7 +872,7 @@ tts = 1                                     # every installed Piper voice, every
 clone = { max = 1, memory = "10g" }         # voice cloning (Chatterbox): ~3 GB of models + PyTorch, slow on CPU
 # tts = { max = 1, voices = { "fr_FR-mls-medium" = ["1840", "3698"] } }   # only those speakers of that voice
 stt = { max = 1, memory = "4g" }
-studio = { max = 1, memory = "14g", packs = "auto" }   # studio voices; or some: ["pocket", "qwen"]
+studio = { max = 1, memory = "14g", packs = "auto" }   # studio voices: those downloaded; or some: ["pocket", "qwen"]
 ```
 
 Each server publishes the Piper voices it offers (one per speaker of a multi-speaker voice,
@@ -890,13 +890,14 @@ clips sent with a request, or registered through the API, go to any server offer
 
 `studio` (studio voices): four packs of higher quality voices for jobs that may take long, on the CPU, in a
 virtualenv (or Docker image) of its own, `requirements/studio.lock` (~2 GB installed). Each pack has its queue
-(`tts.studio.<pack>`) and downloads its model with its first job, at a pinned revision, into `models/studio/<pack>`;
-one is in memory at a time. Voices are named `<pack>:<language>-<name>` and are the same on every server
+(`tts.studio.<pack>`). Models are downloaded at a pinned revision into `models/studio/<pack>`, from the window
+(Studio voices page) or with `python3 fleet/jarvis_node_cli.py studio install qwen pocket:fr`; `packs = "auto"`
+offers those, while a pack listed by name downloads its model with its first job. One is in memory at a time. Voices are named `<pack>:<language>-<name>` and are the same on every server
 (`jarvis/engines/studio.py`), so `GET /api/v1/audio/voices` lists those of the packs some server offers.
 
 | Pack | Languages | Download | Memory | Time per minute of audio | License |
 |---|---|---|---|---|---|
-| `pocket` Pocket TTS (Kyutai) | en (19 voices); fr, de, es, it, pt, nl (one each) | ~0.7 GB per language | 3 GB | 1 to 2 min | code MIT, weights CC BY 4.0 |
+| `pocket` Pocket TTS (Kyutai) | en (19 voices); fr, de, es, it, pt, nl (one each) | ~0.7 GB per language (en: 0.35) | 3 GB | 1 to 2 min | code MIT, weights CC BY 4.0 |
 | `qwen` Qwen3-TTS 1.7B | en, fr, de, es, it, pt, ru, zh, ja, ko (the same 9 voices) | ~4.5 GB | 6 GB | ~2 min | Apache 2.0 |
 | `voxcpm` VoxCPM2 | en, fr, nl, de, es, it, pt, pl, zh, ja, ko, hi (4 each) | ~5 GB | 12 GB | 4 to 7 min | Apache 2.0 |
 | `ming` Ming-3.0-tts 0.5b | en (6 voices), fr, de, es, zh, ja, ko (4 each) | ~3 GB | 10 GB | ~2 min | MIT |

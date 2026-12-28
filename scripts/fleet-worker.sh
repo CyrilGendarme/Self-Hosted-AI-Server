@@ -323,7 +323,7 @@ print(j.decode_join(os.environ["JOIN_CODE"])["worker_env"].get("JARVIS_OLLAMA_DE
   fi
   [ "$stt" = 0 ] || info "Whisper $(json_get worker_env JARVIS_WHISPER_MODEL <<<"$joined" | grep . || echo small): downloaded by the first transcription (models/whisper)"
   [ "$clone" = 0 ] || info "Voice cloning: its models (~3.2 GB, models/chatterbox) and packages (PyTorch) come with its first job"
-  [ "$studio" = 0 ] || info "Studio voices: each pack's model (0.7 to 5 GB, models/studio) and the packages (~2 GB) come with its first job"
+  [ "$studio" = 0 ] || info "Studio voices: choose their models in the window (Studio voices page) or with: python3 fleet/jarvis_node_cli.py studio install qwen (or pocket:fr, voxcpm, ming)"
   [ "$tts$stt$clone$studio" != 0000 ] || info "Skipped"
 
   step 6 "Start"

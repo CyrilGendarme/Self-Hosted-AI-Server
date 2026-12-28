@@ -290,7 +290,7 @@ python3 fleet/jarvis_node_cli.py offer video --max 1
 | `packs list [--page images\|video\|music]\|install\|remove`, `templates list\|auto\|only\|add\|drop\|raw` | ComfyUI |
 | `voices list\|install\|remove\|speakers`, `whisper list\|install\|remove` | speech models |
 | `clone list\|add FILE NAME --consent\|remove` | reference voices (with the person's permission) |
-| `studio list\|only PACK..\|all` | studio voices: higher quality, for long jobs |
+| `studio list\|install\|remove NAME..`, `studio offer\|unoffer PACK..`, `studio auto` | studio voices (higher quality, for long jobs): `qwen`, `voxcpm`, `ming`, `pocket:fr`...; download or delete their models, choose the packs offered (`auto`: those downloaded) |
 
 Removing asks first (`-y` skips the question, and is needed without a terminal); `--json` gives
 machine-readable output. `--help` after any command explains it.

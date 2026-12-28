@@ -67,12 +67,12 @@ CAPABILITY_INFO = {  # capability -> (title, what it does)
     "clone": ("Voice cloning", "Heavy: ~3.2 GB of models and PyTorch (~1 GB) on the first job, ~8 GB of RAM, "
                                "slow without a GPU."),
     "studio": ("Studio voices", "Higher quality voices, for long jobs: 1 to 7 times the length of the audio on a "
-                                "fast processor. No GPU needed. Packages (~2 GB) and each pack's model come "
-                                "with its first job."),
+                                "fast processor. No GPU needed. Offers the packs downloaded below; "
+                                "their packages (~2 GB) install by themselves."),
 }
 # Studio voices: pack -> (title, download, memory, time per minute of audio on 6 fast cores, languages)
 STUDIO_PACK_INFO = {
-    "pocket": ("Pocket TTS", "~0.7 GB/language", "3 GB", "1-2 min", "en, fr, de, es, it, pt, nl"),
+    "pocket": ("Pocket TTS", "~0.7 GB", "3 GB", "1-2 min", "en, fr, de, es, it, pt, nl"),
     "qwen": ("Qwen3-TTS", "~4.5 GB", "6 GB", "~2 min", "en, fr, de, es, it, pt, ru, zh, ja, ko"),
     "voxcpm": ("VoxCPM2", "~5 GB", "12 GB", "4-7 min", "en, fr, nl, de, es, it, pt, pl, zh, ja, ko, hi"),
     "ming": ("Ming-3.0", "~3 GB", "10 GB", "~2 min", "en, fr, de, es, zh, ja, ko"),
@@ -402,6 +402,9 @@ def load_agent_module():
 
 
 jn = load_agent_module()
+if str(HERE) not in sys.path:  # this file loaded by its path
+    sys.path.append(str(HERE))
+import studio_models  # noqa: E402
 
 
 def human_size(n: float) -> str:
@@ -527,20 +530,39 @@ class Controller:
         caps["llm"] = spec
         self.save_raw_config(raw)
 
-    def studio_packs(self) -> list[dict]:
-        """The packs of studio voices: {name, offered, size (bytes on this machine)}."""
-        spec = self.capabilities().get("studio")
-        wanted = None if spec is None else spec.get("packs", "auto") if isinstance(spec, dict) else "auto"
+    def studio_dir(self) -> Path:
+        """Where the studio worker keeps its models: models_dir/studio."""
         try:
-            folder = self.config().models_dir / "studio"
+            return self.config().models_dir / "studio"
         except Exception:
-            folder = ROOT / "models" / "studio"
-        return [{"name": p, "offered": wanted == "auto" or p in (wanted or []),
-                 "size": sum(f.lstat().st_size for f in (folder / p).rglob("*") if f.is_file() and not f.is_symlink())
-                 if (folder / p).is_dir() else 0} for p in STUDIO_PACK_INFO]
+            return ROOT / "models" / "studio"
+
+    def studio_models(self) -> list[dict]:
+        """Every model of the studio voices (Pocket TTS: one per language): {name, pack, title, downloaded,
+        size (bytes here), offered, download, memory, pace, languages}."""
+        folder, packs = self.studio_dir(), self.offered_studio_packs()
+        out = []
+        for name in studio_models.NAMES:
+            pack, _, language = name.partition(":")
+            title, download, memory, pace, languages = STUDIO_PACK_INFO[pack]
+            here = studio_models.downloaded(folder, name)
+            out.append({"name": name, "pack": pack, "title": f"{title} ({language})" if language else title,
+                        "downloaded": here, "size": studio_models.size(folder, name), "offered": here and pack in packs,
+                        "download": "~0.35 GB" if name == "pocket:en" else download, "memory": memory, "pace": pace,
+                        "languages": language or languages})
+        return out
+
+    def offered_studio_packs(self) -> list[str]:
+        """The packs the settings offer; "auto": those with a model downloaded here."""
+        spec = self.capabilities().get("studio")
+        if spec is None:
+            return []
+        wanted = spec.get("packs", "auto") if isinstance(spec, dict) else "auto"
+        return studio_models.packs_here(self.studio_dir()) if wanted == "auto" else list(wanted)
 
     def set_studio_packs(self, packs) -> None:
-        """packs: "auto" (all) or a list; written to capabilities.studio.packs (offered if it was not)."""
+        """packs: "auto" (those downloaded here) or a list; written to capabilities.studio.packs (offered if
+        it was not)."""
         unknown = [] if packs == "auto" else [p for p in packs if p not in STUDIO_PACK_INFO]
         if unknown:
             raise ValueError(f"No such pack: {', '.join(unknown)} (one of {', '.join(STUDIO_PACK_INFO)})")
@@ -549,10 +571,45 @@ class Controller:
         raw = self.raw_config()
         caps = raw.setdefault("capabilities", {})
         spec = self.capability_spec("studio", caps.get("studio", {"max": 1}))
-        spec["packs"] = "auto" if packs == "auto" or set(packs) == set(STUDIO_PACK_INFO) else \
-            [p for p in STUDIO_PACK_INFO if p in packs]
+        spec["packs"] = "auto" if packs == "auto" else [p for p in STUDIO_PACK_INFO if p in packs]
         caps["studio"] = spec
         self.save_raw_config(raw)
+
+    def offer_studio_packs(self, packs, on: bool) -> None:
+        """Offer these packs too, or no longer; the others stay as they are."""
+        unknown = [p for p in packs if p not in STUDIO_PACK_INFO]
+        if unknown:
+            raise ValueError(f"No such pack: {', '.join(unknown)} (one of {', '.join(STUDIO_PACK_INFO)})")
+        now = set(self.offered_studio_packs())
+        self.set_studio_packs(sorted(now | set(packs) if on else now - set(packs)))
+
+    def studio_download_command(self, names) -> list:
+        """Downloads these models with this window's Python (standard library only), capped like every
+        download of this window."""
+        for name in names:
+            if name not in studio_models.NAMES:
+                raise ValueError(f"No such studio model: {name} (one of {', '.join(studio_models.NAMES)})")
+        python = sys.executable
+        if WINDOWS and python.lower().endswith("pythonw.exe"):  # no output of its own
+            python = python[:-len("pythonw.exe")] + "python.exe"
+        return [*([] if WINDOWS else self.capped()), python, str(HERE / "studio_models.py"),
+                str(self.studio_dir()), *names]
+
+    def studio_downloaded(self, names) -> None:
+        """After a download: a list of offered packs gets those just downloaded ("auto" has them already)."""
+        spec = self.capabilities().get("studio")
+        if isinstance(spec, dict) and spec.get("packs", "auto") != "auto":
+            self.offer_studio_packs(sorted({studio_models.pack_of(n) for n in names}), True)
+
+    def remove_studio_model(self, name: str) -> int:
+        """Deletes a model of the studio voices from this machine; the bytes freed. A pack with nothing left
+        here is no longer offered (else its next job would download it again)."""
+        freed = studio_models.remove(self.studio_dir(), name)
+        spec, pack = self.capabilities().get("studio"), studio_models.pack_of(name)
+        if isinstance(spec, dict) and spec.get("packs", "auto") != "auto" and pack in spec["packs"] \
+                and pack not in studio_models.packs_here(self.studio_dir()):
+            self.set_studio_packs([p for p in spec["packs"] if p != pack] or "auto")
+        return freed
 
     def set_templates(self, kind: str, templates=None, raw_workflows: bool | None = None) -> dict:
         """kind: images, video or music; templates: "auto" (every one of its templates this ComfyUI can
@@ -1867,7 +1924,8 @@ class App:
         return view
 
     def model_tabs(self, parent, title: str, name: str, download, remove, extra_here=(), extra_more=(),
-                   height: int = 7, listen: bool = False, here_options: bool = False, more_options: bool = False):
+                   height: int = 7, listen: bool = False, here_options: bool = False, more_options: bool = False,
+                   level: bool = True, what: str = "What for"):
         """The one shape of every list of models: a status line, then two tabs. 'On this machine' (Remove from
         this machine) and 'Install more' (Download selected), both Name | (\U0001F50A) | Level | Size | extra |
         What for. Returns its parts: here, more (the lists), *_options, *_buttons, note, box, tabs."""
@@ -1888,8 +1946,8 @@ class App:
                 parts[f"{key}_options"] = ttk.Frame(frame)
                 parts[f"{key}_options"].pack(fill="x", pady=(0, 4))
             columns = [("#0", name, 210, False), *([("listen", "\U0001F50A", 40, False)] if listen else []),
-                       ("level", "Level", 70, False), ("size", size, 85, False), *extra,
-                       ("what", "What for", 260, True)]
+                       *([("level", "Level", 70, False)] if level else []), ("size", size, 85 if level else 100, False), *extra,
+                       ("what", what, 260, True)]
             parts[key] = self.tree(frame, columns, height, selectmode="extended")
             buttons = ttk.Frame(frame)
             buttons.pack(fill="x")
@@ -2473,46 +2531,101 @@ class App:
                                 "job, and any other size a client asks for. Level: by size, not a benchmark.")
 
     def build_studio(self):
-        ttk = self.ttk
         page = self.add_page("studio", "Studio voices", "Studio voices",
                              "Four packs of higher quality voices, for jobs that may take long. Clients ask for "
                              "a voice such as qwen:fr-serena.")
         self.capability_card(page, "studio")
-        box = self.section(page, "Packs", expand=True, pady=0)
-        self.studio_view = self.tree(box, (("#0", "Pack", 110, False), ("offered", "Offered", 70, False),
-                                           ("here", "Downloaded", 110, False),
-                                           ("size", "Size", 140, False), ("memory", "Memory", 75, False),
-                                           ("time", "Time", 80, False),
-                                           ("languages", "Languages", 260, True)), height=4)
-        self.studio_view.bind("<Double-1>", lambda e: self.toggle_studio_pack())
-        row = ttk.Frame(box)
-        row.pack(fill="x")
-        ttk.Button(row, text="Offer / stop offering", command=self.toggle_studio_pack).pack(side="left")
-        self.hint(box, "Time: to make one minute of audio on six fast processor cores. A pack this machine's memory cannot hold is "
-                       "not offered.")
+        about = (("memory", "Memory", 80, False), ("time", "Time", 75, False))
+        parts = self.studio_parts = self.model_tabs(
+            page, "Models", "Model", self.download_studio, self.remove_studio,
+            extra_here=(*about, ("offered", "Offered", 80, False)), extra_more=about, level=False,
+            what="Languages")
+        self.studio_here, self.studio_more = parts["here"], parts["more"]
+        self.studio_more.bind("<Double-1>", lambda e: self.download_studio())
+        self.studio_here.bind("<Double-1>", lambda e: self.toggle_studio_pack())
+        self.ttk.Button(parts["here_buttons"], text="Offer / stop offering",
+                        command=self.toggle_studio_pack).pack(side="left")
+        self.hint(parts["box"], "Time: to make one minute of audio on six fast processor cores. Memory: what a pack "
+                                "needs while it speaks; one this machine cannot hold is not offered. Pocket TTS has "
+                                "one model per language, offered together: a language missing here downloads itself "
+                                "with its first job.")
 
-    def show_studio_packs(self, packs: list[dict]):
-        self.studio_view.delete(*self.studio_view.get_children())
-        for p in packs:
-            title, size, memory, pace, languages = STUDIO_PACK_INFO[p["name"]]
-            self.studio_view.insert("", "end", iid=p["name"], text=title, values=(
-                "yes" if p["offered"] else "no", human_size(p["size"]) if p["size"] else "", size, memory, pace,
-                languages))
+    def show_studio(self, models: list[dict]):
+        self.studio_rows = {m["name"]: m for m in models}
+        here = [m for m in models if m["downloaded"]]
+        total = human_size(sum(m["size"] for m in models))
+        note = f"Models in {self.c.studio_dir()}: {len(here)} here, {total}."
+        if here and self.c.capabilities().get("studio") is None:
+            note += " Not offered: tick 'Offer to the hub' above."
+        self.studio_parts["note"].config(text=note)
+        self.fill_tabs(
+            self.studio_parts,
+            [(m["name"], (human_size(m["size"]), m["memory"], m["pace"], "yes" if m["offered"] else "no",
+                          m["languages"]), m["title"]) for m in here],
+            [(m["name"], (m["download"] + (f" ({human_size(m['size'])} here)" if m["size"] else ""), m["memory"],
+                          m["pace"], m["languages"]), m["title"]) for m in models if not m["downloaded"]])
+        self.summary["studio"] = ", ".join(dict.fromkeys(
+            STUDIO_PACK_INFO[m["pack"]][0] for m in here)) or "4 packs of higher quality voices, none downloaded"
+
+    def download_studio(self):
+        from tkinter import messagebox
+
+        names = list(self.studio_more.selection())
+        if not names:
+            self.say("Select one or more models in 'Install more'")
+            return
+        try:
+            command = self.c.studio_download_command(names)
+        except ValueError as e:
+            messagebox.showinfo("Download", str(e), parent=self.root)
+            return
+
+        def then(code):
+            if code == 0:
+                self.c.studio_downloaded(names)
+                self.load_capabilities()
+            self.refresh_models()
+
+        self.run_command("studio", command, then,
+                         title=f"Download {', '.join(self.studio_rows[n]['title'] for n in names)}")
+
+    def remove_studio(self):
+        from tkinter import messagebox
+
+        names = list(self.studio_here.selection())
+        if not names:
+            self.say("Select one or more models in 'On this machine'")
+            return
+        titles = ", ".join(self.studio_rows[n]["title"] for n in names)
+        if not messagebox.askyesno("Remove", f"Delete {titles} from this machine?\n\nDownload it again to use it "
+                                   "here.", icon="warning", parent=self.root):
+            return
+        freed = 0
+        for name in names:
+            try:
+                freed += self.c.remove_studio_model(name)
+            except (OSError, ValueError) as e:
+                messagebox.showerror("Remove", f"{name}: {e}", parent=self.root)
+                break
+        self.load_capabilities()
+        self.say(f"Removed {titles}: {human_size(freed)} freed")
+        self.refresh_models()
 
     def toggle_studio_pack(self):
-        chosen = self.studio_view.selection()
-        if not chosen:
-            return
-        offered = {p["name"] for p in self.c.studio_packs() if p["offered"]}
-        try:
-            self.c.set_studio_packs(sorted(offered ^ set(chosen)))
-        except ValueError as e:
-            from tkinter import messagebox
+        from tkinter import messagebox
 
+        packs = {self.studio_rows[n]["pack"] for n in self.studio_here.selection()}
+        if not packs:
+            self.say("Select one or more models in 'On this machine'")
+            return
+        now = set(self.c.offered_studio_packs())
+        try:
+            self.c.set_studio_packs(sorted(now ^ packs))
+        except ValueError as e:
             messagebox.showerror("Studio voices", str(e), parent=self.root)
             return
         self.load_capabilities()
-        self.show_studio_packs(self.c.studio_packs())
+        self.show_studio(self.c.studio_models())
 
     def build_clone(self):
         ttk = self.ttk
@@ -2967,7 +3080,7 @@ class App:
                      f"models, every page: {human_size(here)} in {self.c.comfy_models_dir().name}/."
                 if comfy else "ComfyUI is not installed on this machine.")
         self.show_clone_voices(clones)
-        self.show_studio_packs(self.c.studio_packs())
+        self.show_studio(self.c.studio_models())
         self.voice_rows = voices
         languages = self.c.voice_languages(self.c.proposed_voices(voices))
         current = self.voice_language_codes.get(self.voice_language.get(), "fr_FR")
@@ -2995,8 +3108,6 @@ class App:
         self.summary["stt"] = (f"Whisper {settings['model']}" + (", downloaded" if any(
             m["name"] == settings["model"] for m in whisper) else ", downloaded on the first job"))
         self.summary["clone"] = f"{len(clones)} reference voice(s)"
-        self.summary["studio"] = ", ".join(STUDIO_PACK_INFO[p["name"]][0] for p in self.c.studio_packs()
-                                           if p["offered"]) or "4 packs of higher quality voices"
         self.update_overview()
 
     def show_voices(self):
@@ -3026,11 +3137,11 @@ class App:
         self.fill_tabs(self.voice_parts, [row(v) for v in installed], [row(v) for v in more])
 
     def fill(self, view, rows):
-        """Replaces a list's rows (iid, values), keeping the selection that still exists."""
+        """Replaces a list's rows (iid, values[, name shown]), keeping the selection that still exists."""
         selected = set(view.selection())
         view.delete(*view.get_children())
-        for iid, values in rows:
-            view.insert("", "end", iid=iid, text=iid, values=values)
+        for iid, values, *text in rows:
+            view.insert("", "end", iid=iid, text=text[0] if text else iid, values=values)
         keep = [i for i in selected if view.exists(i)]
         if keep:
             view.selection_set(keep)

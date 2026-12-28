@@ -224,8 +224,8 @@ def test_node_offers_the_packs_its_memory_holds(node, monkeypatch, tmp_path):
         return node.Config(path)
 
     monkeypatch.setattr(node, "memory_total", lambda: int(64e9))
-    assert node.studio_packs(config(1), "auto") == (["pocket", "qwen", "voxcpm", "ming"], "")
-    offer, note = node.studio_packs(config(1, memory_gb=8), "auto")
+    assert node.studio_packs(config(1), list(node.STUDIO_PACKS)) == (["pocket", "qwen", "voxcpm", "ming"], "")
+    offer, note = node.studio_packs(config(1, memory_gb=8), list(node.STUDIO_PACKS))
     assert offer == ["pocket", "qwen"] and "voxcpm needs 12 GB" in note
     assert config({"packs": ["qwen"]}).capabilities["studio"]["packs"] == ["qwen"]
     with pytest.raises(ValueError, match="nothing"):

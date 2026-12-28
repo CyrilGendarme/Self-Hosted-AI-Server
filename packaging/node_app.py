@@ -5,7 +5,8 @@ import sys
 import jarvis_node
 import jarvis_node_cli
 import jarvis_node_gui
+import studio_models
 
-_ = jarvis_node, jarvis_node_cli  # imported so PyInstaller bundles what it imports; the window loads the file from the bundle
+_ = jarvis_node, jarvis_node_cli, studio_models  # imported so PyInstaller bundles what it imports; the window loads the file from the bundle
 
 sys.exit(jarvis_node_gui.main())

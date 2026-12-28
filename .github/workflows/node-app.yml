@@ -7,7 +7,7 @@ on:
   push:
     tags: ["node-v*"]
   pull_request:
-    paths: ["fleet/jarvis_node.py", "fleet/jarvis_node_gui.py", "packaging/**", ".github/workflows/node-app.yml"]
+    paths: ["fleet/jarvis_node.py", "fleet/jarvis_node_gui.py", "fleet/studio_models.py", "packaging/**", ".github/workflows/node-app.yml"]
   workflow_dispatch:
 
 permissions:

@@ -19,7 +19,8 @@ screen (a server over SSH). The same code underneath: what one does, the other s
   voices   list [--language fr_FR] [--all] | install NAME.. | remove NAME.. | speakers NAME [--only A,B | --all]
   whisper  list | install NAME | remove NAME
   clone    list | add FILE NAME [--language fr] --consent | remove NAME
-  studio   list | only PACK.. | all          higher quality voices, slow: pocket, qwen, voxcpm, ming
+  studio   list | install NAME.. | remove NAME.. | offer PACK.. | unoffer PACK.. | auto
+                                 higher quality voices, slow: qwen, voxcpm, ming, pocket:fr, pocket:en...
   log [-n 100]                   the agent's log
 
 Examples:
@@ -780,19 +781,44 @@ def cmd_clone(c, args) -> int:
 
 
 def cmd_studio(c, args) -> int:
-    if args.action != "list":
-        if args.action == "only" and not args.names:
-            raise Failed(f"studio only PACK... ({', '.join(g.STUDIO_PACK_INFO)})")
-        c.set_studio_packs("auto" if args.action == "all" else args.names)
+    if args.action not in ("list", "auto") and not args.names:
+        raise Failed(f"studio {args.action} " + (
+            f"NAME... ({', '.join(g.studio_models.NAMES)})" if args.action in ("install", "remove") else
+            f"PACK... ({', '.join(g.STUDIO_PACK_INFO)})"))
+    if args.action == "install":
+        code = run(c, c.studio_download_command(args.names))
+        if code != 0:
+            return code
+        c.studio_downloaded(args.names)
+    elif args.action == "remove":
+        here = {m["name"]: m["size"] for m in c.studio_models()}
+        for name in args.names:
+            if name not in here:
+                raise Failed(f"No such studio model: {name} (one of {', '.join(here)})")
+            if not here[name]:
+                raise Failed(f"Not on this machine: {name}")
+        confirm(args, f"Delete {', '.join(args.names)} ({g.human_size(sum(here[n] for n in args.names))})?")
+        print(f"Removed: {g.human_size(sum(c.remove_studio_model(n) for n in args.names))} freed.")
+    elif args.action == "auto":
+        c.set_studio_packs("auto")
+        print("Offered: every pack downloaded on this machine.")
+    elif args.action != "list":
+        c.offer_studio_packs(args.names, args.action == "offer")
         print("The agent picks it up within a few seconds.")
-    packs = c.studio_packs()
+    models, on = c.studio_models(), "studio" in capabilities(c)
     if args.json:
-        dump({"offered": "studio" in capabilities(c), "packs": packs})
+        dump({"offered": on, "models": models})
         return 0
-    table([(p["name"], "yes" if p["offered"] else "no", g.human_size(p["size"]) if p["size"] else "-",
-            *g.STUDIO_PACK_INFO[p["name"]][1:]) for p in packs],
-          ("pack", "offered", "here", "download", "memory", "per minute of audio", "languages"))
+    if not on:
+        print("Studio voices are not offered to the hub yet: `offer studio`.")
+    table([(m["name"], "yes" if m["offered"] else "no", studio_here(m), m["download"], m["memory"], m["pace"],
+            m["languages"]) for m in models],
+          ("name", "offered", "here", "download", "memory", "per minute of audio", "languages"))
     return 0
+
+
+def studio_here(m: dict) -> str:
+    return g.human_size(m["size"]) + ("" if m["downloaded"] else ", unfinished") if m["size"] else "-"
 
 
 def cmd_log(c, args) -> int:
@@ -868,7 +894,8 @@ def parser() -> argparse.ArgumentParser:
     s = group("clone", cmd_clone, ["list", "add", "remove"], "reference voices (voice cloning)")
     s.add_argument("--language", help="add: the clip's language (fr, en...)")
     s.add_argument("--consent", action="store_true", help="add: you have this person's permission")
-    group("studio", cmd_studio, ["list", "only", "all"], "studio voices (higher quality, slow)")
+    group("studio", cmd_studio, ["list", "install", "remove", "offer", "unoffer", "auto"],
+          "studio voices (higher quality, slow): their models, and which packs are offered")
     add("log", cmd_log, "the agent's log").add_argument("-n", "--lines", type=int, default=100)
     return p
 

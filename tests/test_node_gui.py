@@ -987,17 +987,159 @@ def test_cli_limits(cli, state, capsys, monkeypatch):
     assert cli.g.Controller(str(state)).limits()["rest_between_jobs_s"] is None
 
 
-def test_studio_packs_chosen(gui, cli, state, capsys):
+@pytest.fixture
+def studio_folder(gui, tmp_path, monkeypatch):
+    folder = tmp_path / "models" / "studio"
+    monkeypatch.setattr(gui.Controller, "studio_dir", lambda self: folder)
+    return folder
+
+
+def put_studio(gui, folder, name):
+    m = gui.studio_models
+    if name.startswith("pocket:"):
+        files = [m._pocket_path(folder, r, p) for r, p in m._pocket_files(name[7:])]
+    else:
+        files = [folder / name / "model.safetensors", folder / name / ".revision"]
+    for f in files:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(m.REPOSITORIES[name][1] if f.name == ".revision" else "x" * 10)
+
+
+def test_studio_packs_chosen(gui, cli, state, studio_folder):
     c = gui.Controller(state)
-    assert not any(p["offered"] for p in c.studio_packs())
-    c.set_studio_packs(["qwen", "pocket"])
-    assert c.capabilities()["studio"]["packs"] == ["pocket", "qwen"]
-    assert [p["name"] for p in c.studio_packs() if p["offered"]] == ["pocket", "qwen"]
+    assert not any(m["offered"] or m["downloaded"] for m in c.studio_models())
+    c.set_capability("studio", True)
+    assert c.offered_studio_packs() == []  # auto: nothing downloaded yet
+    put_studio(gui, studio_folder, "qwen"), put_studio(gui, studio_folder, "pocket:fr")
+    assert c.offered_studio_packs() == ["pocket", "qwen"]
+    assert [m["name"] for m in c.studio_models() if m["offered"]] == ["pocket:fr", "qwen"]
+    c.offer_studio_packs(["pocket"], False)
+    assert c.capabilities()["studio"]["packs"] == ["qwen"]
+    with pytest.raises(ValueError, match="No pack left"):
+        c.offer_studio_packs(["qwen"], False)
     with pytest.raises(ValueError, match="No such pack"):
         c.set_studio_packs(["magpie"])
-    with pytest.raises(ValueError, match="No pack left"):
-        c.set_studio_packs([])
-    c.set_studio_packs(list(gui.STUDIO_PACK_INFO))
+    put_studio(gui, studio_folder, "ming")
+    c.studio_downloaded(["ming"])  # just downloaded: joins the list
+    assert c.capabilities()["studio"]["packs"] == ["qwen", "ming"]
+    assert c.remove_studio_model("ming") > 0
+    assert c.capabilities()["studio"]["packs"] == ["qwen"] and not (studio_folder / "ming").exists()
+    c.set_studio_packs("auto")
     assert c.capabilities()["studio"]["packs"] == "auto"
-    assert set(gui.STUDIO_PACK_INFO) == set(gui.jn.STUDIO_PACKS)
+    assert set(gui.STUDIO_PACK_INFO) == set(gui.jn.STUDIO_PACKS) == {gui.studio_models.pack_of(n) for n in gui.studio_models.NAMES}
     assert gui.describe_queue("tts.studio.qwen") == "studio voices (Qwen3-TTS)"
+
+
+def test_studio_command_line(gui, cli, state, studio_folder, monkeypatch, capsys):
+    monkeypatch.setattr(cli.g.Controller, "studio_dir", lambda self: studio_folder)
+    ran = []
+
+    def run(c, cmd):
+        ran.append(cmd)
+        [put_studio(gui, studio_folder, n) for n in cmd[cmd.index(str(studio_folder)) + 1:]]
+        return 0
+
+    monkeypatch.setattr(cli, "run", run)
+    do = lambda *a: cli.main(["--state-dir", str(state), "studio", *a])  # noqa: E731
+    assert do("install", "pocket:fr", "qwen") == 0 and ran[0][-2:] == ["pocket:fr", "qwen"]
+    assert "not offered to the hub yet" in capsys.readouterr().out
+    assert do("install", "magpie") == 1 and do("install") == 1 and do("remove", "ming", "-y") == 1
+    assert len(ran) == 1
+    assert do("offer", "qwen") == 0
+    assert do("remove", "pocket:fr", "-y") == 0
+    capsys.readouterr()
+    assert do("list", "--json") == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["offered"] and [m["name"] for m in got["models"] if m["downloaded"]] == ["qwen"]
+
+
+def test_agent_offers_the_studio_packs_downloaded(gui, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    jn, config = gui.jn, SimpleNamespace(models_dir=tmp_path)
+    monkeypatch.setattr(jn, "node_limits", lambda c: {"memory": 0})
+    monkeypatch.setattr(jn, "memory_total", lambda: 8e9)
+    offer, note = jn.studio_packs(config, "auto")
+    assert offer == [] and "no model downloaded" in note
+    put_studio(gui, tmp_path / "studio", "qwen"), put_studio(gui, tmp_path / "studio", "voxcpm")
+    offer, note = jn.studio_packs(config, "auto")
+    assert offer == ["qwen"] and "voxcpm needs 12 GB" in note
+    assert jn.studio_packs(config, ["pocket"]) == (["pocket"], "")  # asked by name: comes with its first job
+
+
+def test_studio_models_are_those_of_the_worker(gui):
+    """The same repositories, revisions, languages and voices as jarvis/engines/studio.py."""
+    pytest.importorskip("numpy")
+    from jarvis.engines import studio
+    m = gui.studio_models
+    assert m.REPOSITORIES == {p.name: (p.repo, p.revision) for p in studio.PACKS.values() if p.revision}
+    assert m.POCKET_REPOSITORY == studio.PACKS["pocket"].repo
+    assert {k: v[0] for k, v in m.POCKET.items()} == studio.POCKET_MODELS
+    assert {k: set(v[3].split()) for k, v in m.POCKET.items()} == {k: set(v) for k, v in studio.POCKET.items()}
+
+
+def test_studio_download(gui, tmp_path, monkeypatch):
+    """A cut connection continues where it stopped; a wrong file is refused; the README isn't fetched."""
+    import hashlib
+    m, body, asked = gui.studio_models, b"model" * 100_000, []
+
+    class Site(BaseHTTPRequestHandler):
+        cut, sent = True, body
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            asked.append((self.path, self.headers.get("Range")))
+            if self.path.startswith("/api/"):
+                data = json.dumps({"siblings": [
+                    {"rfilename": "README.md", "size": 3},
+                    {"rfilename": "sub/model.safetensors", "size": len(body),
+                     "lfs": {"sha256": hashlib.sha256(body).hexdigest()}}]}).encode()
+                start = 0
+            else:
+                data, start = Site.sent, int((self.headers.get("Range") or "bytes=0-")[6:-1])
+            self.send_response(206 if start else 200)
+            self.send_header("Content-Length", str(len(data) - start))
+            self.end_headers()
+            if Site.cut and not self.path.startswith("/api/"):
+                Site.cut = False
+                self.wfile.write(data[:200_000])
+                self.close_connection = True
+            else:
+                self.wfile.write(data[start:])
+
+    server = HTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(m, "SITE", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    try:
+        m.download(tmp_path, "qwen")
+        assert (tmp_path / "qwen" / "sub" / "model.safetensors").read_bytes() == body
+        assert m.downloaded(tmp_path, "qwen") and m.packs_here(tmp_path) == ["qwen"]
+        assert [r for p, r in asked if "/resolve/" in p] == [None, "bytes=200000-"]
+        Site.sent = b"other" * 100_000
+        with pytest.raises(ValueError, match="not the expected file"):
+            m.download(tmp_path, "ming")
+        assert not m.downloaded(tmp_path, "ming")
+    finally:
+        server.shutdown()
+
+
+def test_removing_a_pocket_language_keeps_the_others(gui, tmp_path):
+    """The worker's own downloads: links to blobs, one of them shared by two languages."""
+    m = gui.studio_models
+    blobs = m._pocket_repository(tmp_path) / "blobs"
+    blobs.mkdir(parents=True)
+    for language in ("fr", "de"):
+        for i, (r, p) in enumerate(m._pocket_files(language)):
+            blob = blobs / ("shared" if i == 1 else f"{language}{i}")
+            blob.write_text("x" * 10)
+            link = m._pocket_path(tmp_path, r, p)
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                link.symlink_to(blob)
+            except OSError:
+                pytest.skip("no symbolic links here")
+    m.remove(tmp_path, "pocket:fr")
+    assert not m.downloaded(tmp_path, "pocket:fr") and m.downloaded(tmp_path, "pocket:de")
+    assert {b.name for b in blobs.iterdir()} == {"shared", "de0", "de2"}

@@ -234,7 +234,7 @@ function Invoke-Install {
         Info "Whisper $w`: downloaded by the first transcription (models\whisper)"
     }
     if ($Clone) { Info "Voice cloning: its models (~3.2 GB, models\chatterbox) and packages (PyTorch) come with its first job" }
-    if ($Studio) { Info "Studio voices: each pack's model (0.7 to 5 GB, models\studio) and the packages (~2 GB) come with its first job" }
+    if ($Studio) { Info "Studio voices: choose their models in the window (Studio voices page) or with: python fleet/jarvis_node_cli.py studio install qwen (or pocket:fr, voxcpm, ming)" }
     if (-not $tts -and -not $Stt -and -not $Clone -and -not $Studio) { Info "Skipped" }
 
     Step 6 "Start"
