@@ -250,13 +250,15 @@ FLEXIBLE_DEFAULT = (JobKind.image_generate, JobKind.image_edit)
 def _default_template(kind: JobKind, offered: set[str] | None) -> str | None:
     """The template of a request naming none. offered: the fleet's queues now (None: no fleet, or its
     state unknown). For images, the usual one when a server has it, else one a server has whose
-    meta says commercial_use: true; None: only templates that must be asked for by name."""
+    meta says commercial_use: true, else (unless default_commercial_only) one that says false.
+    None: only templates that must be asked for by name, those not saying included."""
     usual = DEFAULT_TEMPLATE.get(kind)
     if offered is None or kind not in FLEXIBLE_DEFAULT or fleet.comfy_queue(usual) in offered:
         return usual
-    return next((name for name, tpl in sorted(list_templates().items())
-                 if tpl["meta"].get("kind") == kind.value and tpl["meta"].get("commercial_use") is True
-                 and fleet.comfy_queue(name) in offered), None)
+    said = {name: tpl["meta"].get("commercial_use") for name, tpl in sorted(list_templates().items())
+            if tpl["meta"].get("kind") == kind.value and fleet.comfy_queue(name) in offered}
+    accepted = (True,) if get_settings().default_commercial_only else (True, False)
+    return next((name for wanted in accepted for name, use in said.items() if use is wanted), None)
 
 
 def _pick_template(kind: JobKind, checkpoint: str | None = None) -> str:

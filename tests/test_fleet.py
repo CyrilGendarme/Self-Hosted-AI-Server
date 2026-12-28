@@ -1027,9 +1027,28 @@ def test_default_image_template_is_one_offered(client, auth, fleet_on, monkeypat
     assert _defaults(client, auth) == {"txt2img_sd15"} and template(generate()) == "txt2img_sd15"
 
 
-def test_default_image_template_never_a_non_commercial_one(client, auth, fleet_on, monkeypatch):
+def test_default_image_template_non_commercial_as_last_resort(client, auth, fleet_on, monkeypatch):
     import jarvis.worker as worker
 
+    monkeypatch.setattr(worker, "enqueue", lambda job: "x")
+
+    def used():
+        job = client.post("/api/v1/images/generate", headers=auth, json={"prompt": "a cat"})
+        assert job.status_code == 202, job.text
+        with get_sessionmaker()() as db:
+            return db.get(Job, job.json()["id"]).params["template"]
+
+    publish_node(fleet_on, "a", ["comfy.qwen21", "comfy.qwen21_edit"])
+    assert _defaults(client, auth) == {"qwen21"} and used() == "qwen21"
+    assert _defaults(client, auth, "image_edit") == {"qwen21_edit"}
+    publish_node(fleet_on, "b", ["comfy.txt2img_sdxl"])
+    assert _defaults(client, auth) == {"txt2img_sdxl"} and used() == "txt2img_sdxl"
+
+
+def test_default_image_template_commercial_only(client, auth, fleet_on, monkeypatch):
+    import jarvis.worker as worker
+
+    monkeypatch.setattr(get_settings(), "default_commercial_only", True)
     monkeypatch.setattr(worker, "enqueue", lambda job: "x")
     publish_node(fleet_on, "a", ["comfy.qwen21", "comfy.qwen21_edit"])
     assert _defaults(client, auth) == set() == _defaults(client, auth, "image_edit")

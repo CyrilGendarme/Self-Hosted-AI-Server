@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     # no CPU at 100 % for hours on a shared VPS. Set per server ([node] rest_between_jobs_s); 0: none.
     rest_after_job_s: float = 0.0
 
+    # Images, in a fleet: a template whose license forbids commercial use (qwen21) is picked by itself
+    # only when no other one is offered. True: never, it has to be asked for by name
+    default_commercial_only: bool = False
+
     comfyui_url: str = "http://host.docker.internal:8188"
     comfyui_timeout: float = 1800.0
     comfyui_poll_interval: float = 1.0

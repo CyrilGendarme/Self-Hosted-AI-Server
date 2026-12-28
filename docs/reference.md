@@ -743,9 +743,10 @@ that has its model.
 - **Split**: a model on one server only (`qwen3:14b` on the GPU server) gets its jobs there.
   **Parallel**: servers offering the same queue share its jobs.
 - **Images without a template named**: the usual default (`txt2img_sd15`, `img2img_sd15`) when a
-  server offers it, else another one offered whose meta has `"commercial_use": true`. A template
-  whose license forbids commercial use (`qwen21`), or which doesn't say, is never picked by itself:
-  the `503` lists those to ask for by name.
+  server offers it, else another one offered whose meta has `"commercial_use": true`, else one that has
+  `false` (`qwen21`: its license forbids commercial use). **Before any commercial use**, set
+  `JARVIS_DEFAULT_COMMERCIAL_ONLY=true` in the hub's `.env`: such a template then has to be asked for
+  by name, and the `503` lists it. One which doesn't say is never picked by itself.
 - **Nobody offers it**: `503 No server of the fleet offers model 'llama3_70b'` at once, rather
   than a job waiting forever. `GET /api/v1/fleet`: servers, what they offer, jobs waiting
   (admin keys; others see which queues are available). `GET /api/v1/llm/models`: the fleet's models.
