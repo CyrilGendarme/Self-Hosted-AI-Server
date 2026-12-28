@@ -1165,3 +1165,18 @@ def test_new_limits_move_the_agent_to_a_new_scope(node, agent, monkeypatch):
         agent.real_apply_cpu_ceiling(agent.config)
     (args, env), = execs
     assert f"MemoryMax={6 * 1024 ** 3}" in args and env["JARVIS_CPU_SCOPE"] == f"90:{6 * 1024 ** 3}"
+
+
+@pytest.mark.skipif(not Path("/proc/self/cmdline").exists(), reason="Linux")
+def test_a_worker_just_started_is_alive(node):
+    """Its command line is empty for an instant: it must not be started a second time."""
+    for _ in range(200):
+        p = subprocess.Popen(["/bin/sleep", "20"])
+        try:
+            assert node.pid_alive(p.pid, "sleep 20")
+        finally:
+            p.kill()
+        # Ended, not waited for: a zombie, empty command line too
+        os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+        assert not node.pid_alive(p.pid, "sleep 20")
+        p.wait()

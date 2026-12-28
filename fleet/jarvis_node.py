@@ -641,7 +641,18 @@ def pid_alive(pid: int, marker: str) -> bool:
         return False
     cmdline = Path(f"/proc/{pid}/cmdline")
     if cmdline.exists():
-        return marker in cmdline.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        # Just started, a process has an empty command line for an instant: taken for a dead one,
+        # its worker was forgotten while it ran, and another started next to it
+        for _ in range(100):
+            try:
+                command = cmdline.read_bytes()
+                state = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()[0]
+            except OSError:   # Ended meanwhile
+                return False
+            if command or state in "ZX":   # Z: ended, its parent hasn't read its result yet
+                break
+            time.sleep(0.01)
+        return marker in command.replace(b"\0", b" ").decode(errors="replace")
     out = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
     return marker in out.stdout
 
