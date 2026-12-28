@@ -2,6 +2,7 @@
  "meta": {
   "description": "Qwen-Image 2.1 Turbo (8 steps): text to image; up to 4 reference images (reference_1..4, e.g. a character sheet) keep a character, object or style consistent. Asked for in the prompt, the image comes out with a transparent background (RGBA PNG).",
   "kind": "image_generate",
+  "commercial_use": false,
   "required": [
    "prompt"
   ],

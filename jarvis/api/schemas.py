@@ -66,7 +66,7 @@ class ImageGenerateRequest(BaseModel):
     batch_size: int | None = Field(None, ge=1, le=8)
     checkpoint: str | None = Field(None, description="File in ComfyUI models/checkpoints")
     template: str | None = Field(None, description="Workflow template (GET /api/v1/workflows); "
-                                                "default txt2img_sd15, or the profile's")
+                                                "default txt2img_sd15 (in a fleet without it: another one offered), or the profile's")
     params: dict[str, Any] = Field(default_factory=dict, description="Extra template parameters")
     workflow: dict[str, Any] | None = Field(None, description="Raw ComfyUI API workflow (admin keys only)")
     profile: str | None = PROFILE_FIELD

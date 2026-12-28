@@ -2,6 +2,7 @@
  "meta": {
   "description": "Qwen-Image 2.1 Turbo edit: the input image changed by an instruction (\"Remove the background, and output a PNG image\", \"make it night\"...), with up to 4 more reference images.",
   "kind": "image_edit",
+  "commercial_use": false,
   "required": [
    "prompt",
    "input_image"

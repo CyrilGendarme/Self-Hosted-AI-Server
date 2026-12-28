@@ -2,6 +2,7 @@
   "meta": {
     "description": "High-quality text to image with Stable Diffusion XL 1.0",
     "kind": "image_generate",
+    "commercial_use": true,
     "required": ["prompt"],
     "defaults": {
       "checkpoint": "sd_xl_base_1.0.safetensors",

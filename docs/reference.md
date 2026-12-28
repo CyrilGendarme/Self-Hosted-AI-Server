@@ -742,6 +742,10 @@ that has its model.
   and model files its ComfyUI has. An engine down offers nothing.
 - **Split**: a model on one server only (`qwen3:14b` on the GPU server) gets its jobs there.
   **Parallel**: servers offering the same queue share its jobs.
+- **Images without a template named**: the usual default (`txt2img_sd15`, `img2img_sd15`) when a
+  server offers it, else another one offered whose meta has `"commercial_use": true`. A template
+  whose license forbids commercial use (`qwen21`), or which doesn't say, is never picked by itself:
+  the `503` lists those to ask for by name.
 - **Nobody offers it**: `503 No server of the fleet offers model 'llama3_70b'` at once, rather
   than a job waiting forever. `GET /api/v1/fleet`: servers, what they offer, jobs waiting
   (admin keys; others see which queues are available). `GET /api/v1/llm/models`: the fleet's models.

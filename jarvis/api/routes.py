@@ -243,6 +243,41 @@ DEFAULT_TEMPLATE = {
 }
 # A profile with references and no template of its own: the template that uses them
 REFERENCE_TEMPLATE = {JobKind.video_generate: "wan22_5b"}
+# Kinds whose default may be another template when no server of the fleet offers the usual one
+FLEXIBLE_DEFAULT = (JobKind.image_generate, JobKind.image_edit)
+
+
+def _default_template(kind: JobKind, offered: set[str] | None) -> str | None:
+    """The template of a request naming none. offered: the fleet's queues now (None: no fleet, or its
+    state unknown). For images, the usual one when a server has it, else one a server has whose
+    meta says commercial_use: true; None: only templates that must be asked for by name."""
+    usual = DEFAULT_TEMPLATE.get(kind)
+    if offered is None or kind not in FLEXIBLE_DEFAULT or fleet.comfy_queue(usual) in offered:
+        return usual
+    return next((name for name, tpl in sorted(list_templates().items())
+                 if tpl["meta"].get("kind") == kind.value and tpl["meta"].get("commercial_use") is True
+                 and fleet.comfy_queue(name) in offered), None)
+
+
+def _pick_template(kind: JobKind, checkpoint: str | None = None) -> str:
+    """_default_template, or a 503 saying what can be asked for. A checkpoint given belongs to the
+    usual template: no other one is picked for it."""
+    if not get_settings().fleet or checkpoint:
+        return DEFAULT_TEMPLATE[kind]
+    try:
+        offered = set(fleet.offered())
+    except Exception as e:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Fleet state unavailable (Redis): {e}") from e
+    template = _default_template(kind, offered)
+    if template:
+        return template
+    others = [name + (" (license: no commercial use)" if tpl["meta"].get("commercial_use") is False else "")
+              for name, tpl in sorted(list_templates().items())
+              if tpl["meta"].get("kind") == kind.value and fleet.comfy_queue(name) in offered]
+    raise HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        f"No server of the fleet offers template {DEFAULT_TEMPLATE[kind]!r}, the default. "
+        + (f"Offered, only when chosen by name: {', '.join(others)}" if others else "None is offered now"))
 
 
 def _profile_params(prof: Profile | None, ps: dict) -> dict:
@@ -277,7 +312,7 @@ def _comfy_job(req: ImageGenerateRequest | MusicGenerateRequest, kind: JobKind, 
         return job_out(create_job(db, key, kind, {"workflow": req.workflow}, profile=prof))
     has_refs = bool(prof and prof.references)
     template = (req.template or ps.get("template") or (has_refs and REFERENCE_TEMPLATE.get(kind))
-                or DEFAULT_TEMPLATE[kind])
+                or _pick_template(kind, req.template_params().get("checkpoint") or (prof and prof.model)))
     _check_template(template, kind)
     params = {**_profile_params(prof, ps), **req.template_params()}
     if "prompt" in get_template(template)["meta"].get("required", []) and not params.get("prompt"):
@@ -319,7 +354,8 @@ async def images_edit(
 ):
     """Edit an image from a prompt (ComfyUI img2img or any image_edit template). Returns a job."""
     prof, ps = use_profile(db, key, profile, JobKind.image_edit)
-    template = template or ps.get("edit_template") or DEFAULT_TEMPLATE[JobKind.image_edit]
+    template = template or ps.get("edit_template") or _pick_template(
+        JobKind.image_edit, checkpoint or (prof and prof.model))
     _check_template(template, JobKind.image_edit)
     if image.content_type not in IMAGE_TYPES:
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, f"Image type {image.content_type} not supported")
@@ -423,12 +459,19 @@ def music_generate(req: MusicGenerateRequest, key: ApiKey = Depends(require_api_
 @router.get("/workflows", tags=["images"])
 def workflows(key: ApiKey = Depends(require_api_key)):
     """Available ComfyUI workflow templates and their parameters; default: the one of its kind used
-    when a request names none."""
+    when a request names none (images, in a fleet: one a server offers now, or none at all)."""
     from jarvis.engines.comfyui import template_placeholders
 
+    offered = None
+    if get_settings().fleet:
+        try:
+            offered = set(fleet.offered())
+        except Exception:  # Redis down: the usual defaults
+            offered = None
+    defaults = {_default_template(kind, offered) for kind in DEFAULT_TEMPLATE if kind != JobKind.storyboard}
     return {
         name: {**tpl["meta"], "parameters": sorted(template_placeholders(tpl["workflow"])),
-               "default": DEFAULT_TEMPLATE.get(tpl["meta"].get("kind")) == name}
+               "default": name in defaults}
         for name, tpl in list_templates().items()
     }
 

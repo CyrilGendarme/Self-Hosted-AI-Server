@@ -2,6 +2,7 @@
   "meta": {
     "description": "Text to image, Stable Diffusion 1.5 checkpoint (core ComfyUI nodes only)",
     "kind": "image_generate",
+    "commercial_use": true,
     "required": ["prompt"],
     "defaults": {
       "negative_prompt": "blurry, low quality, deformed, watermark, text",

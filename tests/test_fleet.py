@@ -1000,6 +1000,49 @@ def test_default_templates_told(client, auth):
     assert {n for n, t in listed.items() if t["kind"] == "image_generate" and t["default"]} == {"txt2img_sd15"}
 
 
+def _defaults(client, auth, kind="image_generate"):
+    listed = client.get("/api/v1/workflows", headers=auth).json()
+    return {n for n, t in listed.items() if t["kind"] == kind and t["default"]}
+
+
+def test_default_image_template_is_one_offered(client, auth, fleet_on, monkeypatch):
+    import jarvis.worker as worker
+
+    monkeypatch.setattr(worker, "enqueue", lambda job: "x")
+
+    def generate(**body):
+        return client.post("/api/v1/images/generate", headers=auth, json={"prompt": "a cat", **body})
+
+    def template(answer):
+        assert answer.status_code == 202, answer.text
+        with get_sessionmaker()() as db:
+            return db.get(Job, answer.json()["id"]).params["template"]
+
+    publish_node(fleet_on, "a", ["comfy.qwen21", "comfy.txt2img_sdxl"])
+    assert _defaults(client, auth) == {"txt2img_sdxl"} and template(generate()) == "txt2img_sdxl"
+    assert generate(checkpoint="mine.safetensors").status_code == 503   # made for the usual template
+    publish_node(fleet_on, "b", ["comfy.txt2img_sd15"], version_ok=False)   # takes no job
+    assert template(generate()) == "txt2img_sdxl"
+    publish_node(fleet_on, "b", ["comfy.txt2img_sd15"])
+    assert _defaults(client, auth) == {"txt2img_sd15"} and template(generate()) == "txt2img_sd15"
+
+
+def test_default_image_template_never_a_non_commercial_one(client, auth, fleet_on, monkeypatch):
+    import jarvis.worker as worker
+
+    monkeypatch.setattr(worker, "enqueue", lambda job: "x")
+    publish_node(fleet_on, "a", ["comfy.qwen21", "comfy.qwen21_edit"])
+    assert _defaults(client, auth) == set() == _defaults(client, auth, "image_edit")
+    refused = client.post("/api/v1/images/generate", headers=auth, json={"prompt": "a cat"})
+    assert refused.status_code == 503
+    assert "qwen21 (license: no commercial use)" in refused.json()["detail"] and len(refused.text) < 400
+    edit = client.post("/api/v1/images/edit", headers=auth, data={"prompt": "x"},
+                       files={"image": ("a.png", b"x", "image/png")})
+    assert edit.status_code == 503 and "qwen21_edit (license" in edit.json()["detail"]
+    named = client.post("/api/v1/images/generate", headers=auth, json={"prompt": "a cat", "template": "qwen21"})
+    assert named.status_code == 202
+
+
 def test_worker_rests_after_each_job_when_set(client, monkeypatch):
     from jarvis import worker
 
